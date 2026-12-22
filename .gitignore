@@ -1,0 +1,12 @@
+.venv/
+__pycache__/
+*.pyc
+data/features/
+data/val_clips/
+data/raw_tmp/
+checkpoints/
+.cache/
+*.mp4
+*.wav
+*.pt
+*.pth
