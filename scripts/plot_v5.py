@@ -57,7 +57,7 @@ def main():
 
     # --- Plot 1: Model-Size Scaling v5 (with v4 dashed reference!) ---
     fig, axes = plt.subplots(1, 3, figsize=(15.5, 4.6))
-    axes[0].plot(params, [x["val_flow_loss"]["mean"] for x in ms5], "o-", lw=2.6, ms=8, color="#1b9e77", label=f"v5 ~124h (α={a_f5:.3f}, R²={r2_f5:.2f})")
+    axes[0].plot(params, [x["val_flow_loss"]["mean"] for x in ms5], "o-", lw=2.6, ms=8, color="#1b9e77", label=f"v5 132h (α={a_f5:.3f}, R²={r2_f5:.2f})")
     axes[0].plot(params, [x["val_flow_loss"]["mean"] for x in ms4], "s--", lw=1.8, ms=6, color="#999999", label="v4 25h (ref)")
     axes[0].set_yscale("log")
     _clean_log_xticks(axes[0], params, plbls)
@@ -81,8 +81,8 @@ def main():
     axes[1].grid(True, which="major", alpha=0.25)
     axes[1].legend(fontsize=8.5)
 
-    axes[2].plot(params, [x["cross_modal_shofo"]["A->V"] for x in ms5], "o-", lw=2.5, ms=8, color="#1b9e77", label="A→V v5 (~124h)")
-    axes[2].plot(params, [x["cross_modal_shofo"]["V->A"] for x in ms5], "s-", lw=2.5, ms=8, color="#d95f02", label="V→A v5 (~124h)")
+    axes[2].plot(params, [x["cross_modal_shofo"]["A->V"] for x in ms5], "o-", lw=2.5, ms=8, color="#1b9e77", label="A→V v5 (132h)")
+    axes[2].plot(params, [x["cross_modal_shofo"]["V->A"] for x in ms5], "s-", lw=2.5, ms=8, color="#d95f02", label="V→A v5 (132h)")
     axes[2].plot(params, [x["cross_modal_shofo"]["A->V"] for x in ms4], "o--", lw=1.5, ms=5, color="#a1d99b", label="A→V v4 (25h)")
     axes[2].axhline(5.0 / 128.0, color="#444444", ls="--", lw=1.2, label="Random (0.039)")
     _clean_log_xticks(axes[2], params, plbls)
@@ -92,7 +92,7 @@ def main():
     axes[2].grid(True, which="major", alpha=0.25)
     axes[2].legend(fontsize=8.5)
 
-    fig.suptitle("Mimir v5 Model-Size Scaling: 10× Sync Data Fixes Memorization! (4,000 steps)", fontsize=13, fontweight="bold", y=1.02)
+    fig.suptitle("Mimir v5 Model-Size Scaling: 8.5× Sync Data Slashes Video PPL 526× & Unlocks Negative Text Scaling", fontsize=12.5, fontweight="bold", y=1.02)
     fig.tight_layout()
     fig.savefig(v5_dir / "scaling_model_size_v5.png", dpi=200, bbox_inches="tight")
     plt.close(fig)
@@ -100,7 +100,7 @@ def main():
     # --- Plot 2: 3-Point Data Scaling Law (6h -> 25h -> ~124h) + Compute Scaling (1k -> 8k) ---
     fig, axes = plt.subplots(1, 3, figsize=(15.5, 4.6))
     data_snaps = [_snap(m4_25, 4000), _snap(m4, 4000), _snap(m5, 4000)]
-    data_lbls = ["v4 25%\n(~6h)", "v4 100%\n(25h)", "v5 100%\n(~124h)"]
+    data_lbls = ["v4 25%\n(~6h)", "v4 100%\n(25h)", "v5 100%\n(132h)"]
     xd = np.arange(3)
     axes[0].bar(xd, [x["val_flow_loss"]["mean"] for x in data_snaps], 0.55, color=["#c7e9c0", "#41ab5d", "#006d2c"])
     for i, val in enumerate([x["val_flow_loss"]["mean"] for x in data_snaps]):
@@ -127,7 +127,7 @@ def main():
     f5 = [x["flops"] for x in cs5]
     f4 = [x["flops"] for x in cs4]
     a_c5, r2_c5 = _fit_power(f5, [x["val_flow_loss"]["mean"] for x in cs5])
-    axes[2].plot(f5, [x["val_flow_loss"]["mean"] for x in cs5], "o-", lw=2.6, ms=8, color="#1b9e77", label=f"v5 ~124h (α={a_c5:.3f}, R²={r2_c5:.2f})")
+    axes[2].plot(f5, [x["val_flow_loss"]["mean"] for x in cs5], "o-", lw=2.6, ms=8, color="#1b9e77", label=f"v5 132h (α={a_c5:.3f}, R²={r2_c5:.2f})")
     axes[2].plot(f4, [x["val_flow_loss"]["mean"] for x in cs4], "s--", lw=1.8, ms=6, color="#999999", label="v4 25h (ref)")
     axes[2].set_xscale("log")
     axes[2].xaxis.set_minor_formatter(ticker.NullFormatter())
@@ -155,7 +155,8 @@ def main():
     axes[0].bar(xm + 0.18, full_mm, 0.34, label="Full Multimodal (V,A,W)", color="#1b9e77")
     for i, m in enumerate(models):
         pct = ext["models"][m]["delta_ppl_shofo"]["pct_reduction"]
-        axes[0].text(i, max(w_only[i], full_mm[i]) * 1.03, f"Δ={pct:+.1f}%", ha="center", fontweight="bold", fontsize=9.5)
+        sign_pct = -pct  # negative = PPL reduction (better)
+        axes[0].text(i, max(w_only[i], full_mm[i]) * 1.03, f"Δ={sign_pct:+.1f}%", ha="center", fontweight="bold", fontsize=9.5)
     axes[0].set_xticks(xm)
     axes[0].set_xticklabels(mlbls, fontsize=10, fontweight="bold")
     axes[0].set_ylim(0, 66)

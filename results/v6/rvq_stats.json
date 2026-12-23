@@ -1,0 +1,41 @@
+{
+  "V": {
+    "n_train_vecs": 234348,
+    "n_val_vecs": 6529,
+    "val_mse": 0.5122,
+    "val_cos": 0.7148,
+    "active_codes_per_level": [
+      143,
+      228,
+      244,
+      276
+    ],
+    "elapsed_sec": 4.8
+  },
+  "A": {
+    "n_train_vecs": 228342,
+    "n_val_vecs": 6018,
+    "val_mse": 0.4355,
+    "val_cos": 0.7452,
+    "active_codes_per_level": [
+      333,
+      231,
+      195,
+      173
+    ],
+    "elapsed_sec": 4.6
+  },
+  "W": {
+    "n_train_vecs": 250000,
+    "n_val_vecs": 18041,
+    "val_mse": 0.6208,
+    "val_cos": 0.5838,
+    "active_codes_per_level": [
+      202,
+      190,
+      180,
+      195
+    ],
+    "elapsed_sec": 6.0
+  }
+}
