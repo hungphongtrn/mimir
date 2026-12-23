@@ -1,0 +1,98 @@
+[
+  {
+    "time_sec": 0.5,
+    "gt": "a little",
+    "full_pred": "it with the",
+    "audio_only_pred": "the heat"
+  },
+  {
+    "time_sec": 1.0,
+    "gt": "bit more of the",
+    "full_pred": "<SILENCE>",
+    "audio_only_pred": "it's"
+  },
+  {
+    "time_sec": 1.5,
+    "gt": "onion.",
+    "full_pred": "our.",
+    "audio_only_pred": "it's"
+  },
+  {
+    "time_sec": 2.0,
+    "gt": "<SILENCE>",
+    "full_pred": "<SILENCE>",
+    "audio_only_pred": "<SILENCE>"
+  },
+  {
+    "time_sec": 2.5,
+    "gt": "<SILENCE>",
+    "full_pred": "Now I'm",
+    "audio_only_pred": "<SILENCE>"
+  },
+  {
+    "time_sec": 3.0,
+    "gt": "I'm",
+    "full_pred": "now I'm",
+    "audio_only_pred": "let's"
+  },
+  {
+    "time_sec": 3.5,
+    "gt": "going to make a little bit more",
+    "full_pred": "going to put",
+    "audio_only_pred": "I'm not even going"
+  },
+  {
+    "time_sec": 4.0,
+    "gt": "of the",
+    "full_pred": "the weather is",
+    "audio_only_pred": "the second"
+  },
+  {
+    "time_sec": 4.5,
+    "gt": "onion.",
+    "full_pred": "Givan",
+    "audio_only_pred": "and the"
+  },
+  {
+    "time_sec": 5.0,
+    "gt": "I'm going",
+    "full_pred": "<SILENCE>",
+    "audio_only_pred": "and"
+  },
+  {
+    "time_sec": 5.5,
+    "gt": "to make a little bit more of the",
+    "full_pred": "to administer",
+    "audio_only_pred": "one"
+  },
+  {
+    "time_sec": 6.0,
+    "gt": "onion.",
+    "full_pred": "<SILENCE>",
+    "audio_only_pred": "<SILENCE>"
+  },
+  {
+    "time_sec": 6.5,
+    "gt": "<SILENCE>",
+    "full_pred": "<SILENCE>",
+    "audio_only_pred": "<SILENCE>"
+  },
+  {
+    "time_sec": 7.0,
+    "gt": "<SILENCE>",
+    "full_pred": "<SILENCE>",
+    "audio_only_pred": "<SILENCE>"
+  },
+  {
+    "time_sec": 7.5,
+    "gt": "<SILENCE>",
+    "full_pred": "<SILENCE>",
+    "audio_only_pred": "<SILENCE>"
+  },
+  {
+    "time_sec": 8.0,
+    "gt": "<SILENCE>",
+    "full_pred": "<SILENCE>",
+    "audio_only_pred": "<SILENCE>"
+  }
+]

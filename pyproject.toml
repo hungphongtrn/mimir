@@ -5,8 +5,10 @@ description = "Add your description here"
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
+    "accelerate>=1.16.0",
     "av>=19.1.0",
     "datasets>=5.2.0",
+    "diffusers>=0.43.0",
     "einops>=0.8.2",
     "faster-whisper>=1.2.1",
     "huggingface-hub>=2.8.0",

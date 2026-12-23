@@ -1,0 +1,98 @@
+[
+  {
+    "time_sec": 0.5,
+    "gt": "<SILENCE>",
+    "full_pred": "Yes,",
+    "audio_only_pred": "<SILENCE>"
+  },
+  {
+    "time_sec": 1.0,
+    "gt": "<SILENCE>",
+    "full_pred": "<SILENCE>",
+    "audio_only_pred": "<SILENCE>"
+  },
+  {
+    "time_sec": 1.5,
+    "gt": "<SILENCE>",
+    "full_pred": "<SILENCE>",
+    "audio_only_pred": "<SILENCE>"
+  },
+  {
+    "time_sec": 2.0,
+    "gt": "<SILENCE>",
+    "full_pred": "<SILENCE>",
+    "audio_only_pred": "<SILENCE>"
+  },
+  {
+    "time_sec": 2.5,
+    "gt": "<SILENCE>",
+    "full_pred": "<SILENCE>",
+    "audio_only_pred": "So"
+  },
+  {
+    "time_sec": 3.0,
+    "gt": "So",
+    "full_pred": "on",
+    "audio_only_pred": "that"
+  },
+  {
+    "time_sec": 3.5,
+    "gt": "you're going to open",
+    "full_pred": "we're going",
+    "audio_only_pred": "so I can"
+  },
+  {
+    "time_sec": 4.0,
+    "gt": "the",
+    "full_pred": "it up and",
+    "audio_only_pred": "to push"
+  },
+  {
+    "time_sec": 4.5,
+    "gt": "<SILENCE>",
+    "full_pred": "<SILENCE>",
+    "audio_only_pred": "<SILENCE>"
+  },
+  {
+    "time_sec": 5.0,
+    "gt": "<SILENCE>",
+    "full_pred": "<SILENCE>",
+    "audio_only_pred": "<SILENCE>"
+  },
+  {
+    "time_sec": 5.5,
+    "gt": "<SILENCE>",
+    "full_pred": "<SILENCE>",
+    "audio_only_pred": "<SILENCE>"
+  },
+  {
+    "time_sec": 6.0,
+    "gt": "<SILENCE>",
+    "full_pred": "<SILENCE>",
+    "audio_only_pred": "<SILENCE>"
+  },
+  {
+    "time_sec": 6.5,
+    "gt": "<SILENCE>",
+    "full_pred": "<SILENCE>",
+    "audio_only_pred": "<SILENCE>"
+  },
+  {
+    "time_sec": 7.0,
+    "gt": "<SILENCE>",
+    "full_pred": "<SILENCE>",
+    "audio_only_pred": "<SILENCE>"
+  },
+  {
+    "time_sec": 7.5,
+    "gt": "<SILENCE>",
+    "full_pred": "<SILENCE>",
+    "audio_only_pred": "<SILENCE>"
+  },
+  {
+    "time_sec": 8.0,
+    "gt": "<SILENCE>",
+    "full_pred": "<SILENCE>",
+    "audio_only_pred": "<SILENCE>"
+  }
+]

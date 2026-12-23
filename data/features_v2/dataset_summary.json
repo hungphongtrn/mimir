@@ -1,0 +1,62 @@
+{
+  "dataset": "chikuwa-AI/AudioSet_balanced_video",
+  "num_clips": 1200,
+  "num_train_clips": 1131,
+  "num_val_clips": 69,
+  "n_grid16_train": 100,
+  "n_grid16_val": 69,
+  "total_ticks": 23841,
+  "total_duration_min": 198.68,
+  "active_text_ticks": 8561,
+  "active_text_fraction": 0.3591,
+  "total_words": 16788,
+  "scanned": 2597,
+  "skipped": {
+    "download": 0,
+    "decode": 57,
+    "whisper": 1340
+  },
+  "kept_val_mp4s": [
+    {
+      "clip_id": "v2_0000",
+      "path": "data/val_clips_v2/v2_0000.mp4",
+      "size_mb": 0.59
+    },
+    {
+      "clip_id": "v2_0005",
+      "path": "data/val_clips_v2/v2_0005.mp4",
+      "size_mb": 2.94
+    },
+    {
+      "clip_id": "v2_0013",
+      "path": "data/val_clips_v2/v2_0013.mp4",
+      "size_mb": 1.09
+    },
+    {
+      "clip_id": "v2_0024",
+      "path": "data/val_clips_v2/v2_0024.mp4",
+      "size_mb": 0.92
+    },
+    {
+      "clip_id": "v2_0047",
+      "path": "data/val_clips_v2/v2_0047.mp4",
+      "size_mb": 1.38
+    },
+    {
+      "clip_id": "v2_0063",
+      "path": "data/val_clips_v2/v2_0063.mp4",
+      "size_mb": 0.31
+    },
+    {
+      "clip_id": "v2_0092",
+      "path": "data/val_clips_v2/v2_0092.mp4",
+      "size_mb": 1.01
+    },
+    {
+      "clip_id": "v2_0113",
+      "path": "data/val_clips_v2/v2_0113.mp4",
+      "size_mb": 2.86
+    }
+  ],
+  "elapsed_sec": 4211.4
+}

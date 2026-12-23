@@ -1,0 +1,98 @@
+[
+  {
+    "time_sec": 0.5,
+    "gt": "this",
+    "full_pred": "<SILENCE>",
+    "audio_only_pred": "Or"
+  },
+  {
+    "time_sec": 1.0,
+    "gt": "<SILENCE>",
+    "full_pred": "is",
+    "audio_only_pred": "then"
+  },
+  {
+    "time_sec": 1.5,
+    "gt": "comment,",
+    "full_pred": "is",
+    "audio_only_pred": "is"
+  },
+  {
+    "time_sec": 2.0,
+    "gt": "go",
+    "full_pred": "that's a",
+    "audio_only_pred": "and then"
+  },
+  {
+    "time_sec": 2.5,
+    "gt": "to our Turtle",
+    "full_pred": "to be",
+    "audio_only_pred": "it is for"
+  },
+  {
+    "time_sec": 3.0,
+    "gt": "<SILENCE>",
+    "full_pred": "worry,",
+    "audio_only_pred": "it,"
+  },
+  {
+    "time_sec": 3.5,
+    "gt": "Evolution,",
+    "full_pred": "tiny",
+    "audio_only_pred": "is"
+  },
+  {
+    "time_sec": 4.0,
+    "gt": "<SILENCE>",
+    "full_pred": "and",
+    "audio_only_pred": "<SILENCE>"
+  },
+  {
+    "time_sec": 4.5,
+    "gt": "Jade",
+    "full_pred": "Now you can",
+    "audio_only_pred": "Now I can"
+  },
+  {
+    "time_sec": 5.0,
+    "gt": "Insect",
+    "full_pred": "<SILENCE>",
+    "audio_only_pred": "it with air"
+  },
+  {
+    "time_sec": 5.5,
+    "gt": "<SILENCE>",
+    "full_pred": "cicken",
+    "audio_only_pred": "it,"
+  },
+  {
+    "time_sec": 6.0,
+    "gt": "Whistle,",
+    "full_pred": "tomorrow",
+    "audio_only_pred": "action"
+  },
+  {
+    "time_sec": 6.5,
+    "gt": "<SILENCE>",
+    "full_pred": "<SILENCE>",
+    "audio_only_pred": "in"
+  },
+  {
+    "time_sec": 7.0,
+    "gt": "and our",
+    "full_pred": "and if",
+    "audio_only_pred": "and then you can"
+  },
+  {
+    "time_sec": 7.5,
+    "gt": "Secret",
+    "full_pred": "trick is",
+    "audio_only_pred": "it is at the level"
+  },
+  {
+    "time_sec": 8.0,
+    "gt": "<SILENCE>",
+    "full_pred": "Purbots.",
+    "audio_only_pred": "cits is"
+  }
+]
