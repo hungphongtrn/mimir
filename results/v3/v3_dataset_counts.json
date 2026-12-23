@@ -1,0 +1,62 @@
+{
+  "shofo": {
+    "train": 270,
+    "val": 50,
+    "total": 320,
+    "ticks": 17185,
+    "duration_min": 143.21,
+    "has_v": true,
+    "has_a": true,
+    "has_w": true
+  },
+  "finevideo": {
+    "train": 155,
+    "val": 25,
+    "total": 180,
+    "ticks": 10781,
+    "duration_min": 89.84,
+    "has_v": true,
+    "has_a": true,
+    "has_w": true
+  },
+  "qualcomm": {
+    "train": 124,
+    "val": 32,
+    "total": 156,
+    "ticks": 9984,
+    "duration_min": 83.2,
+    "has_v": true,
+    "has_a": false,
+    "has_w": true
+  },
+  "epic": {
+    "train": 438,
+    "val": 24,
+    "total": 462,
+    "ticks": 4532,
+    "duration_min": 37.77,
+    "has_v": true,
+    "has_a": true,
+    "has_w": false
+  },
+  "librispeech": {
+    "train": 1140,
+    "val": 60,
+    "total": 1200,
+    "ticks": 30397,
+    "duration_min": 253.31,
+    "has_v": false,
+    "has_a": true,
+    "has_w": true
+  },
+  "tinystories": {
+    "train": 2280,
+    "val": 120,
+    "total": 2400,
+    "ticks": 108747,
+    "duration_min": 906.23,
+    "has_v": false,
+    "has_a": false,
+    "has_w": true
+  }
+}
