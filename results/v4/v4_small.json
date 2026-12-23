@@ -1,0 +1,145 @@
+{
+  "run_name": "v4_small",
+  "args": {
+    "run_name": "v4_small",
+    "size": "small",
+    "features_dir": "data/features_v3",
+    "out_dir": "results/v4",
+    "ckpt_dir": "checkpoints",
+    "steps": 4000,
+    "eval_steps": [
+      4000
+    ],
+    "micro_bs": 24,
+    "grad_accum": 1,
+    "grad_checkpoint": false,
+    "data_frac": 1.0,
+    "flow_num_samples": 4,
+    "lr": 0.0003,
+    "log_every": 1000,
+    "seed": 42
+  },
+  "cfg": {
+    "latent_dim": 768,
+    "d_model": 320,
+    "n_layers": 6,
+    "n_heads": 5,
+    "ffn_hidden": 896,
+    "dropout": 0.1,
+    "max_ticks": 64,
+    "flow_hidden_dim": 320,
+    "flow_layers": 3,
+    "use_recon_head": true,
+    "roberta_vocab_size": 50265,
+    "lm_layers": 2,
+    "lm_heads": 4,
+    "lm_max_len": 12,
+    "grad_checkpoint": false
+  },
+  "n_params": 19602651,
+  "n_train_recs": 4407,
+  "train_logs": [
+    {
+      "loss": 2.6711,
+      "v": 1.496,
+      "a": 1.4787,
+      "w": 1.6436,
+      "recon": 0.5311,
+      "lm": 2.8868,
+      "step": 1000,
+      "tokens": 2935236,
+      "flops": 345230441463816.0,
+      "elapsed": 215.7
+    },
+    {
+      "loss": 2.0251,
+      "v": 1.2276,
+      "a": 1.2502,
+      "w": 1.4199,
+      "recon": 0.463,
+      "lm": 1.648,
+      "step": 2000,
+      "tokens": 5866713,
+      "flops": 690018764736978.0,
+      "elapsed": 426.2
+    },
+    {
+      "loss": 1.8628,
+      "v": 1.1656,
+      "a": 1.2175,
+      "w": 1.3748,
+      "recon": 0.4386,
+      "lm": 1.3029,
+      "step": 3000,
+      "tokens": 8803101,
+      "flops": 1035384699724506.0,
+      "elapsed": 637.4
+    },
+    {
+      "loss": 1.8101,
+      "v": 1.1404,
+      "a": 1.2049,
+      "w": 1.3621,
+      "recon": 0.4279,
+      "lm": 1.201,
+      "step": 4000,
+      "tokens": 11734368,
+      "flops": 1380148323657408.0,
+      "elapsed": 849.3
+    }
+  ],
+  "eval_snapshots": [
+    {
+      "val_flow_loss": {
+        "V": 1.1758,
+        "A": 1.1529,
+        "W": 1.3723,
+        "mean": 1.2337
+      },
+      "language": {
+        "shofo": {
+          "nll": 6.8545,
+          "ppl": 948.18,
+          "top5": 0.4486
+        },
+        "qualcomm": {
+          "nll": 4.5245,
+          "ppl": 92.25,
+          "top5": 0.6683
+        },
+        "tinystories": {
+          "nll": 3.1817,
+          "ppl": 24.09,
+          "top5": 0.6417
+        }
+      },
+      "cross_modal_shofo": {
+        "A->V": 0.15,
+        "V->A": 0.0516,
+        "A->W": 0.1047,
+        "W->A": 0.0453
+      },
+      "norm_ratio": {
+        "V": 1.208,
+        "A": 1.206,
+        "W": 1.06
+      },
+      "within_clip_shofo": {
+        "V": {
+          "1": 0.1432,
+          "3": 0.0915,
+          "6": 0.0845
+        },
+        "A": {
+          "1": 0.2606,
+          "3": 0.1291,
+          "6": 0.0939
+        }
+      },
+      "step": 4000,
+      "tokens": 11734368,
+      "flops": 1380148323657408.0,
+      "elapsed": 997.0
+    }
+  ]
+}
