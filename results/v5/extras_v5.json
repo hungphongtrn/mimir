@@ -1,0 +1,200 @@
+{
+  "raw_unimodal_probe": {
+    "acc": 0.6667,
+    "macro_f1": 0.5738,
+    "wd": 1.0,
+    "n_tr": 325,
+    "n_va": 66
+  },
+  "models": {
+    "v5_small": {
+      "delta_ppl_shofo": {
+        "w_only": {
+          "nll": 3.6087,
+          "ppl": 36.92,
+          "n_tok": 8109
+        },
+        "full_mm": {
+          "nll": 3.3081,
+          "ppl": 27.33,
+          "n_tok": 8109
+        },
+        "delta_ppl": 9.59,
+        "pct_reduction": 25.98
+      },
+      "delta_ppl_qualcomm": {
+        "w_only": {
+          "nll": 2.857,
+          "ppl": 17.41,
+          "n_tok": 1025
+        },
+        "full_mm": {
+          "nll": 2.8301,
+          "ppl": 16.95,
+          "n_tok": 1025
+        },
+        "delta_ppl": 0.46,
+        "pct_reduction": 2.64
+      },
+      "av_sync": {
+        "by_delta": {
+          "-4": {
+            "acc": 0.76,
+            "n": 75,
+            "mean_margin": 0.0061
+          },
+          "-2": {
+            "acc": 0.8267,
+            "n": 75,
+            "mean_margin": 0.0063
+          },
+          "2": {
+            "acc": 0.6667,
+            "n": 75,
+            "mean_margin": 0.0053
+          },
+          "4": {
+            "acc": 0.8,
+            "n": 75,
+            "mean_margin": 0.0062
+          }
+        },
+        "overall_acc": 0.7633,
+        "n_clips_x_deltas": 300
+      },
+      "qualcomm_probe": {
+        "acc": 0.4697,
+        "macro_f1": 0.4121,
+        "wd": 1.0,
+        "n_tr": 325,
+        "n_va": 66
+      }
+    },
+    "v5_medium": {
+      "delta_ppl_shofo": {
+        "w_only": {
+          "nll": 3.9819,
+          "ppl": 53.62,
+          "n_tok": 8109
+        },
+        "full_mm": {
+          "nll": 3.9766,
+          "ppl": 53.34,
+          "n_tok": 8109
+        },
+        "delta_ppl": 0.28,
+        "pct_reduction": 0.52
+      },
+      "delta_ppl_qualcomm": {
+        "w_only": {
+          "nll": 3.1523,
+          "ppl": 23.39,
+          "n_tok": 1025
+        },
+        "full_mm": {
+          "nll": 3.2576,
+          "ppl": 25.99,
+          "n_tok": 1025
+        },
+        "delta_ppl": -2.6,
+        "pct_reduction": -11.12
+      },
+      "av_sync": {
+        "by_delta": {
+          "-4": {
+            "acc": 0.8533,
+            "n": 75,
+            "mean_margin": 0.0078
+          },
+          "-2": {
+            "acc": 0.84,
+            "n": 75,
+            "mean_margin": 0.0079
+          },
+          "2": {
+            "acc": 0.8,
+            "n": 75,
+            "mean_margin": 0.0074
+          },
+          "4": {
+            "acc": 0.8933,
+            "n": 75,
+            "mean_margin": 0.0086
+          }
+        },
+        "overall_acc": 0.8467,
+        "n_clips_x_deltas": 300
+      },
+      "qualcomm_probe": {
+        "acc": 0.5455,
+        "macro_f1": 0.4685,
+        "wd": 0.1,
+        "n_tr": 325,
+        "n_va": 66
+      }
+    },
+    "v5_large": {
+      "delta_ppl_shofo": {
+        "w_only": {
+          "nll": 3.8496,
+          "ppl": 46.97,
+          "n_tok": 8109
+        },
+        "full_mm": {
+          "nll": 3.7735,
+          "ppl": 43.53,
+          "n_tok": 8109
+        },
+        "delta_ppl": 3.44,
+        "pct_reduction": 7.32
+      },
+      "delta_ppl_qualcomm": {
+        "w_only": {
+          "nll": 3.0413,
+          "ppl": 20.93,
+          "n_tok": 1025
+        },
+        "full_mm": {
+          "nll": 3.1111,
+          "ppl": 22.45,
+          "n_tok": 1025
+        },
+        "delta_ppl": -1.52,
+        "pct_reduction": -7.26
+      },
+      "av_sync": {
+        "by_delta": {
+          "-4": {
+            "acc": 0.88,
+            "n": 75,
+            "mean_margin": 0.0083
+          },
+          "-2": {
+            "acc": 0.8667,
+            "n": 75,
+            "mean_margin": 0.0082
+          },
+          "2": {
+            "acc": 0.84,
+            "n": 75,
+            "mean_margin": 0.0076
+          },
+          "4": {
+            "acc": 0.92,
+            "n": 75,
+            "mean_margin": 0.0089
+          }
+        },
+        "overall_acc": 0.8767,
+        "n_clips_x_deltas": 300
+      },
+      "qualcomm_probe": {
+        "acc": 0.5909,
+        "macro_f1": 0.4916,
+        "wd": 0.1,
+        "n_tr": 325,
+        "n_va": 66
+      }
+    }
+  }
+}
