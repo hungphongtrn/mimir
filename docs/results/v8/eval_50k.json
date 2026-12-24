@@ -1,0 +1,55 @@
+{
+  "ckpt": "checkpoints/mt_60m_50k/best.pt",
+  "step": 48000,
+  "val_metrics": {
+    "val_flow_v": 0.8562,
+    "val_flow_a": 0.8544,
+    "val_flow_w": 1.2323,
+    "val_flow_mean": 0.981,
+    "val_lm": 7.9721,
+    "val_ppl": 2898.83
+  },
+  "power_law_fit_flow_mean": {
+    "alpha": -0.0646,
+    "r2": 0.9583,
+    "intercept": 0.6643
+  },
+  "av_sync": {
+    "delta_-4": 0.9333,
+    "delta_-2": 0.92,
+    "delta_+2": 0.8933,
+    "delta_+4": 0.9067,
+    "overall": 0.9133,
+    "n_clips": 75
+  },
+  "cross_modal": {
+    "n_pool": 64,
+    "A_to_V_R1": 0.0781,
+    "A_to_V_R5": 0.2812,
+    "V_to_A_R1": 0.0312,
+    "V_to_A_R5": 0.0938
+  },
+  "norm_ratios": {
+    "V": 1.1288,
+    "A": 1.0869,
+    "W": 1.0516
+  },
+  "cremad": {
+    "feature_mode": "broadcast_1to4_from_cremad_pt",
+    "linear": {
+      "acc": 0.6067,
+      "macro_f1": 0.6067
+    },
+    "mlp": {
+      "acc": 0.6267,
+      "macro_f1": 0.6265
+    },
+    "causal_audio_swap": {
+      "clean_acc": 0.6267,
+      "audio_flip_to_target": 0.4267,
+      "retain_orig_label": 0.2367,
+      "any_pred_change": 0.66
+    }
+  },
+  "n_log_points": 25
+}

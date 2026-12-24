@@ -116,7 +116,7 @@ def eval_crossmodal_and_norms(model: MimirV6MultiToken, val_recs: List[dict], st
         cm_a[:, :, CH_AUDIO] = False
         with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=(device.type == "cuda")):
             hv_a, _, _ = model.encode_sequence(v, a, w, ht, cm_a)
-        pv_a = model.next_heads[CH_VISION].sample(hv_a[:, -2].float(), num_steps=16).mean(dim=0)
+        pv_a = model.next_heads[CH_VISION].sample(hv_a[:, -2].float(), num_steps=16).mean(dim=(0, 1))
         pred_a2v.append(pv_a.cpu())
         gt_v.append(v[0, -1].mean(dim=0).cpu())
 
@@ -125,7 +125,7 @@ def eval_crossmodal_and_norms(model: MimirV6MultiToken, val_recs: List[dict], st
         cm_v[:, :, CH_VISION] = False
         with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=(device.type == "cuda")):
             _, ha_v, _ = model.encode_sequence(v, a, w, ht, cm_v)
-        pa_v = model.next_heads[CH_AUDIO].sample(ha_v[:, -2].float(), num_steps=16).mean(dim=0)
+        pa_v = model.next_heads[CH_AUDIO].sample(ha_v[:, -2].float(), num_steps=16).mean(dim=(0, 1))
         pred_v2a.append(pa_v.cpu())
         gt_a.append(a[0, -1].mean(dim=0).cpu())
 
