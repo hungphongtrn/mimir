@@ -161,7 +161,7 @@ def main():
             0.518, 0.212, "3. Pure Shared Dense Backbone",
             [
                 "58.5M total (10L, d=512, 8H, SwiGLU)",
-                "Block-Causal Attn: bidir within t, causal tₖ ≤ t_q",
+                "Block-Causal Attn: bidir within $t$, causal $t_k \\leq t_q$",
                 "Per-head QK-Norm + 1D Temporal RoPE",
                 "Bitter Lesson: No MoT FFN split",
             ],
@@ -332,7 +332,7 @@ def main():
     ax_c.set_xticks(xh)
     ax_c.set_xticklabels(hs, fontsize=9.5, fontweight="bold", color=TEXT_DARK)
     ax_c.set_ylim(30, 74)
-    ax_c.set_xlabel("Prediction Horizon Δ  (t → label_{t+Δ})", fontsize=9.8, fontweight="bold", color=TEXT_DARK)
+    ax_c.set_xlabel("Prediction Horizon $\\Delta$  ($t \\rightarrow \\mathrm{label}_{t+\\Delta}$)", fontsize=9.8, fontweight="bold", color=TEXT_DARK)
     ax_c.set_ylabel("Qualcomm 3-Class Accuracy (%)", fontsize=9.6, fontweight="bold", color=TEXT_DARK)
     ax_c.set_title("(c) Emergent Temporal World Model\n(Future Action Anticipation, 0% Video Overlap)", fontsize=10.5, fontweight="bold", color=TEXT_DARK, pad=10)
     ax_c.grid(True, alpha=0.35, color="#CBD5E1", zorder=0)
