@@ -1,0 +1,13 @@
+{
+  "n_train": 1200,
+  "n_val": 300,
+  "n_val_actors": 18,
+  "saved_demos": {
+    "FEA": "results/v7/demo_raw/cremad_1067_IOM_FEA_XX.flv",
+    "SAD": "results/v7/demo_raw/cremad_1067_ITS_SAD_XX.flv",
+    "HAP": "results/v7/demo_raw/cremad_1059_IEO_HAP_HI.flv",
+    "ANG": "results/v7/demo_raw/cremad_1068_IEO_ANG_LO.flv",
+    "NEU": "results/v7/demo_raw/cremad_1046_IWL_NEU_XX.flv"
+  },
+  "elapsed_sec": 233.8
+}
