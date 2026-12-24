@@ -58,6 +58,14 @@ Mimir is a **58.5M pure shared dense Transformer** that predicts the next synchr
 - `scripts/` — `make_hero_figure.py`, `make_x_reel.py`, `make_phd_x_demo.py`, `extract_a100_multitoken.py`, `train_a100_multitoken.py`
 - `results/` — `mimir_hero_figure.png`, `v5/`, `v6/`, `v7/causal_swap_v7.json`, `v7/demos/` (preview PNGs committed; `.mp4` videos generated locally and gitignored)
 
+### Turnkey Training Quickstart (Any GPU: 3060 / 3090 / A100 / H100)
+```bash
+git clone https://github.com/hungphongtrn/mimir && cd mimir
+hf auth login
+python scripts/run_train.py --preset 60m --steps 30000
+```
+`scripts/run_train.py` downloads [`hungphongtrn/mimir-multitoken-2hz`](https://huggingface.co/datasets/hungphongtrn/mimir-multitoken-2hz) in parallel while auto-tuning `(micro_bs, grad_accum, grad_checkpoint)` for maximum safe throughput (`≤ 85%` VRAM), then launches pure-Flow `4V+4A+1W` training (`--preset` choices: `60m`, `120m`, `150m`, `250m`).
+
 ### Quick Reproducibility Checks
 ```bash
 # Re-generate the hero overview figure from verified JSON reports

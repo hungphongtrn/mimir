@@ -38,6 +38,8 @@ from mimir.model_v6 import MimirV6MultiToken, MultiTokenConfig
 
 PRESETS = {
     "58m": dict(n_v=4, n_a=4, n_w=1, latent_dim=768, d_model=512, n_layers=10, n_heads=8, ffn_hidden=1408, flow_hidden_dim=512, flow_layers=3, dropout=0.1, max_ticks=64),
+    "60m": dict(n_v=4, n_a=4, n_w=1, latent_dim=768, d_model=512, n_layers=10, n_heads=8, ffn_hidden=1408, flow_hidden_dim=512, flow_layers=3, dropout=0.1, max_ticks=64),
+    "120m": dict(n_v=4, n_a=4, n_w=1, latent_dim=768, d_model=768, n_layers=12, n_heads=12, ffn_hidden=2048, flow_hidden_dim=640, flow_layers=3, dropout=0.1, max_ticks=64),
     "150m": dict(n_v=4, n_a=4, n_w=1, latent_dim=768, d_model=896, n_layers=14, n_heads=14, ffn_hidden=2432, flow_hidden_dim=768, flow_layers=3, dropout=0.1, max_ticks=64),
     "250m": dict(n_v=4, n_a=4, n_w=1, latent_dim=768, d_model=1024, n_layers=16, n_heads=16, ffn_hidden=2816, flow_hidden_dim=896, flow_layers=3, dropout=0.1, max_ticks=64),
 }
