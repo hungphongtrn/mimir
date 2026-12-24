@@ -268,7 +268,9 @@ def main():
     ap.add_argument("--micro-bs", type=int, default=8)
     ap.add_argument("--grad-accum", type=int, default=4)
     ap.add_argument("--lr", type=float, default=2e-4)
+    ap.add_argument("--min-lr-ratio", type=float, default=0.1)
     ap.add_argument("--warmup", type=int, default=500)
+    ap.add_argument("--init-from", type=str, default="", help="Optional checkpoint weights for fresh stage-2 LR schedule")
     ap.add_argument("--flow-num-samples", type=int, default=4)
     ap.add_argument("--grad-checkpoint", action="store_true")
     ap.add_argument("--compile", action="store_true")
@@ -320,12 +322,16 @@ def main():
         opt.load_state_dict(ck["opt"])
         start_step = ck["step"]
         print(f"Resumed from {latest_p} at step {start_step}")
+    elif args.init_from:
+        ck = torch.load(args.init_from, map_location=device, weights_only=False)
+        (model._orig_mod if hasattr(model, "_orig_mod") else model).load_state_dict(ck["model"])
+        print(f"Initialized weights from {args.init_from} (fresh optimizer & cosine LR schedule: {args.lr:.2e} -> {args.lr*args.min_lr_ratio:.2e})")
 
     def _lr_at(step: int) -> float:
         if step < args.warmup:
             return args.lr * (step + 1) / max(1, args.warmup)
         prog = (step - args.warmup) / max(1, args.steps - args.warmup)
-        return args.lr * (0.1 + 0.9 * 0.5 * (1.0 + math.cos(math.pi * prog)))
+        return args.lr * (args.min_lr_ratio + (1.0 - args.min_lr_ratio) * 0.5 * (1.0 + math.cos(math.pi * prog)))
 
     def _sample_batch(bs: int):
         out = []
