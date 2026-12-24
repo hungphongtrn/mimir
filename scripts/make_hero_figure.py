@@ -301,18 +301,20 @@ def main():
     hs = ["+0.0s", "+1.0s", "+2.0s", "+3.0s"]
     xh = np.arange(len(hs))
     raw_y = [bb["raw_static"][h]["acc"] * 100 for h in hs]
+    flow_y = [bb["models"]["v5_medium"]["future_anticipation"][h]["acc"] * 100 for h in hs]
     det_y = [bb["models"]["v6_det_mse"]["future_anticipation"][h]["acc"] * 100 for h in hs]
     rvq_y = [bb["models"]["v6_rvq_ce"]["future_anticipation"][h]["acc"] * 100 for h in hs]
 
     # Shade future win region (+1s..+3s)
-    best_m_y = [max(det_y[i], rvq_y[i]) for i in range(4)]
+    best_m_y = [max(flow_y[i], det_y[i], rvq_y[i]) for i in range(4)]
     ax_c.fill_between(
         xh[1:], raw_y[1:], best_m_y[1:],
         color=EMERALD_SOFT, alpha=0.65, label="Mimir future win (+4.6 to +9.4 pts)", zorder=1,
     )
-    ax_c.plot(xh, raw_y, "o--", color=SLATE, lw=2.1, ms=6.5, label="Raw Static [DINOv2, RoBERTa]", zorder=3)
-    ax_c.plot(xh, det_y, "D-", color=AMBER, lw=2.4, ms=6.8, label="Mimir Det MSE (L2/10)", zorder=4)
-    ax_c.plot(xh, rvq_y, "^-", color=INDIGO, lw=2.5, ms=7.2, label="Mimir RVQ-CE (L7/10)", zorder=4)
+    ax_c.plot(xh, raw_y, "o--", color=SLATE, lw=2.0, ms=6.2, label="Raw Static [DINOv2, RoBERTa]", zorder=3)
+    ax_c.plot(xh, flow_y, "s-", color=EMERALD, lw=2.2, ms=6.2, label="Mimir Flow (L5/10)", zorder=4)
+    ax_c.plot(xh, det_y, "D-", color=AMBER, lw=2.2, ms=6.5, label="Mimir Det MSE (L2/10)", zorder=4)
+    ax_c.plot(xh, rvq_y, "^-", color=INDIGO, lw=2.4, ms=7.0, label="Mimir RVQ-CE (L7/10)", zorder=5)
 
     # Clean endpoint callouts
     ax_c.annotate(
@@ -331,12 +333,12 @@ def main():
 
     ax_c.set_xticks(xh)
     ax_c.set_xticklabels(hs, fontsize=9.5, fontweight="bold", color=TEXT_DARK)
-    ax_c.set_ylim(30, 74)
+    ax_c.set_ylim(27, 74)
     ax_c.set_xlabel("Prediction Horizon $\\Delta$  ($t \\rightarrow \\mathrm{label}_{t+\\Delta}$)", fontsize=9.8, fontweight="bold", color=TEXT_DARK)
     ax_c.set_ylabel("Qualcomm 3-Class Accuracy (%)", fontsize=9.6, fontweight="bold", color=TEXT_DARK)
     ax_c.set_title("(c) Emergent Temporal World Model\n(Future Action Anticipation, 0% Video Overlap)", fontsize=10.5, fontweight="bold", color=TEXT_DARK, pad=10)
     ax_c.grid(True, alpha=0.35, color="#CBD5E1", zorder=0)
-    ax_c.legend(fontsize=7.6, loc="lower left", frameon=True, facecolor="#FFFFFF", edgecolor=CARD_EDGE, bbox_to_anchor=(0.01, 0.14))
+    ax_c.legend(fontsize=7.2, loc="lower left", frameon=True, facecolor="#FFFFFF", edgecolor=CARD_EDGE, bbox_to_anchor=(0.01, 0.10))
 
     av_mt = v6["blockC"]["v6_multitok"]["av_sync"]["overall"] * 100
     av_det = v6["blockA"]["models"]["v6_det_mse_8k"]["av_sync"]["overall"] * 100

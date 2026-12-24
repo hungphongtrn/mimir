@@ -1,0 +1,24 @@
+{
+  "n_val": 300,
+  "protocol": "same-sentence cross-emotion audio swap (V_i, W_i fixed, A_i -> A_j with y_j != y_i)",
+  "models": {
+    "Text_Only_W": {
+      "clean_acc": 0.2167,
+      "audio_flip_to_target": 0.1933,
+      "retain_orig_label": 0.2167,
+      "any_pred_change": 0.0
+    },
+    "Mimir_RVQ_CE": {
+      "clean_acc": 0.43,
+      "audio_flip_to_target": 0.2933,
+      "retain_orig_label": 0.26,
+      "any_pred_change": 0.5933
+    },
+    "Mimir_Continuous_Flow": {
+      "clean_acc": 0.6067,
+      "audio_flip_to_target": 0.3767,
+      "retain_orig_label": 0.2433,
+      "any_pred_change": 0.6233
+    }
+  }
+}
