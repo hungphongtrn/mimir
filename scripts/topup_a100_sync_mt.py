@@ -18,11 +18,13 @@ import argparse
 import concurrent.futures
 import io
 import json
+import queue
 import random
 import sys
+import threading
 import time
 from pathlib import Path
-from typing import List, Set
+from typing import List, Optional, Set, Tuple
 
 import numpy as np
 import pyarrow.parquet as pq
@@ -124,44 +126,95 @@ def topup_shofo_train(bundle, out_dir: Path, manifest: dict, headers: dict, val_
         recs = []
         t0 = time.time()
         c0 = cursor
-        pbar = tqdm(total=min(clips_per_shard, len(pool_rows) - cursor), desc=f"Shofo-MT-s{next_shard_idx:02d}")
-        with concurrent.futures.ThreadPoolExecutor(max_workers=16) as pool:
-            futs = {}
-            while len(futs) < 32 and cursor < len(pool_rows):
+        target_n = min(clips_per_shard, len(pool_rows) - cursor)
+        pbar = tqdm(total=target_n, desc=f"Shofo-MT-s{next_shard_idx:02d}")
+
+        # 6-worker background download + PyAV decode prefetch pipeline -> bounded Queue(maxsize=16)
+        dec_q: queue.Queue = queue.Queue(maxsize=16)
+        row_q: queue.Queue = queue.Queue(maxsize=48)
+        stop_ev = threading.Event()
+        n_workers = 6
+        consumed_lock = threading.Lock()
+        consumed_counter = [0]
+
+        def _producer():
+            nonlocal cursor
+            while not stop_ev.is_set() and cursor < len(pool_rows):
                 r = pool_rows[cursor]
                 cursor += 1
-                futs[pool.submit(fetch_bytes, hf_hub_url(repo, r[0], repo_type="dataset"), headers, 25)] = r
-            while futs and len(recs) < clips_per_shard:
-                done_f, _ = concurrent.futures.wait(futs.keys(), return_when=concurrent.futures.FIRST_COMPLETED)
-                for fut in done_f:
-                    fn, vtt, _ = futs.pop(fut)
-                    if len(recs) < clips_per_shard and cursor < len(pool_rows):
-                        nr = pool_rows[cursor]
-                        cursor += 1
-                        futs[pool.submit(fetch_bytes, hf_hub_url(repo, nr[0], repo_type="dataset"), headers, 25)] = nr
-                    if len(recs) >= clips_per_shard:
+                with consumed_lock:
+                    consumed_counter[0] += 1
+                while not stop_ev.is_set():
+                    try:
+                        row_q.put(r, timeout=0.2)
+                        break
+                    except queue.Full:
                         continue
-                    cid = f"sh_tu_{next_shard_idx:02d}_{len(recs):04d}"
-                    assert cid not in val_ids
-                    b = fut.result()
-                    if not b:
+            for _ in range(n_workers):
+                while True:
+                    try:
+                        row_q.put(None, timeout=0.2)
+                        break
+                    except queue.Full:
+                        if stop_ev.is_set():
+                            return
+
+        def _worker():
+            while not stop_ev.is_set():
+                try:
+                    item = row_q.get(timeout=0.3)
+                except queue.Empty:
+                    continue
+                if item is None:
+                    break
+                fn, vtt, _ = item
+                b = fetch_bytes(hf_hub_url(repo, fn, repo_type="dataset"), headers, 25)
+                if not b:
+                    continue
+                dec = decode_mp4_va(b, max_ticks=48, need_audio=True, min_ticks=12)
+                if dec is None:
+                    continue
+                frames, wav, T = dec
+                tick_texts = parse_vtt_to_ticks(vtt, T, tick_sec=0.5)
+                if sum(1 for s in tick_texts if s.strip()) < 4:
+                    continue
+                while not stop_ev.is_set():
+                    try:
+                        dec_q.put((frames, wav, tick_texts, T), timeout=0.2)
+                        break
+                    except queue.Full:
                         continue
-                    dec = decode_mp4_va(b, max_ticks=48, need_audio=True, min_ticks=12)
-                    if dec is None:
-                        continue
-                    frames, wav, T = dec
-                    tick_texts = parse_vtt_to_ticks(vtt, T, tick_sec=0.5)
-                    if sum(1 for s in tick_texts if s.strip()) < 4:
-                        continue
-                    _, v_2x2 = encode_vision_1_and_4(bundle, frames)
-                    _, a_sub4 = encode_audio_1_and_4(bundle, wav, T)
-                    w_feat, ht = encode_text_ticks(bundle, tick_texts, batch_size=64)
-                    bpe = encode_bpe_list(bundle.text_tokenizer, tick_texts)
-                    recs.append(make_mt_record("shofo", cid, False, T, v_2x2, a_sub4, w_feat, ht, tick_texts, bpe))
-                    pbar.update(1)
+
+        prod_t = threading.Thread(target=_producer, daemon=True)
+        work_ts = [threading.Thread(target=_worker, daemon=True) for _ in range(n_workers)]
+        prod_t.start()
+        for wt in work_ts:
+            wt.start()
+
+        while len(recs) < target_n:
+            try:
+                item = dec_q.get(timeout=1.0)
+            except queue.Empty:
+                if not any(wt.is_alive() for wt in work_ts) and dec_q.empty():
+                    break
+                continue
+            frames, wav, tick_texts, T = item
+            cid = f"sh_tu_{next_shard_idx:02d}_{len(recs):04d}"
+            assert cid not in val_ids
+            _, v_2x2 = encode_vision_1_and_4(bundle, frames)
+            _, a_sub4 = encode_audio_1_and_4(bundle, wav, T)
+            w_feat, ht = encode_text_ticks(bundle, tick_texts, batch_size=64)
+            bpe = encode_bpe_list(bundle.text_tokenizer, tick_texts)
+            recs.append(make_mt_record("shofo", cid, False, T, v_2x2, a_sub4, w_feat, ht, tick_texts, bpe))
+            pbar.update(1)
+
+        stop_ev.set()
+        for wt in work_ts:
+            wt.join(timeout=1.0)
         pbar.close()
         if not recs:
             break
+        elapsed = time.time() - t0
         sh_name = f"shofo_mt_shard_{next_shard_idx:02d}.pt"
         sh_hrs = round(sum(r["num_ticks"] for r in recs) * 0.5 / 3600, 2)
         torch.save(recs, out_dir / sh_name)
@@ -171,7 +224,7 @@ def topup_shofo_train(bundle, out_dir: Path, manifest: dict, headers: dict, val_
         })
         manifest["total_hours_est"]["shofo"] = round(sum(s["hours"] for s in manifest["shards"] if s["source"] == "shofo"), 2)
         save_manifest(out_dir, manifest)
-        print(f"  Saved {sh_name}: {len(recs)} clips, {sh_hrs:.2f}h, {(out_dir/sh_name).stat().st_size/1e6:.1f} MB, {time.time()-t0:.0f}s (dir={dir_size_gb(out_dir):.2f} GB)")
+        print(f"  Saved {sh_name}: {len(recs)} clips ({len(recs)/max(elapsed,1):.2f} clips/s), {sh_hrs:.2f}h, {(out_dir/sh_name).stat().st_size/1e6:.1f} MB, {elapsed:.0f}s (dir={dir_size_gb(out_dir):.2f} GB)")
         next_shard_idx += 1
 
 
@@ -197,24 +250,81 @@ def topup_finevideo_train(bundle, out_dir: Path, manifest: dict, val_ids: Set[st
         recs, consumed = [], 0
         t0 = time.time()
         pbar = tqdm(total=clips_per_shard, desc=f"FineVid-MT-s{shard_idx:02d}")
-        for row in it:
-            consumed += 1
-            b = row.get("mp4")
-            meta = row.get("json") or {}
-            if not b or not meta:
+
+        # 1 stream producer + 6 parallel PyAV decode workers -> bounded Queue(maxsize=16)
+        raw_q: queue.Queue = queue.Queue(maxsize=16)
+        dec_q: queue.Queue = queue.Queue(maxsize=16)
+        stop_ev = threading.Event()
+        n_workers = 6
+        c_lock = threading.Lock()
+
+        def _fv_prod():
+            nonlocal consumed
+            for row in it:
+                if stop_ev.is_set():
+                    break
+                with c_lock:
+                    consumed += 1
+                b = row.get("mp4")
+                meta = row.get("json") or {}
+                if not b or not meta:
+                    continue
+                while not stop_ev.is_set():
+                    try:
+                        raw_q.put((b, meta), timeout=0.2)
+                        break
+                    except queue.Full:
+                        continue
+            for _ in range(n_workers):
+                while not stop_ev.is_set():
+                    try:
+                        raw_q.put(None, timeout=0.2)
+                        break
+                    except queue.Full:
+                        continue
+
+        def _fv_work():
+            while not stop_ev.is_set():
+                try:
+                    item = raw_q.get(timeout=0.3)
+                except queue.Empty:
+                    continue
+                if item is None:
+                    break
+                b, meta = item
+                dec = decode_mp4_va(b, max_ticks=48, need_audio=True, min_ticks=12)
+                if dec is None:
+                    continue
+                frames, wav, T = dec
+                utt_list = []
+                for seg in (meta.get("timecoded_text_to_speech") or meta.get("transcript") or []):
+                    if isinstance(seg, dict):
+                        utt_list.append((parse_ts(seg.get("start", 0)), parse_ts(seg.get("end", 0)), str(seg.get("text", ""))))
+                tick_texts = [""] * T
+                for st, en, txt in utt_list:
+                    ti = max(0, min(T - 1, int(st // 0.5)))
+                    tick_texts[ti] = (tick_texts[ti] + " " + txt.strip()).strip()
+                while not stop_ev.is_set():
+                    try:
+                        dec_q.put((frames, wav, tick_texts, T), timeout=0.2)
+                        break
+                    except queue.Full:
+                        continue
+
+        prod_t = threading.Thread(target=_fv_prod, daemon=True)
+        work_ts = [threading.Thread(target=_fv_work, daemon=True) for _ in range(n_workers)]
+        prod_t.start()
+        for wt in work_ts:
+            wt.start()
+
+        while len(recs) < clips_per_shard:
+            try:
+                item = dec_q.get(timeout=1.0)
+            except queue.Empty:
+                if not prod_t.is_alive() and not any(wt.is_alive() for wt in work_ts) and dec_q.empty():
+                    break
                 continue
-            dec = decode_mp4_va(b, max_ticks=48, need_audio=True, min_ticks=12)
-            if dec is None:
-                continue
-            frames, wav, T = dec
-            utt_list = []
-            for seg in (meta.get("timecoded_text_to_speech") or meta.get("transcript") or []):
-                if isinstance(seg, dict):
-                    utt_list.append((parse_ts(seg.get("start", 0)), parse_ts(seg.get("end", 0)), str(seg.get("text", ""))))
-            tick_texts = [""] * T
-            for st, en, txt in utt_list:
-                ti = max(0, min(T - 1, int(st // 0.5)))
-                tick_texts[ti] = (tick_texts[ti] + " " + txt.strip()).strip()
+            frames, wav, tick_texts, T = item
             _, v_2x2 = encode_vision_1_and_4(bundle, frames)
             _, a_sub4 = encode_audio_1_and_4(bundle, wav, T)
             w_feat, ht = encode_text_ticks(bundle, tick_texts, batch_size=64)
@@ -223,11 +333,14 @@ def topup_finevideo_train(bundle, out_dir: Path, manifest: dict, val_ids: Set[st
             assert cid not in val_ids
             recs.append(make_mt_record("finevideo", cid, False, T, v_2x2, a_sub4, w_feat, ht, tick_texts, bpe))
             pbar.update(1)
-            if len(recs) >= clips_per_shard:
-                break
+
+        stop_ev.set()
+        for wt in work_ts:
+            wt.join(timeout=1.0)
         pbar.close()
         if not recs:
             break
+        elapsed = time.time() - t0
         sh_name = f"finevideo_mt_shard_{shard_idx:02d}.pt"
         sh_hrs = round(sum(r["num_ticks"] for r in recs) * 0.5 / 3600, 2)
         torch.save(recs, out_dir / sh_name)
@@ -238,7 +351,7 @@ def topup_finevideo_train(bundle, out_dir: Path, manifest: dict, val_ids: Set[st
         done_hours += sh_hrs
         manifest["total_hours_est"]["finevideo"] = round(done_hours, 2)
         save_manifest(out_dir, manifest)
-        print(f"  Saved {sh_name}: {len(recs)} clips, {sh_hrs:.2f}h, {(out_dir/sh_name).stat().st_size/1e6:.1f} MB, {time.time()-t0:.0f}s (dir={dir_size_gb(out_dir):.2f} GB)")
+        print(f"  Saved {sh_name}: {len(recs)} clips ({len(recs)/max(elapsed,1):.2f} clips/s), {sh_hrs:.2f}h, {(out_dir/sh_name).stat().st_size/1e6:.1f} MB, {elapsed:.0f}s (dir={dir_size_gb(out_dir):.2f} GB)")
         shard_idx += 1
 
 
