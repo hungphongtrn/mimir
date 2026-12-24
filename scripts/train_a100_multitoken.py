@@ -19,6 +19,7 @@ Features:
 from __future__ import annotations
 
 import argparse
+import gc
 import json
 import math
 import random
@@ -62,27 +63,42 @@ def flow_loss_tokens(head, h: torch.Tensor, target: torch.Tensor, num_samples: i
     return F.mse_loss(v_pred, v_target)
 
 
-def load_shard_pool(data_dir: Path):
+def load_shard_manifest(data_dir: Path):
     manifest = json.loads((data_dir / "manifest.json").read_text())
     stats = torch.load(data_dir / "stats_mt.pt", map_location="cpu", weights_only=False)
-    by_mod: Dict[str, List[dict]] = {"sync": [], "aw": [], "w": []}
+    shard_paths: Dict[str, List[Path]] = {"sync": [], "aw": [], "w": []}
     for sh in manifest["shards"]:
         if sh["name"] == "val_mt.pt":
             continue
         p = data_dir / sh["name"]
         if not p.exists():
             continue
-        recs = torch.load(p, map_location="cpu", weights_only=False)
-        for r in recs:
-            if r["has_v"] and r["has_a"]:
-                by_mod["sync"].append(r)
-            elif r["has_a"]:
-                by_mod["aw"].append(r)
-            else:
-                by_mod["w"].append(r)
+        src = sh.get("source", "")
+        if src in ("shofo", "finevideo"):
+            shard_paths["sync"].append(p)
+        elif src == "librispeech":
+            shard_paths["aw"].append(p)
+        else:
+            shard_paths["w"].append(p)
     val_recs = torch.load(data_dir / "val_mt.pt", map_location="cpu", weights_only=False)
-    print(f"Loaded pool: sync={len(by_mod['sync'])}, aw={len(by_mod['aw'])}, w={len(by_mod['w'])}, val={len(val_recs)}")
-    return by_mod, val_recs, stats
+    print(f"Found shards: sync={len(shard_paths['sync'])}, aw={len(shard_paths['aw'])}, w={len(shard_paths['w'])}, val={len(val_recs)}")
+    return shard_paths, val_recs, stats
+
+
+def sample_shard_pool(shard_paths: Dict[str, List[Path]], max_sync: int = 4, max_aw: int = 3, max_w: int = 1):
+    """Load a bounded subset of fp16 shards into RAM (~3.5-4.0 GB max) to prevent System RAM OOM."""
+    gc.collect()
+    by_mod: Dict[str, List[dict]] = {"sync": [], "aw": [], "w": []}
+    for key, cap in (("sync", max_sync), ("aw", max_aw), ("w", max_w)):
+        cands = list(shard_paths[key])
+        random.shuffle(cands)
+        for p in cands[:cap]:
+            recs = torch.load(p, map_location="cpu", weights_only=False)
+            by_mod[key].extend(recs)
+            del recs
+    gc.collect()
+    print(f"  [POOL] Active RAM pool: sync={len(by_mod['sync'])}, aw={len(by_mod['aw'])}, w={len(by_mod['w'])}", flush=True)
+    return by_mod
 
 
 def collate_mt(recs: List[dict], stats: dict, max_ticks: int = 48):
@@ -309,7 +325,8 @@ def main():
 
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
-    by_mod, val_recs, stats = load_shard_pool(Path(args.data_dir))
+    shard_paths, val_recs, stats = load_shard_manifest(Path(args.data_dir))
+    by_mod = sample_shard_pool(shard_paths, max_sync=4, max_aw=3, max_w=1)
     if args.compile and device.type == "cuda":
         model = torch.compile(model)
 
@@ -349,6 +366,11 @@ def main():
 
     log_path = out_dir / "train_log.jsonl"
     best_val = float("inf")
+    if (out_dir / "best.pt").exists():
+        bck = torch.load(out_dir / "best.pt", map_location="cpu", weights_only=False)
+        best_val = float(bck.get("val", {}).get("val_flow_mean", float("inf")))
+        del bck
+        print(f"  [BEST] Existing best_val={best_val:.4f}")
     t0 = time.time()
     for step in range(start_step, args.steps):
         lr = _lr_at(step)
@@ -369,7 +391,12 @@ def main():
             elapsed = time.time() - t0
             print(f"step {step+1:5d}/{args.steps} | lr={lr:.2e} | loss={tot_loss:.4f} | v={info['flow_v']:.3f} a={info['flow_a']:.3f} w={info['flow_w']:.3f} lm={info['lm']:.3f} | {elapsed:.0f}s", flush=True)
 
+        if (step + 1) % 1000 == 0 and (step + 1) < args.steps:
+            del by_mod
+            by_mod = sample_shard_pool(shard_paths, max_sync=4, max_aw=3, max_w=1)
+
         if (step + 1) % args.eval_every == 0 or (step + 1) == args.steps:
+            gc.collect()
             ev = evaluate_val(model, val_recs, stats, device, batch_size=16)
             rec = {"step": step + 1, "lr": round(lr, 8), "train_loss": round(tot_loss, 4), "elapsed_s": round(time.time() - t0, 1), **ev}
             with open(log_path, "a") as lf:
@@ -388,9 +415,11 @@ def main():
                 print(f"  [BEST] Saved {best_p} @ step {step+1} (val_flow_mean={best_val:.4f})", flush=True)
 
         if (step + 1) % args.save_every == 0 or (step + 1) == args.steps:
+            gc.collect()
             raw_m = model._orig_mod if hasattr(model, "_orig_mod") else model
             torch.save({"step": step + 1, "cfg": PRESETS[args.preset], "model": raw_m.state_dict(), "opt": opt.state_dict()}, latest_p)
             print(f"  Saved {latest_p} @ step {step+1}", flush=True)
+            gc.collect()
 
         if args.hf_repo and (step + 1) % args.push_every == 0:
             push_to_hf(latest_p, args.hf_repo, step + 1)
