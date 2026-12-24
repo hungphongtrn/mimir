@@ -173,6 +173,81 @@ def compute_batch_loss(model: MimirV6MultiToken, batch, flow_num_samples: int, d
     return loss, {"flow_v": lv.item(), "flow_a": la.item(), "flow_w": lw.item(), "lm": lm_loss.item()}
 
 
+@torch.no_grad()
+def evaluate_val(model: MimirV6MultiToken, val_recs: List[dict], stats: dict, device: torch.device, batch_size: int = 16, flow_num_samples: int = 2) -> dict:
+    """Lightweight deterministic held-out validation eval (no DF noise, no stochastic dropout)."""
+    was_training = model.training
+    model.eval()
+    rng_state = torch.get_rng_state()
+    cuda_rng = torch.cuda.get_rng_state(device) if device.type == "cuda" else None
+    torch.manual_seed(0)
+    if device.type == "cuda":
+        torch.cuda.manual_seed(0)
+
+    sum_v = sum_a = sum_w = sum_lm = 0.0
+    n_v = n_a = n_w = n_lm = 0
+    for i in range(0, len(val_recs), batch_size):
+        chunk = val_recs[i : i + batch_size]
+        v, a, w, ht, present, valid, bpe_seqs = collate_mt(chunk, stats)
+        v, a, w = v.to(device), a.to(device), w.to(device)
+        ht, present, valid = ht.to(device), present.to(device), valid.to(device)
+        B, T = valid.shape
+        cm = ~present
+        with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=(device.type == "cuda")):
+            hv, ha, hw = model.encode_sequence(v, a, w, ht, cm)
+            m_v = present[:, 1:, CH_VISION] & valid[:, 1:] & valid[:, :-1]
+            m_a = present[:, 1:, CH_AUDIO] & valid[:, 1:] & valid[:, :-1]
+            m_w = present[:, 1:, CH_TEXT] & ht[:, 1:] & valid[:, 1:] & valid[:, :-1]
+            if m_v.any():
+                lv = flow_loss_tokens(model.next_heads[CH_VISION], hv[:, :-1][m_v].reshape(-1, hv.shape[-1]), v[:, 1:][m_v].reshape(-1, 768), flow_num_samples)
+                sum_v += float(lv.item()) * int(m_v.sum().item())
+                n_v += int(m_v.sum().item())
+            if m_a.any():
+                la = flow_loss_tokens(model.next_heads[CH_AUDIO], ha[:, :-1][m_a].reshape(-1, ha.shape[-1]), a[:, 1:][m_a].reshape(-1, 768), flow_num_samples)
+                sum_a += float(la.item()) * int(m_a.sum().item())
+                n_a += int(m_a.sum().item())
+            if m_w.any():
+                lw = flow_loss_tokens(model.next_heads[CH_TEXT], hw[:, :-1][m_w].reshape(-1, hw.shape[-1]), w[:, 1:][m_w].reshape(-1, 768), flow_num_samples)
+                sum_w += float(lw.item()) * int(m_w.sum().item())
+                n_w += int(m_w.sum().item())
+            lm_conds, lm_tgts = [], []
+            for bi in range(B):
+                for ti in range(T - 1):
+                    if m_w[bi, ti] and bpe_seqs[bi][ti + 1]:
+                        lm_conds.append(hw[bi, ti, 0])
+                        lm_tgts.append(bpe_seqs[bi][ti + 1])
+            if lm_conds:
+                cond_t = torch.stack(lm_conds[:128], dim=0)
+                max_l = max(len(s) for s in lm_tgts[:128])
+                tgt_pad = torch.full((len(cond_t), max_l), 1, dtype=torch.long, device=device)
+                for j, s in enumerate(lm_tgts[:128]):
+                    tgt_pad[j, : len(s)] = torch.tensor(s, dtype=torch.long, device=device)
+                logits, _ = model.subword_lm(cond_t, tgt_pad)
+                n_toks = int((tgt_pad != 1).sum().item())
+                lm_loss = F.cross_entropy(logits.reshape(-1, logits.shape[-1]), tgt_pad.reshape(-1), ignore_index=1)
+                sum_lm += float(lm_loss.item()) * max(1, n_toks)
+                n_lm += max(1, n_toks)
+
+    torch.set_rng_state(rng_state)
+    if cuda_rng is not None:
+        torch.cuda.set_rng_state(cuda_rng, device)
+    if was_training:
+        model.train()
+
+    fv = sum_v / max(1, n_v)
+    fa = sum_a / max(1, n_a)
+    fw = sum_w / max(1, n_w)
+    lm = sum_lm / max(1, n_lm)
+    return {
+        "val_flow_v": round(fv, 4),
+        "val_flow_a": round(fa, 4),
+        "val_flow_w": round(fw, 4),
+        "val_flow_mean": round((fv + fa + fw) / 3.0, 4),
+        "val_lm": round(lm, 4),
+        "val_ppl": round(math.exp(min(lm, 20.0)), 2),
+    }
+
+
 def push_to_hf(ckpt_path: Path, hf_repo: str, step: int):
     try:
         from huggingface_hub import HfApi
@@ -199,7 +274,8 @@ def main():
     ap.add_argument("--compile", action="store_true")
     ap.add_argument("--hf-repo", type=str, default="")
     ap.add_argument("--push-every", type=int, default=2000)
-    ap.add_argument("--save-every", type=int, default=1000)
+    ap.add_argument("--save-every", type=int, default=2000)
+    ap.add_argument("--eval-every", type=int, default=2000)
     ap.add_argument("--smoke-test", action="store_true")
     args = ap.parse_args()
 
@@ -265,6 +341,8 @@ def main():
                 out.append(random.choice(by_mod["sync"]))
         return collate_mt(out, stats)
 
+    log_path = out_dir / "train_log.jsonl"
+    best_val = float("inf")
     t0 = time.time()
     for step in range(start_step, args.steps):
         lr = _lr_at(step)
@@ -282,12 +360,31 @@ def main():
         opt.step()
 
         if (step + 1) % 50 == 0 or step == start_step:
-            print(f"step {step+1:5d}/{args.steps} | lr={lr:.2e} | loss={tot_loss:.4f} | v={info['flow_v']:.3f} a={info['flow_a']:.3f} w={info['flow_w']:.3f} lm={info['lm']:.3f} | {time.time()-t0:.0f}s")
+            elapsed = time.time() - t0
+            print(f"step {step+1:5d}/{args.steps} | lr={lr:.2e} | loss={tot_loss:.4f} | v={info['flow_v']:.3f} a={info['flow_a']:.3f} w={info['flow_w']:.3f} lm={info['lm']:.3f} | {elapsed:.0f}s", flush=True)
+
+        if (step + 1) % args.eval_every == 0 or (step + 1) == args.steps:
+            ev = evaluate_val(model, val_recs, stats, device, batch_size=16)
+            rec = {"step": step + 1, "lr": round(lr, 8), "train_loss": round(tot_loss, 4), "elapsed_s": round(time.time() - t0, 1), **ev}
+            with open(log_path, "a") as lf:
+                lf.write(json.dumps(rec) + "\n")
+            print(
+                f"  [EVAL step {step+1:5d}] flow_mean={ev['val_flow_mean']:.4f} "
+                f"(v={ev['val_flow_v']:.4f} a={ev['val_flow_a']:.4f} w={ev['val_flow_w']:.4f}) "
+                f"| lm={ev['val_lm']:.4f} | ppl={ev['val_ppl']:.2f}",
+                flush=True,
+            )
+            if ev["val_flow_mean"] < best_val:
+                best_val = ev["val_flow_mean"]
+                raw_m = model._orig_mod if hasattr(model, "_orig_mod") else model
+                best_p = out_dir / "best.pt"
+                torch.save({"step": step + 1, "cfg": PRESETS[args.preset], "val": ev, "model": raw_m.state_dict()}, best_p)
+                print(f"  [BEST] Saved {best_p} @ step {step+1} (val_flow_mean={best_val:.4f})", flush=True)
 
         if (step + 1) % args.save_every == 0 or (step + 1) == args.steps:
             raw_m = model._orig_mod if hasattr(model, "_orig_mod") else model
             torch.save({"step": step + 1, "cfg": PRESETS[args.preset], "model": raw_m.state_dict(), "opt": opt.state_dict()}, latest_p)
-            print(f"  Saved {latest_p} @ step {step+1}")
+            print(f"  Saved {latest_p} @ step {step+1}", flush=True)
 
         if args.hf_repo and (step + 1) % args.push_every == 0:
             push_to_hf(latest_p, args.hf_repo, step + 1)
