@@ -1,6 +1,6 @@
 # MIMIR: Unified Continuous Multimodal World Modeling on a 2 Hz Internal Clock
 
-![Mimir Hero Overview](results/mimir_hero_figure.png)
+![Mimir Hero Overview](docs/results/mimir_hero_figure.png)
 
 Mimir is a **58.5M pure shared dense Transformer** that predicts the next synchronized slice of vision, audio, and language on a **uniform 2 Hz (Δt = 0.5 s) internal clock** using **strictly unimodal frozen encoders** (`DINOv2-wReg-base` + `WavLM-base-plus` + `RoBERTa-base`)—**zero CLIP/SigLIP/CLAP** and **zero pretrained LLM**. Rather than quantizing perception into discrete tokens, Mimir models all three modalities jointly with **per-channel MAR-style continuous Flow-Matching heads** (+ a lightweight causal subword BPE head on text), preserving manifold norm (`≈ 1.0`) and fine-grained prosody. All v1–v7 experiments and real-time demos were trained and evaluated on a **single NVIDIA RTX 3060 (12 GB VRAM)**.
 
@@ -40,7 +40,7 @@ Mimir is a **58.5M pure shared dense Transformer** that predicts the next synchr
 - **Scale ceiling on a single 12 GB GPU:** Current main models are `58.5M` params trained on `~132h` (`~8.5×` more sync video than v4, still tiny compared to frontier video/audio pretraining). `v5_large` (`126M`) and full multi-token scaling are staged for A100 training (`scripts/train_a100_multitoken.py`).
 - **Static-frame anchoring on short horizons:** With 1 CLS vision token per tick, Copy-Previous remains a strong baseline for low-motion `t+0.5s` vision frames; `4V+4A+1W` multi-token pilot improves AV-Sync (`87% → 94%`), but scaling it beyond 600 clips requires more compute.
 - **Paradigm trade-offs are real:** Continuous Flow preserves prosody (`65.0%` vs `43.7%` RVQ on `CREMA-D`, `37.7%` vs `29.3%` causal audio-flip) and manifold norm (`≈ 1.08`), whereas `v6_det_mse` edges out Flow on binary AV-Sync (`97.3%`) and `v6_rvq_ce` leads on `+2s/+3s` Qualcomm future action anticipation (`50.0% / 57.8%` vs Flow `43.9% / 46.9%`).
-- **Audio-patch demo nuance:** On the single same-sentence `.flv` pair in `demo_raw` (`1068_IEO_ANG_LO` ↔ `1059_IEO_HAP_HI`), swapping happy audio onto the angry face lowers Flow's Angry confidence (`97.7% → 70.3%`) while destabilizing RVQ to `Fear (77.0%)`, rather than cleanly flipping argmax to Happy on that specific clip. Full population-level causal swap across all 300 val clips is reported in `results/v7/causal_swap_v7.json`.
+- **Audio-patch demo nuance:** On the single same-sentence `.flv` pair in `demo_raw` (`1068_IEO_ANG_LO` ↔ `1059_IEO_HAP_HI`), swapping happy audio onto the angry face lowers Flow's Angry confidence (`97.7% → 70.3%`) while destabilizing RVQ to `Fear (77.0%)`, rather than cleanly flipping argmax to Happy on that specific clip. Full population-level causal swap across all 300 val clips is reported in `docs/results/v7/causal_swap_v7.json`.
 - **Clean transcripts only in v3+:** Unvalidated `whisper-tiny` ASR was removed after v2; v3–v7 use only dataset-provided verified transcripts (`Shofo`, `FineVideo`, `Qualcomm`, `LibriSpeech`, `TinyStories`, `FineWeb-Edu`, `CREMA-D`).
 
 ---
@@ -48,15 +48,15 @@ Mimir is a **58.5M pure shared dense Transformer** that predicts the next synchr
 ## Reports & Repo Map
 
 ### Experiment Reports
-- [**RESULTS_V7_PROSODY.md**](RESULTS_V7_PROSODY.md) — `CREMA-D` prosodic emotion, `Qualcomm` proactive intervention, RTX 3060 latency, and 1× split-screen demos
-- [**RESULTS_V6.md**](RESULTS_V6.md) — Iso-compute Flow vs. Det MSE vs. RVQ-CE ablation, layer-sweep & future anticipation probes, `4V+4A+1W` multi-token pilot
-- [**RESULTS_V5.md**](RESULTS_V5.md) — `132h` disjoint data scaling (`6h → 25h → 132h`), compute scaling, `ΔPPL`, AV-Sync, and linear probes
-- Earlier iterations: [RESULTS_V4.md](RESULTS_V4.md) · [RESULTS_V3.md](RESULTS_V3.md) · [RESULTS_V2.md](RESULTS_V2.md) · [RESULTS.md](RESULTS.md)
+- [**docs/RESULTS_V7_PROSODY.md**](docs/RESULTS_V7_PROSODY.md) — `CREMA-D` prosodic emotion, `Qualcomm` proactive intervention, RTX 3060 latency, and 1× split-screen demos
+- [**docs/RESULTS_V6.md**](docs/RESULTS_V6.md) — Iso-compute Flow vs. Det MSE vs. RVQ-CE ablation, layer-sweep & future anticipation probes, `4V+4A+1W` multi-token pilot
+- [**docs/RESULTS_V5.md**](docs/RESULTS_V5.md) — `132h` disjoint data scaling (`6h → 25h → 132h`), compute scaling, `ΔPPL`, AV-Sync, and linear probes
+- Earlier iterations: [RESULTS_V4.md](docs/RESULTS_V4.md) · [RESULTS_V3.md](docs/RESULTS_V3.md) · [RESULTS_V2.md](docs/RESULTS_V2.md) · [RESULTS.md](docs/RESULTS.md)
 
 ### Key Code & Artifacts
-- `src/mimir/` — `model_v4.py` (Pure Shared Dense + QK-Norm + DF + MAR Flow), `model_v6.py` (`DetMSE`, `RVQ`, `MultiToken`), `encoders.py`, `rvq.py`
-- `scripts/` — `make_hero_figure.py`, `make_x_reel.py`, `make_phd_x_demo.py`, `extract_a100_multitoken.py`, `train_a100_multitoken.py`
-- `results/` — `mimir_hero_figure.png`, `v5/`, `v6/`, `v7/causal_swap_v7.json`, `v7/demos/` (preview PNGs committed; `.mp4` videos generated locally and gitignored)
+- `src/mimir/` — `model_v4.py` (Pure Shared Dense + QK-Norm + DF + MAR Flow), `model_v6.py` (`DetMSE`, `RVQ`, `MultiToken`), `encoders.py`, `rvq.py` (superseded v1–v2 helpers archived in `src/mimir/legacy/`)
+- `scripts/` — `run_train.py`, `train_a100_multitoken.py`, `extract_a100_multitoken.py`, `make_hero_figure.py`, `make_x_reel.py`, `make_phd_x_demo.py`
+- `docs/results/` — `mimir_hero_figure.png`, `v4/`, `v5/`, `v6/`, `v7/causal_swap_v7.json`, `v7/demos/` (preview PNGs committed; `.mp4` videos gitignored)
 
 ### Turnkey Training Quickstart (Any GPU: 3060 / 3090 / A100 / H100)
 ```bash
