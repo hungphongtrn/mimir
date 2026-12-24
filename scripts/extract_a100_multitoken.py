@@ -24,10 +24,14 @@ import concurrent.futures
 import io
 import json
 import random
+import sys
 import time
 import urllib.request
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import numpy as np
 import pyarrow.parquet as pq

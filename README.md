@@ -1,25 +1,68 @@
-# Mimir
+# MIMIR: Unified Continuous Multimodal World Modeling on a 2 Hz Internal Clock
 
-**Mimir** is a compact research prototype exploring a **Block-Causal Multi-Channel World Model** over synchronized, purely-unimodal pretrained latent spaces:
+![Mimir Hero Overview](results/mimir_hero_figure.png)
 
-- **Vision channel (`V`):** `facebook/dinov2-with-registers-base` (768-d, frozen)
-- **Audio channel (`A`):** `microsoft/wavlm-base-plus` (768-d, frozen)
-- **Text channel (`W`):** `roberta-base` (768-d, frozen)
+Mimir is a **58.5M pure shared dense Transformer** that predicts the next synchronized slice of vision, audio, and language on a **uniform 2 Hz (Δt = 0.5 s) internal clock** using **strictly unimodal frozen encoders** (`DINOv2-wReg-base` + `WavLM-base-plus` + `RoBERTa-base`)—**zero CLIP/SigLIP/CLAP** and **zero pretrained LLM**. Rather than quantizing perception into discrete tokens, Mimir models all three modalities jointly with **per-channel MAR-style continuous Flow-Matching heads** (+ a lightweight causal subword BPE head on text), preserving manifold norm (`≈ 1.0`) and fine-grained prosody. All v1–v7 experiments and real-time demos were trained and evaluated on a **single NVIDIA RTX 3060 (12 GB VRAM)**.
 
-Videos are sliced into synchronized ticks of `Δt = 0.5s` (2 Hz). At each tick `t`, the three modality tokens `[v_t, a_t, w_t]` remain separate (no early pooling), attend **bidirectionally within tick `t`**, and attend **strictly causally across ticks (`t_k <= t_q`)** with shared temporal RoPE per tick.
+---
 
-> **Strict unimodal constraint:** None of the three encoders are multimodally pretrained (no CLIP, SigLIP, CLAP, etc.). `faster-whisper` (`tiny`) is used **solely during offline preprocessing** to obtain word-level timestamps when the source dataset lacks them.
+## Key Verified Results
 
-## Repository Layout
+| Area | Metric / Comparison | Result |
+|---|---|---|
+| **Data Scaling (`v4 → v5`, 58.5M)** | Real-video held-out LM PPL (`Shofo`, `6h → 25h → 132h`) | `17,359 → 1,578 → 33` (**526×↓**) |
+| **Compute Scaling (`v5`, 132h, 58.5M)** | Val Flow velocity MSE (`τ=0.5`, `1k → 8k` steps) | `1.094 → 0.989 → 0.930 → 0.905` (`α = −0.091, R² = 0.94`) |
+| **Reference Floors (`Shofo` val)** | Blind (`v=0`) / Copy-Previous Flow MSE | `1.947` / `1.244` (Mimir `8k` = **`0.905`**) |
+| **Paradigm Ablation (`v6`, 8k steps)** | Same-clip AV-Sync accuracy (`±1–2s`) | `97.3%` (Det MSE) · `88.3%` (RVQ-CE) |
+| **Multi-Token Pilot (`v6`, 600 clips)** | AV-Sync accuracy: `1V+1A+1W` vs. `4V+4A+1W` | `87.0% → 94.0%` (**+7.0 pts**) |
+| **Future Action Anticipation (`v6`)** | `Qualcomm` 3-class (`t → label_{t+Δ}`, 0% video overlap) | `+9.1 pts` (`+1s`, Det), `+7.6 pts` (`+2s`, RVQ), `+9.4 pts` (`+3s`, RVQ) vs. Raw Static |
+| **Prosodic Emotion (`v7`, `CREMA-D`)** | Speaker-disjoint 6-class MLP accuracy (frozen backbone, chance `16.7%`) | **`65.0%`** (Flow) vs. `62.3%` (Static `[V,A,W]`) · `43.7%` (RVQ-CE, **`−21.3 pts`**) · `21.7%` (Text-Only) |
+| **Causal Audio-Swap (`v7`, 300 val)** | Same-sentence cross-emotion swap (`V, W` fixed, `A` swapped) | **`37.7%`** flip to audio (`62.3%` change, Flow) vs. `29.3%` (RVQ-CE) · `0.0%` change (Text-Only) |
+| **Proactive Intervention (`v7`)** | `Qualcomm` `P(Feedback in +1–2s)` AUROC | `0.575` (Raw Static) → **`0.660`** (**+8.6 pts**, RVQ-CE) |
+| **Real-Time Speed (`RTX 3060 bf16`)** | Backbone latency per 20-tick forward pass | **`7.67 ms`** / `500 ms` tick (**65.2×** real-time headroom) |
 
-- `src/mimir/encoders.py` — Frozen unimodal DINOv2, WavLM, and RoBERTa wrappers
-- `src/mimir/data.py` — Clip dataset, train-split z-score standardization, word vocabulary
-- `src/mimir/model.py` — Block-Causal Multi-Channel Transformer with Deterministic and Flow-Matching (MAR-style) heads
-- `src/mimir/losses.py` — Cosine+SmoothL1, Rectified Flow-Matching, stochastic channel dropout, text CE losses
-- `src/mimir/eval_metrics.py` — Next-tick retrieval (R@1/5/10), cross-modal prediction, sample diversity, and attention flow analysis
-- `scripts/extract_features.py` — Streaming Hugging Face dataset extraction (decodes in memory, deletes raw videos immediately, keeps 5 small val clips)
-- `scripts/train.py` — Unified trainer for Exp A (dropout ablation) and Exp B (flow-matching head)
-- `scripts/evaluate.py` — Comprehensive held-out evaluation + qualitative text decoding
-- `scripts/make_plots.py` — Generates figures in `results/`
+---
 
-See `RESULTS.md` for full experimental results and takeaways.
+## Architecture
+
+1. **Frozen Unimodal Encoders (Zero Cross-Modal Pretraining):**
+   - **Vision (`V`):** `facebook/dinov2-with-registers-base` (`768-d`; CLS in v1–v5, `2×2` spatial patches in `4V+4A+1W`)
+   - **Audio (`A`):** `microsoft/wavlm-base-plus` (`768-d`; 0.5 s mean-pool in v1–v5, 4×125 ms / 8 Hz subframes in `4V+4A+1W`)
+   - **Text (`W`):** `roberta-base` (`768-d` + RoBERTa BPE IDs)
+2. **2 Hz Synchronized Internal Clock:** Separate modality tokens `[V_t, A_t, W_t]` per tick (no early pooling), **Diffusion-Forcing** input noise (`p=0.5` clean, `p=0.5` `σ ~ U(0.02, 0.15)`), and **stochastic channel dropout** (applied only to present modalities; zero loss on absent channels).
+3. **Pure Shared Dense Backbone (`58.5M`):** `10L, d=512, 8H, SwiGLU`, **block-causal attention** (bidirectional within tick `t`, causal `t_k ≤ t_q`), per-head **QK-Norm**, and **1D Temporal RoPE**. No modality-specific FFN split (Bitter Lesson).
+4. **Continuous Flow + BPE Heads:** Per-channel 3-layer AdaLN **MAR Flow-Matching heads** (`flow_num_samples=4`) plus a 2-layer causal subword LM head (`50k` BPE).
+
+---
+
+## Honest Limitations
+
+- **Scale ceiling on a single 12 GB GPU:** Current main models are `58.5M` params trained on `~132h` (`~8.5×` more sync video than v4, still tiny compared to frontier video/audio pretraining). `v5_large` (`126M`) and full multi-token scaling are staged for A100 training (`scripts/train_a100_multitoken.py`).
+- **Static-frame anchoring on short horizons:** With 1 CLS vision token per tick, Copy-Previous remains a strong baseline for low-motion `t+0.5s` vision frames; `4V+4A+1W` multi-token pilot improves AV-Sync (`87% → 94%`), but scaling it beyond 600 clips requires more compute.
+- **Paradigm trade-offs are real:** Continuous Flow preserves prosody (`65.0%` vs `43.7%` RVQ on `CREMA-D`, `37.7%` vs `29.3%` causal audio-flip) and manifold norm (`≈ 1.08`), whereas `v6_det_mse` edges out Flow on binary AV-Sync (`97.3%`) and `v6_rvq_ce` leads on `+2s/+3s` Qualcomm future action anticipation (`50.0% / 57.8%` vs Flow `43.9% / 46.9%`).
+- **Audio-patch demo nuance:** On the single same-sentence `.flv` pair in `demo_raw` (`1068_IEO_ANG_LO` ↔ `1059_IEO_HAP_HI`), swapping happy audio onto the angry face lowers Flow's Angry confidence (`97.7% → 70.3%`) while destabilizing RVQ to `Fear (77.0%)`, rather than cleanly flipping argmax to Happy on that specific clip. Full population-level causal swap across all 300 val clips is reported in `results/v7/causal_swap_v7.json`.
+- **Clean transcripts only in v3+:** Unvalidated `whisper-tiny` ASR was removed after v2; v3–v7 use only dataset-provided verified transcripts (`Shofo`, `FineVideo`, `Qualcomm`, `LibriSpeech`, `TinyStories`, `FineWeb-Edu`, `CREMA-D`).
+
+---
+
+## Reports & Repo Map
+
+### Experiment Reports
+- [**RESULTS_V7_PROSODY.md**](RESULTS_V7_PROSODY.md) — `CREMA-D` prosodic emotion, `Qualcomm` proactive intervention, RTX 3060 latency, and 1× split-screen demos
+- [**RESULTS_V6.md**](RESULTS_V6.md) — Iso-compute Flow vs. Det MSE vs. RVQ-CE ablation, layer-sweep & future anticipation probes, `4V+4A+1W` multi-token pilot
+- [**RESULTS_V5.md**](RESULTS_V5.md) — `132h` disjoint data scaling (`6h → 25h → 132h`), compute scaling, `ΔPPL`, AV-Sync, and linear probes
+- Earlier iterations: [RESULTS_V4.md](RESULTS_V4.md) · [RESULTS_V3.md](RESULTS_V3.md) · [RESULTS_V2.md](RESULTS_V2.md) · [RESULTS.md](RESULTS.md)
+
+### Key Code & Artifacts
+- `src/mimir/` — `model_v4.py` (Pure Shared Dense + QK-Norm + DF + MAR Flow), `model_v6.py` (`DetMSE`, `RVQ`, `MultiToken`), `encoders.py`, `rvq.py`
+- `scripts/` — `make_hero_figure.py`, `make_x_reel.py`, `make_phd_x_demo.py`, `extract_a100_multitoken.py`, `train_a100_multitoken.py`
+- `results/` — `mimir_hero_figure.png`, `v5/`, `v6/`, `v7/causal_swap_v7.json`, `v7/demos/` (preview PNGs committed; `.mp4` videos generated locally and gitignored)
+
+### Quick Reproducibility Checks
+```bash
+# Re-generate the hero overview figure from verified JSON reports
+.venv/bin/python scripts/make_hero_figure.py
+
+# Smoke-test the A100 pure-Flow 4V+4A+1W training script
+.venv/bin/python scripts/train_a100_multitoken.py --preset 150m --grad-checkpoint --smoke-test
+```
