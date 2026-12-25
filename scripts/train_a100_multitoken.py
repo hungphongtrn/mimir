@@ -430,6 +430,9 @@ def main():
     ap.add_argument("--push-every", type=int, default=2000)
     ap.add_argument("--save-every", type=int, default=2000)
     ap.add_argument("--eval-every", type=int, default=2000)
+    ap.add_argument("--wandb-project", type=str, default="")
+    ap.add_argument("--wandb-name", type=str, default="")
+    ap.add_argument("--wandb-entity", type=str, default="")
     ap.add_argument("--smoke-test", action="store_true")
     args = ap.parse_args()
 
@@ -556,8 +559,29 @@ def main():
         best_val = float(bck.get("val", {}).get("val_flow_mean", float("inf")))
         del bck
 
+    wandb_run = None
+    if rank == 0 and args.wandb_project:
+        try:
+            import wandb
+            wb_cfg = {**vars(args), "n_params": n_params, "world_size": world_size, "global_bs": args.micro_bs * args.grad_accum * world_size}
+            wandb_run = wandb.init(
+                project=args.wandb_project,
+                name=args.wandb_name or Path(args.out_dir).name,
+                entity=args.wandb_entity or None,
+                config=wb_cfg,
+                resume="allow",
+            )
+            print(f"[WANDB] Logging enabled -> project={args.wandb_project}, run={wandb_run.name}", flush=True)
+        except ImportError:
+            print("[WANDB WARN] wandb is not installed; continuing without W&B logging.", flush=True)
+        except Exception as e:
+            print(f"[WANDB WARN] wandb.init failed ({e}); continuing without W&B logging.", flush=True)
+
     t0 = time.time()
     last_step = start_step
+    last_log_t = t0
+    last_log_step = start_step
+    global_bs = args.micro_bs * args.grad_accum * world_size
     for step in range(start_step, args.steps):
         lr = _lr_at(step)
         for pg in opt.param_groups:
@@ -575,13 +599,31 @@ def main():
         last_step = step + 1
 
         if rank == 0 and ((step + 1) % 50 == 0 or step == start_step):
-            elapsed = time.time() - t0
+            now = time.time()
+            elapsed = now - t0
+            step_time_s = (now - last_log_t) / max(1, (step + 1) - last_log_step)
+            last_log_t = now
+            last_log_step = step + 1
             print(
                 f"step {step+1:5d}/{args.steps} | lr={lr:.2e} | loss={tot_loss:.4f} | "
                 f"v={info['flow_v']:.3f} a={info['flow_a']:.3f} w={info['flow_w']:.3f} lm={info['lm']:.3f} | "
-                f"global_bs={args.micro_bs * args.grad_accum * world_size} | {elapsed:.0f}s",
+                f"global_bs={global_bs} | {elapsed:.0f}s",
                 flush=True,
             )
+            if wandb_run is not None:
+                wandb_run.log(
+                    {
+                        "train/loss": tot_loss,
+                        "train/flow_v": info["flow_v"],
+                        "train/flow_a": info["flow_a"],
+                        "train/flow_w": info["flow_w"],
+                        "train/lm": info["lm"],
+                        "train/lr": lr,
+                        "train/step_time_s": step_time_s,
+                        "train/clips_seen": (step + 1) * global_bs,
+                    },
+                    step=step + 1,
+                )
 
         if (not preload_all) and (step + 1) % 1000 == 0 and (step + 1) < args.steps:
             del by_mod
@@ -599,6 +641,18 @@ def main():
                 f"| lm={ev['val_lm']:.4f} | ppl={ev['val_ppl']:.2f}",
                 flush=True,
             )
+            if wandb_run is not None:
+                wandb_run.log(
+                    {
+                        "val/flow_v": ev["val_flow_v"],
+                        "val/flow_a": ev["val_flow_a"],
+                        "val/flow_w": ev["val_flow_w"],
+                        "val/flow_mean": ev["val_flow_mean"],
+                        "val/lm": ev["val_lm"],
+                        "val/ppl": ev["val_ppl"],
+                    },
+                    step=step + 1,
+                )
             if ev["val_flow_mean"] < best_val:
                 best_val = ev["val_flow_mean"]
                 best_p = out_dir / "best.pt"
@@ -640,6 +694,17 @@ def main():
         }
         (out_dir / "train_summary.json").write_text(json.dumps(summary, indent=2))
         print(f"[FINAL] Saved {final_p} & train_summary.json:\n{json.dumps(summary, indent=2)}", flush=True)
+        if wandb_run is not None:
+            wb_final = {}
+            for k, v in final_ev.items():
+                wb_final[f"val/{k.replace('val_', '')}"] = v
+            if av_sync:
+                wb_final["val/av_sync_overall"] = av_sync["overall"]
+                for k, v in av_sync.items():
+                    if k.startswith("delta_"):
+                        wb_final[f"val/av_sync_{k}"] = v
+            wandb_run.log(wb_final, step=last_step)
+            wandb_run.finish()
 
     if is_ddp:
         dist.barrier()
