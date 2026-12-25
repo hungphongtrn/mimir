@@ -1,0 +1,81 @@
+{
+  "n_train": 1200,
+  "n_val": 300,
+  "feature_mode": "native_4V4A1W",
+  "baselines": {
+    "Text_Only_1W": {
+      "linear": {
+        "acc": 0.2267,
+        "macro_f1": 0.2004
+      },
+      "mlp": {
+        "acc": 0.2267,
+        "macro_f1": 0.2137
+      }
+    },
+    "Vision_Only_4V": {
+      "linear": {
+        "acc": 0.4367,
+        "macro_f1": 0.4179
+      },
+      "mlp": {
+        "acc": 0.43,
+        "macro_f1": 0.4131
+      }
+    },
+    "Audio_Only_4A": {
+      "linear": {
+        "acc": 0.64,
+        "macro_f1": 0.6326
+      },
+      "mlp": {
+        "acc": 0.6233,
+        "macro_f1": 0.6241
+      }
+    },
+    "Static_Concat_4V4A1W": {
+      "linear": {
+        "acc": 0.63,
+        "macro_f1": 0.6245
+      },
+      "mlp": {
+        "acc": 0.64,
+        "macro_f1": 0.6345
+      }
+    }
+  },
+  "mimir": {
+    "mt_60m_50k_best": {
+      "linear": {
+        "acc": 0.63,
+        "macro_f1": 0.6288
+      },
+      "mlp": {
+        "acc": 0.6367,
+        "macro_f1": 0.6376
+      },
+      "causal_audio_swap": {
+        "clean_acc": 0.6367,
+        "audio_flip_to_target": 0.4567,
+        "retain_orig_label": 0.22,
+        "any_pred_change": 0.64
+      }
+    },
+    "mt_60m_100k_best": {
+      "linear": {
+        "acc": 0.6033,
+        "macro_f1": 0.6029
+      },
+      "mlp": {
+        "acc": 0.6467,
+        "macro_f1": 0.6474
+      },
+      "causal_audio_swap": {
+        "clean_acc": 0.6467,
+        "audio_flip_to_target": 0.4533,
+        "retain_orig_label": 0.2167,
+        "any_pred_change": 0.6367
+      }
+    }
+  }
+}
