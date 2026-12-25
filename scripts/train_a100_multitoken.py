@@ -271,6 +271,7 @@ def compute_batch_loss(model, batch, flow_num_samples: int, device: torch.device
         tgt_pad = torch.full((len(cond_t), max_l), 1, dtype=torch.long, device=device)
         for i, s in enumerate(lm_tgts[:128]):
             tgt_pad[i, : len(s)] = torch.tensor(s, dtype=torch.long, device=device)
+        tgt_pad = tgt_pad[:, : raw_m.subword_lm.pos_emb.shape[0] - 1]
         logits, _ = raw_m.subword_lm(cond_t, tgt_pad)
         lm_loss = F.cross_entropy(logits.reshape(-1, logits.shape[-1]), tgt_pad.reshape(-1), ignore_index=1)
         loss = loss + 0.5 * lm_loss
@@ -329,6 +330,7 @@ def evaluate_val(model, val_recs: List[dict], stats: dict, device: torch.device,
                 tgt_pad = torch.full((len(cond_t), max_l), 1, dtype=torch.long, device=device)
                 for j, s in enumerate(lm_tgts[:128]):
                     tgt_pad[j, : len(s)] = torch.tensor(s, dtype=torch.long, device=device)
+                tgt_pad = tgt_pad[:, : raw_m.subword_lm.pos_emb.shape[0] - 1]
                 logits, _ = raw_m.subword_lm(cond_t, tgt_pad)
                 n_toks = int((tgt_pad != 1).sum().item())
                 lm_loss = F.cross_entropy(logits.reshape(-1, logits.shape[-1]), tgt_pad.reshape(-1), ignore_index=1)
