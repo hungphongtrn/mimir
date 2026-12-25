@@ -303,6 +303,15 @@ def main():
     n_params = sum(p.numel() for p in model.parameters())
     print(f"Mimir A100 Multi-Token [{args.preset}]: {n_params/1e6:.2f}M params on {device} (pure Flow + BPE CE)")
 
+    # Load frozen RoBERTa-base word embeddings into subword_lm.tok_emb (otherwise buffer is all zeros!)
+    from transformers import AutoModel
+    _rob = AutoModel.from_pretrained("roberta-base")
+    model.subword_lm.load_roberta_embeddings(_rob.embeddings.word_embeddings.weight.to(device))
+    del _rob
+    tok_norm = float(model.subword_lm.tok_emb.abs().sum().item())
+    assert tok_norm > 0.0, "subword_lm.tok_emb is all zeros!"
+    print(f"Loaded roberta-base word embeddings into subword_lm.tok_emb (L1 sum={tok_norm:.1f})")
+
     if args.smoke_test:
         B, T = 2, 16
         v = torch.randn(B, T, 4, 768)
@@ -343,6 +352,9 @@ def main():
         ck = torch.load(args.init_from, map_location=device, weights_only=False)
         (model._orig_mod if hasattr(model, "_orig_mod") else model).load_state_dict(ck["model"])
         print(f"Initialized weights from {args.init_from} (fresh optimizer & cosine LR schedule: {args.lr:.2e} -> {args.lr*args.min_lr_ratio:.2e})")
+
+    tok_norm_post = float((model._orig_mod if hasattr(model, "_orig_mod") else model).subword_lm.tok_emb.abs().sum().item())
+    assert tok_norm_post > 0.0, "subword_lm.tok_emb is all zeros after checkpoint load! Re-run with fresh RoBERTa embeddings."
 
     def _lr_at(step: int) -> float:
         if step < args.warmup:
