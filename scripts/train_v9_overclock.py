@@ -25,6 +25,7 @@ import time
 from pathlib import Path
 from typing import Dict, List, Optional
 
+import numpy as np
 import torch
 import torch.distributed as dist
 import torch.nn.functional as F
@@ -258,12 +259,71 @@ def collate_overclock(
     }
 
 
+class MemmapDataset:
+    """Zero-copy OS-paged memmap reader for converted Mimir shards (~0 MB heap RAM)."""
+
+    def __init__(self, memmap_dir: Path):
+        self.meta = torch.load(memmap_dir / "meta.pt", map_location="cpu", weights_only=False)
+        n_v = int(self.meta["n_v_ticks"])
+        n_a = int(self.meta["n_a_ticks"])
+        n_t = int(self.meta["n_all_ticks"])
+        n_b = int(self.meta["n_bpe_tokens"])
+
+        self.v_mm = np.memmap(memmap_dir / "v_2x2.bin", dtype=np.float16, mode="r", shape=(n_v, 4, 768)) if n_v > 0 else None
+        self.a_mm = np.memmap(memmap_dir / "a_sub4.bin", dtype=np.float16, mode="r", shape=(n_a, 4, 768)) if n_a > 0 else None
+        self.ht_mm = np.memmap(memmap_dir / "has_text.bin", dtype=np.uint8, mode="r", shape=(n_t,))
+        self.bpe_mm = np.memmap(memmap_dir / "bpe_ids.bin", dtype=np.int32, mode="r", shape=(n_b,)) if n_b > 0 else None
+        self.boff_mm = np.memmap(memmap_dir / "bpe_off.bin", dtype=np.int64, mode="r", shape=(n_t + 1,))
+
+        self.num_ticks = self.meta["clip_num_ticks"]
+        self.v_off = self.meta["clip_v_off"]
+        self.a_off = self.meta["clip_a_off"]
+        self.t_off = self.meta["clip_t_off"]
+        self.mod_indices = self.meta["mod_indices"]
+
+    def get_clip(self, cid: int) -> dict:
+        T = int(self.num_ticks[cid])
+        vo = int(self.v_off[cid])
+        ao = int(self.a_off[cid])
+        to = int(self.t_off[cid])
+
+        v_t = torch.from_numpy(np.array(self.v_mm[vo : vo + T], copy=True)) if (vo >= 0 and self.v_mm is not None) else None
+        a_t = torch.from_numpy(np.array(self.a_mm[ao : ao + T], copy=True)) if (ao >= 0 and self.a_mm is not None) else None
+        ht_t = torch.from_numpy(np.array(self.ht_mm[to : to + T], copy=True)).bool()
+        offs = self.boff_mm[to : to + T + 1]
+        bpe_ids = []
+        for t in range(T):
+            s, e = int(offs[t]), int(offs[t + 1])
+            bpe_ids.append(self.bpe_mm[s:e].tolist() if (e > s and self.bpe_mm is not None) else [])
+        return {"num_ticks": T, "v_2x2": v_t, "a_sub4": a_t, "has_text": ht_t, "bpe_ids": bpe_ids}
+
+    def sample_batch(self, bs: int) -> List[dict]:
+        sync_idx = self.mod_indices["sync"]
+        aw_idx = self.mod_indices["aw"]
+        w_idx = self.mod_indices["w"]
+        fallback = sync_idx if len(sync_idx) > 0 else (aw_idx if len(aw_idx) > 0 else w_idx)
+        out = []
+        for _ in range(bs):
+            u = random.random()
+            if u < 0.50 and len(sync_idx) > 0:
+                cid = int(sync_idx[random.randrange(len(sync_idx))])
+            elif u < 0.75 and len(aw_idx) > 0:
+                cid = int(aw_idx[random.randrange(len(aw_idx))])
+            elif len(w_idx) > 0:
+                cid = int(w_idx[random.randrange(len(w_idx))])
+            else:
+                cid = int(fallback[random.randrange(len(fallback))])
+            out.append(self.get_clip(cid))
+        return out
+
+
 def compute_batch_loss(
     model,
     batch: dict,
     flow_num_samples: int,
     lm_weight: float,
     device: torch.device,
+    label_smoothing: float = 0.0,
 ):
     raw_m = unwrap(model)
     feat_vecs = batch["feat_vecs"].to(device, non_blocking=True)
@@ -315,7 +375,7 @@ def compute_batch_loss(
         w_tgt_vecs = raw_m.norm_tok_emb(y_w).to(h_w.dtype)
         lw = flow_loss_tokens(raw_m.next_heads[CH_TEXT], h_w, w_tgt_vecs, flow_num_samples)
         logits = raw_m.decode_lm_logits(h_w)
-        lm_loss = F.cross_entropy(logits, y_w)
+        lm_loss = F.cross_entropy(logits, y_w, label_smoothing=label_smoothing)
     else:
         lw = h.sum() * 0.0
         lm_loss = h.sum() * 0.0
@@ -501,6 +561,9 @@ def main():
     ap.add_argument("--min-lr-ratio", type=float, default=0.1)
     ap.add_argument("--warmup", type=int, default=500)
     ap.add_argument("--lm-weight", type=float, default=0.5)
+    ap.add_argument("--label-smoothing", type=float, default=0.1)
+    ap.add_argument("--memmap-dir", type=str, default="", help="Optional explicit memmap dir (auto-detects <data-dir>/memmap)")
+    ap.add_argument("--rotate-every", type=int, default=200, help="Shard pool rotation interval when using .pt rotating pool")
     ap.add_argument("--flow-num-samples", type=int, default=4)
     ap.add_argument("--max-ram-gb", type=float, default=2.0)
     ap.add_argument("--max-wall-minutes", type=float, default=0.0)
@@ -612,9 +675,26 @@ def main():
     if is_ddp:
         dist.barrier()
 
-    all_paths, my_paths, val_recs = discover_shards(data_dir, rank, world_size)
+    val_p = data_dir / "val_mt.pt"
+    val_recs = torch.load(val_p, map_location="cpu", weights_only=False) if val_p.exists() else []
     stats = torch.load(data_dir / "stats_mt.pt", map_location="cpu", weights_only=False)
-    by_mod, preload_all = load_ram_pool(my_paths, args.max_ram_gb, rank)
+
+    mmap_dir = Path(args.memmap_dir) if args.memmap_dir else (data_dir / "memmap")
+    mmap_ds: Optional[MemmapDataset] = None
+    by_mod = None
+    preload_all = True
+    if (mmap_dir / "meta.pt").exists():
+        mmap_ds = MemmapDataset(mmap_dir)
+        if rank == 0:
+            mi = mmap_ds.mod_indices
+            print(
+                f"[MEMMAP] Zero-copy global access from {mmap_dir}: "
+                f"n_clips={mmap_ds.meta['n_clips']} (sync={len(mi['sync'])}, aw={len(mi['aw'])}, w={len(mi['w'])}) | val={len(val_recs)}",
+                flush=True,
+            )
+    else:
+        all_paths, my_paths, val_recs = discover_shards(data_dir, rank, world_size)
+        by_mod, preload_all = load_ram_pool(my_paths, args.max_ram_gb, rank)
 
     if args.compile and device.type == "cuda":
         model = torch.compile(model)
@@ -639,6 +719,8 @@ def main():
         return args.lr * (args.min_lr_ratio + (1.0 - args.min_lr_ratio) * 0.5 * (1.0 + math.cos(math.pi * prog)))
 
     def _sample_batch(bs: int):
+        if mmap_ds is not None:
+            return collate_overclock(mmap_ds.sample_batch(bs), stats, max_w_per_tick=cfg.max_w_per_tick)
         out = []
         for _ in range(bs):
             u = random.random()
@@ -695,7 +777,7 @@ def main():
         for _ in range(args.grad_accum):
             batch = _sample_batch(args.micro_bs)
             with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=(device.type == "cuda")):
-                loss, info = compute_batch_loss(model, batch, args.flow_num_samples, args.lm_weight, device)
+                loss, info = compute_batch_loss(model, batch, args.flow_num_samples, args.lm_weight, device, label_smoothing=args.label_smoothing)
                 (loss / args.grad_accum).backward()
             step_loss += loss.item() / args.grad_accum
             step_v += info["flow_v"] / args.grad_accum
@@ -745,7 +827,7 @@ def main():
                     step=step + 1,
                 )
 
-        if (not preload_all) and (step + 1) % 1000 == 0 and (step + 1) < args.steps:
+        if (mmap_ds is None) and (not preload_all) and (step + 1) % args.rotate_every == 0 and (step + 1) < args.steps:
             del by_mod
             by_mod, _ = load_ram_pool(my_paths, args.max_ram_gb, rank)
 
