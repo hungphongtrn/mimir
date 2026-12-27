@@ -415,6 +415,9 @@ def main():
     ap.add_argument("--val-clips", type=int, default=256)
     ap.add_argument("--eval-every", type=int, default=500)
     ap.add_argument("--save-every", type=int, default=1000)
+    ap.add_argument("--wandb-project", type=str, default="mimir")
+    ap.add_argument("--wandb-run-name", type=str, default="")
+    ap.add_argument("--no-wandb", action="store_true")
     ap.add_argument("--smoke-test", action="store_true")
     args = ap.parse_args()
 
@@ -474,11 +477,21 @@ def main():
     class_weights = torch.tensor([1.0, 1.2, 2.5, 1.0], dtype=torch.float32)
 
     if world_size > 1:
-        ddp_m = DDP(_DDPWrapper(model), device_ids=[local_rank], find_unused_parameters=True)
-        # Helper so unwrap() returns MimirV10Duplex cleanly
-        train_model = ddp_m
-    else:
-        train_model = model
+        # Broadcast initial weights from rank 0 so all ranks start identical
+        for p in model.parameters():
+            dist.broadcast(p.data, src=0)
+
+    wb_run = None
+    if is_main and not args.no_wandb and not args.smoke_test:
+        try:
+            import wandb
+            wb_run = wandb.init(
+                project=args.wandb_project,
+                name=args.wandb_run_name or Path(args.out_dir).name,
+                config=vars(args),
+            )
+        except Exception as e:
+            print(f"[WARN] wandb init failed ({e}); continuing without wandb", flush=True)
 
     opt = torch.optim.AdamW(
         [
@@ -514,60 +527,20 @@ def main():
                 residual_v=residual_v, residual_v_std=residual_v_std,
             )
             with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=(device.type == "cuda")):
-                if world_size > 1:
-                    # Call via DDP wrapper
-                    feat_vecs = batch["feat_vecs"].to(device, non_blocking=True)
-                    tgt_sensory = batch["tgt_sensory"].to(device, non_blocking=True)
-                    mod_type = batch["mod_type"].to(device, non_blocking=True)
-                    slot_ids = batch["slot_ids"].to(device, non_blocking=True)
-                    tick_ids = batch["tick_ids"].to(device, non_blocking=True)
-                    is_bot = batch["is_bot"].to(device, non_blocking=True)
-                    is_masked = batch["is_masked"].to(device, non_blocking=True)
-                    valid_tok = batch["valid_tok"].to(device, non_blocking=True)
-                    has_tgt_v = batch["has_tgt_v"].to(device, non_blocking=True)
-                    has_tgt_a = batch["has_tgt_a"].to(device, non_blocking=True)
-                    in_w_ids = batch["in_w_ids"].to(device, non_blocking=True)
-                    tgt_w_ids = batch["tgt_w_ids"].to(device, non_blocking=True)
-                    tgt_is_asst = batch["tgt_is_asst"].to(device, non_blocking=True)
-                    turn_targets = batch["turn_targets"].to(device, non_blocking=True)
-                    w_in_mask = (mod_type == CH_TEXT) & (~is_bot) & valid_tok
-                    if w_in_mask.any():
-                        feat_vecs = feat_vecs.clone()
-                        feat_vecs[w_in_mask] = model.backbone.norm_tok_emb(in_w_ids[w_in_mask]).to(feat_vecs.dtype)
-                    eff_masked = is_masked
-                    if args.mod_drop_p > 0.0:
-                        B = mod_type.shape[0]
-                        eff_masked = eff_masked | ((torch.rand(B, 1, device=device) < args.mod_drop_p) & (mod_type == CH_VISION))
-                        eff_masked = eff_masked | ((torch.rand(B, 1, device=device) < args.mod_drop_p) & w_in_mask)
-                    h, turn_logits = train_model(feat_vecs, mod_type, slot_ids, is_bot, eff_masked, tick_ids, valid_tok)
-                    bot_mask = is_bot & valid_tok
-                    bt = turn_targets[bot_mask]
-                    vt = bt != -100
-                    loss_turn = F.cross_entropy(turn_logits[vt], bt[vt], weight=class_weights.to(device=device, dtype=turn_logits.dtype)) if vt.any() else (h.sum() * 0.0)
-                    m_w = tgt_w_ids != -100
-                    if m_w.any():
-                        h_w, y_w, is_a = h[m_w], tgt_w_ids[m_w], tgt_is_asst[m_w]
-                        ce = F.cross_entropy(model.backbone.decode_lm_logits(h_w), y_w, reduction="none")
-                        tw = torch.where(is_a, torch.full_like(ce, args.asst_lm_mult), torch.ones_like(ce))
-                        loss_lm = (ce * tw).sum() / tw.sum().clamp(min=1.0)
-                    else:
-                        loss_lm = h.sum() * 0.0
-                    lv = flow_loss_tokens(model.backbone.next_heads[CH_VISION], h[has_tgt_v], tgt_sensory[has_tgt_v], 2) if has_tgt_v.any() else (h.sum() * 0.0)
-                    la = flow_loss_tokens(model.backbone.next_heads[CH_AUDIO], h[has_tgt_a], tgt_sensory[has_tgt_a], 2) if has_tgt_a.any() else (h.sum() * 0.0)
-                    lw = flow_loss_tokens(model.backbone.next_heads[CH_TEXT], h_w, model.backbone.norm_tok_emb(y_w).to(h_w.dtype), 2) if m_w.any() else (h.sum() * 0.0)
-                    loss_flow = (lv + la + lw) / 3.0
-                    loss = args.turn_weight * loss_turn + args.lm_weight * loss_lm + args.flow_weight * loss_flow
-                    m = {"turn": float(loss_turn.item()), "lm": float(loss_lm.item()), "flow": float(loss_flow.item())}
-                else:
-                    loss, m = compute_duplex_loss(
-                        model, batch, device,
-                        turn_weight=args.turn_weight, lm_weight=args.lm_weight,
-                        asst_lm_mult=args.asst_lm_mult, flow_weight=args.flow_weight,
-                        class_weights=class_weights, mod_drop_p=args.mod_drop_p,
-                    )
+                loss, m = compute_duplex_loss(
+                    model, batch, device,
+                    turn_weight=args.turn_weight, lm_weight=args.lm_weight,
+                    asst_lm_mult=args.asst_lm_mult, flow_weight=args.flow_weight,
+                    class_weights=class_weights, mod_drop_p=args.mod_drop_p,
+                )
                 (loss / args.grad_accum).backward()
             for k in acc_metrics:
                 acc_metrics[k] += m[k] / args.grad_accum
+
+        if world_size > 1:
+            for p in model.parameters():
+                if p.grad is not None:
+                    dist.all_reduce(p.grad, op=dist.ReduceOp.AVG)
 
         torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
         opt.step()
@@ -578,6 +551,13 @@ def main():
                 f"| flow={acc_metrics['flow']:.4f} | lr={opt.param_groups[0]['lr']:.2e} | {time.time()-t_start:.1f}s",
                 flush=True,
             )
+            if wb_run is not None:
+                wb_run.log({
+                    "sft/turn_loss": acc_metrics["turn"],
+                    "sft/lm_loss": acc_metrics["lm"],
+                    "sft/flow_loss": acc_metrics["flow"],
+                    "sft/lr": opt.param_groups[0]["lr"],
+                }, step=step)
 
         if is_main and (step % args.eval_every == 0 or step == args.steps):
             ev = {}
@@ -588,6 +568,14 @@ def main():
                 ev["seamless_AW_noV"] = evaluate_duplex(model, val_sm, stats, device, residual_v=residual_v, residual_v_std=residual_v_std, keep_v=False, keep_a=True, keep_w_ctx=True)
                 ev["seamless_W_only"] = evaluate_duplex(model, val_sm, stats, device, residual_v=residual_v, residual_v_std=residual_v_std, keep_v=False, keep_a=False, keep_w_ctx=True)
             print(f"[EVAL step={step}] {json.dumps(ev)}", flush=True)
+            if wb_run is not None:
+                wb_ev = {}
+                for split_k, d_m in ev.items():
+                    for mk, mv in d_m.items():
+                        if isinstance(mv, (int, float)):
+                            wb_ev[f"eval/{split_k}/{mk}"] = mv
+                if wb_ev:
+                    wb_run.log(wb_ev, step=step)
 
             score = ev.get("seamless_VAW", ev.get("easy_turn_AW", {})).get("macro_f1", 0.0)
             if not args.smoke_test:
@@ -627,6 +615,8 @@ def main():
         print(f"[SMOKE LIVE STEP] turn={res['turn_name']} probs={res['turn_probs']} asst_toks={res['asst_tokens']}", flush=True)
         print("[SMOKE TEST PASSED]", flush=True)
 
+    if wb_run is not None:
+        wb_run.finish()
     if world_size > 1:
         dist.destroy_process_group()
 
