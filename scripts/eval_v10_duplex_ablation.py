@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import random
 import sys
 import time
 from pathlib import Path
@@ -24,7 +25,12 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from mimir.model_v10_duplex import MimirV10Duplex, collate_duplex
-from train_v10_duplex_sft import evaluate_duplex, load_shard_records, make_synthetic_duplex_clips
+from train_v10_duplex_sft import (
+    evaluate_duplex,
+    load_shard_records,
+    make_synthetic_duplex_clips,
+    summarize_turn_counts,
+)
 
 
 def benchmark_tick_latency(model: MimirV10Duplex, clip: dict, stats: dict, device: torch.device, iters: int = 40) -> float:
@@ -54,8 +60,10 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--ckpt", type=str, required=True)
     ap.add_argument("--stats-path", type=str, default="data/features_a100_mt/stats_mt.pt")
-    ap.add_argument("--val-shard", type=str, default="", help="Held-out Seamless or Easy-Turn .pt shard")
-    ap.add_argument("--max-clips", type=int, default=256)
+    ap.add_argument("--val-shard", type=str, default="", help="Single or comma-separated held-out .pt shard(s)")
+    ap.add_argument("--val-shards-json", type=str, default="", help="Path to val_shards.json written by train_v10_duplex_sft.py")
+    ap.add_argument("--split", type=str, default="seamless", choices=["seamless", "easy_turn"])
+    ap.add_argument("--max-clips", type=int, default=512)
     ap.add_argument("--out", type=str, default="docs/results/eval_v10_duplex_ablation.json")
     ap.add_argument("--smoke-test", action="store_true")
     args = ap.parse_args()
@@ -66,10 +74,22 @@ def main():
     model.eval()
     rv, rstd = meta["residual_v"], meta["residual_v_std"]
 
-    if args.smoke_test or not args.val_shard:
+    shard_paths = []
+    if args.smoke_test or (not args.val_shard and not args.val_shards_json):
         clips = make_synthetic_duplex_clips(16, include_vision=True)
     else:
-        clips = load_shard_records(Path(args.val_shard))[: args.max_clips]
+        if args.val_shards_json:
+            meta_val = json.loads(Path(args.val_shards_json).read_text())
+            shard_paths = [Path(p) for p in meta_val.get(args.split, [])]
+        else:
+            shard_paths = [Path(s.strip()) for s in args.val_shard.split(",") if s.strip()]
+        clips = []
+        for sp in shard_paths:
+            clips.extend(load_shard_records(sp))
+        rng = random.Random(12345)
+        rng.shuffle(clips)
+        clips = clips[: args.max_clips]
+    print(f"[EVAL] Loaded {len(clips)} clips from {len(shard_paths)} shard(s) | tick counts={summarize_turn_counts(clips)}")
 
     ablations = {}
     for name, kv, ka, kw in [

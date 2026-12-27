@@ -104,15 +104,85 @@ def make_synthetic_duplex_clips(n_clips: int = 32, include_vision: bool = True) 
     return clips
 
 
-def load_shard_records(path: Path) -> List[dict]:
+# Phase 3B data builders emit: 0=YIELD, 1=HOLD, 2=LISTEN, 3=BACKCHANNEL
+# MimirV10Duplex expects:      0=LISTEN, 1=HOLD, 2=BACKCHANNEL, 3=YIELD
+PHASE3B_TO_DUPLEX_LUT = torch.tensor([3, 1, 0, 2], dtype=torch.long)
+
+
+def remap_phase3b_turn_labels(rec: dict) -> dict:
+    """Remap Phase 3B raw turn_labels (0=YIELD,1=HOLD,2=LISTEN,3=BACKCHANNEL) to MimirV10Duplex IDs."""
+    if rec.get("_labels_remapped") or "turn_labels" not in rec or rec["turn_labels"] is None:
+        return rec
+    tl = rec["turn_labels"]
+    if isinstance(tl, torch.Tensor):
+        t = tl.long()
+        valid = (t >= 0) & (t < 4)
+        out = t.clone()
+        out[valid] = PHASE3B_TO_DUPLEX_LUT[t[valid]]
+        rec["turn_labels"] = out
+    elif isinstance(tl, np.ndarray):
+        t = torch.from_numpy(tl).long()
+        valid = (t >= 0) & (t < 4)
+        out = t.clone()
+        out[valid] = PHASE3B_TO_DUPLEX_LUT[t[valid]]
+        rec["turn_labels"] = out
+    elif isinstance(tl, list):
+        lut = (3, 1, 0, 2)
+        rec["turn_labels"] = [lut[x] if 0 <= int(x) < 4 else int(x) for x in tl]
+    rec["_labels_remapped"] = True
+    return rec
+
+
+def load_shard_records(path: Path, remap_labels: bool = True) -> List[dict]:
     obj = torch.load(path, map_location="cpu", weights_only=False)
+    recs: List[dict] = []
     if isinstance(obj, list):
-        return obj
-    if isinstance(obj, dict):
+        recs = obj
+    elif isinstance(obj, dict):
         for k in ("clips", "records", "data", "samples"):
             if k in obj and isinstance(obj[k], list):
-                return obj[k]
-    return []
+                recs = obj[k]
+                break
+    if remap_labels:
+        for r in recs:
+            remap_phase3b_turn_labels(r)
+    return recs
+
+
+def summarize_turn_counts(recs: List[dict]) -> Dict[str, int]:
+    counts = {name: 0 for name in TURN_NAMES}
+    for r in recs:
+        tl = r.get("turn_labels")
+        if tl is None:
+            continue
+        arr = tl.tolist() if isinstance(tl, torch.Tensor) else list(tl)
+        for v in arr:
+            iv = int(v)
+            if 0 <= iv < NUM_TURN_CLASSES:
+                counts[TURN_NAMES[iv]] += 1
+    return counts
+
+
+def split_stratified_val_shards(
+    shards: List[Path],
+    max_val_shards: int,
+    max_val_clips: int,
+    seed: int = 12345,
+) -> Tuple[List[Path], List[Path], List[dict]]:
+    """Hold out evenly-spaced shards across the full sorted list so all classes/splits appear in val."""
+    if len(shards) < 2:
+        return list(shards), [], []
+    k = min(max_val_shards, max(1, len(shards) // 10))
+    val_idx = sorted({int((i + 0.5) * len(shards) / k) for i in range(k)})
+    val_set = set(val_idx)
+    val_paths = [shards[i] for i in val_idx]
+    train_paths = [p for i, p in enumerate(shards) if i not in val_set]
+    val_recs: List[dict] = []
+    for p in val_paths:
+        val_recs.extend(load_shard_records(p))
+    rng = random.Random(seed)
+    rng.shuffle(val_recs)
+    return train_paths, val_paths, val_recs[:max_val_clips]
 
 
 class RotatingDuplexPool:
@@ -401,8 +471,8 @@ def main():
     ap.add_argument("--sft-dir", type=str, default="data/sft_duplex_2hz")
     ap.add_argument("--out-dir", type=str, default="checkpoints/v10_duplex_sft")
     ap.add_argument("--steps", type=int, default=4000)
-    ap.add_argument("--micro-bs", type=int, default=8)
-    ap.add_argument("--grad-accum", type=int, default=4)
+    ap.add_argument("--micro-bs", type=int, default=32)
+    ap.add_argument("--grad-accum", type=int, default=1)
     ap.add_argument("--lr", type=float, default=5e-5)
     ap.add_argument("--head-lr-mult", type=float, default=5.0)
     ap.add_argument("--warmup", type=int, default=200)
@@ -412,7 +482,7 @@ def main():
     ap.add_argument("--flow-weight", type=float, default=0.25)
     ap.add_argument("--seamless-prob", type=float, default=0.50)
     ap.add_argument("--mod-drop-p", type=float, default=0.15)
-    ap.add_argument("--val-clips", type=int, default=256)
+    ap.add_argument("--val-clips", type=int, default=512)
     ap.add_argument("--eval-every", type=int, default=500)
     ap.add_argument("--save-every", type=int, default=1000)
     ap.add_argument("--wandb-project", type=str, default="mimir")
@@ -440,6 +510,8 @@ def main():
             flush=True,
         )
 
+    val_et_paths: List[Path] = []
+    val_sm_paths: List[Path] = []
     if args.smoke_test:
         synth = make_synthetic_duplex_clips(32, include_vision=True)
         val_et = [r for r in synth if r["v_2x2"] is None]
@@ -456,21 +528,27 @@ def main():
         sm_shards = [p for p in all_pts if "seamless" in p.name.lower() or "seamless" in p.parent.name.lower()]
         if not et_shards and not sm_shards:
             et_shards = all_pts
-        # Hold out last shard(s) of each source strictly for validation (zero train/val leak!)
-        val_et: List[dict] = []
-        val_sm: List[dict] = []
-        if len(et_shards) >= 2:
-            val_et = load_shard_records(et_shards[-1])[: args.val_clips]
-            et_shards = et_shards[:-1]
-        if len(sm_shards) >= 2:
-            val_sm = load_shard_records(sm_shards[-1])[: args.val_clips]
-            sm_shards = sm_shards[:-1]
+        # Hold out evenly-spaced shards across each source for stratified, zero-leak validation
+        et_shards, val_et_paths, val_et = split_stratified_val_shards(
+            et_shards, max_val_shards=8, max_val_clips=args.val_clips, seed=12345
+        )
+        sm_shards, val_sm_paths, val_sm = split_stratified_val_shards(
+            sm_shards, max_val_shards=4, max_val_clips=args.val_clips, seed=12345
+        )
         if is_main:
             print(
-                f"[DATA] Train shards: easy_turn={len(et_shards)}, seamless={len(sm_shards)} | "
-                f"Val clips: easy_turn={len(val_et)}, seamless={len(val_sm)}",
+                f"[DATA] Label remap active: Phase3B {{0:YIELD,1:HOLD,2:LISTEN,3:BACKCHANNEL}} -> "
+                f"Duplex {{0:LISTEN,1:HOLD,2:BACKCHANNEL,3:YIELD}}",
                 flush=True,
             )
+            print(
+                f"[DATA] Train shards: easy_turn={len(et_shards)}, seamless={len(sm_shards)} | "
+                f"Val shards: easy_turn={len(val_et_paths)} ({len(val_et)} clips), "
+                f"seamless={len(val_sm_paths)} ({len(val_sm)} clips)",
+                flush=True,
+            )
+            print(f"[DATA] Val Easy-Turn tick counts: {summarize_turn_counts(val_et)}", flush=True)
+            print(f"[DATA] Val Seamless  tick counts: {summarize_turn_counts(val_sm)}", flush=True)
         pool = RotatingDuplexPool(et_shards, sm_shards, seamless_prob=args.seamless_prob, seed=42 + rank)
 
     # Mild inverse-sqrt class weighting so rare BACKCHANNEL ticks aren't drowned out
@@ -505,6 +583,17 @@ def main():
     out_dir = Path(args.out_dir)
     if is_main and not args.smoke_test:
         out_dir.mkdir(parents=True, exist_ok=True)
+        (out_dir / "val_shards.json").write_text(
+            json.dumps(
+                {
+                    "easy_turn": [str(p) for p in val_et_paths],
+                    "seamless": [str(p) for p in val_sm_paths],
+                    "val_clips": args.val_clips,
+                    "label_remap": {"0": 3, "1": 1, "2": 0, "3": 2},
+                },
+                indent=2,
+            )
+        )
 
     best_f1 = -1.0
     t_start = time.time()
