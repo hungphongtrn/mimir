@@ -607,6 +607,7 @@ def push_to_hf(ckpt_path: Path, hf_repo: str, step: int):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--preset", choices=list(PRESETS.keys()), default="60m")
+    ap.add_argument("--init-ckpt", type=str, default="", help="Optional checkpoint path to initialize model weights from (continued pretraining)")
     ap.add_argument("--data-dir", type=str, default="data/features_a100_mt")
     ap.add_argument("--out-dir", type=str, default="checkpoints/v9_overclock_60m")
     ap.add_argument("--steps", type=int, default=60000)
@@ -670,6 +671,16 @@ def main():
     assert tok_norm > 0.0, "tok_emb is all zeros!"
     if rank == 0:
         print(f"Loaded roberta-base word embeddings (L1 sum={tok_norm:.1f})", flush=True)
+
+    if args.init_ckpt:
+        ckpt_obj = torch.load(args.init_ckpt, map_location="cpu", weights_only=False)
+        sd = ckpt_obj["model"] if isinstance(ckpt_obj, dict) and "model" in ckpt_obj else ckpt_obj
+        missing, unexpected = model.load_state_dict(sd, strict=False)
+        if rank == 0:
+            print(
+                f"[INIT CKPT] Loaded {args.init_ckpt} (missing={len(missing)}, unexpected={len(unexpected)})",
+                flush=True,
+            )
 
     if args.smoke_test:
         dummy_stats = {

@@ -291,6 +291,7 @@ def compute_duplex_loss(
     flow_num_samples: int = 2,
     class_weights: Optional[torch.Tensor] = None,
     mod_drop_p: float = 0.15,
+    audio_drop_p: float = 0.15,
 ):
     raw_m: MimirV10Duplex = unwrap(model)
     feat_vecs = batch["feat_vecs"].to(device, non_blocking=True)
@@ -314,12 +315,17 @@ def compute_duplex_loss(
         feat_vecs[w_in_mask] = raw_m.backbone.norm_tok_emb(in_w_ids[w_in_mask]).to(feat_vecs.dtype)
 
     # Light modality dropout during SFT so turn-taking stays robust to camera/mic/ASR glitches
+    # Including audio dropout ONLY on Vision-present clips so the head cannot ignore Vision!
     eff_masked = is_masked
-    if mod_drop_p > 0.0:
+    if mod_drop_p > 0.0 or audio_drop_p > 0.0:
         B = mod_type.shape[0]
-        drop_v = (torch.rand(B, 1, device=device) < mod_drop_p) & (mod_type == CH_VISION)
+        has_v_clip = ((mod_type == CH_VISION) & (~is_masked) & valid_tok).any(dim=1, keepdim=True)
+        drop_v_flag = torch.rand(B, 1, device=device) < mod_drop_p
+        drop_a_flag = (torch.rand(B, 1, device=device) < audio_drop_p) & has_v_clip & (~drop_v_flag)
+        drop_v = drop_v_flag & (mod_type == CH_VISION)
+        drop_a = drop_a_flag & (mod_type == CH_AUDIO)
         drop_w = (torch.rand(B, 1, device=device) < mod_drop_p) & w_in_mask
-        eff_masked = eff_masked | drop_v | drop_w
+        eff_masked = eff_masked | drop_v | drop_a | drop_w
 
     h, turn_logits = model.forward_packed(feat_vecs, mod_type, slot_ids, is_bot, eff_masked, tick_ids, valid_tok) if not isinstance(model, DDP) else model(feat_vecs, mod_type, slot_ids, is_bot, eff_masked, tick_ids, valid_tok)
 
@@ -482,6 +488,7 @@ def main():
     ap.add_argument("--flow-weight", type=float, default=0.25)
     ap.add_argument("--seamless-prob", type=float, default=0.50)
     ap.add_argument("--mod-drop-p", type=float, default=0.15)
+    ap.add_argument("--audio-drop-p", type=float, default=0.15, help="Drop audio on Vision-present clips to prevent visual laziness")
     ap.add_argument("--val-clips", type=int, default=512)
     ap.add_argument("--eval-every", type=int, default=500)
     ap.add_argument("--save-every", type=int, default=1000)
@@ -621,6 +628,7 @@ def main():
                     turn_weight=args.turn_weight, lm_weight=args.lm_weight,
                     asst_lm_mult=args.asst_lm_mult, flow_weight=args.flow_weight,
                     class_weights=class_weights, mod_drop_p=args.mod_drop_p,
+                    audio_drop_p=args.audio_drop_p,
                 )
                 (loss / args.grad_accum).backward()
             for k in acc_metrics:
