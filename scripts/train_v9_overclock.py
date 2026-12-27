@@ -133,12 +133,31 @@ def load_ram_pool(my_paths: Dict[str, List[Path]], max_ram_gb: float, rank: int)
     return by_mod, preload_all
 
 
+def estimate_residual_v_std(recs: List[dict], stats: dict, max_clips: int = 200) -> float:
+    """Estimate empirical std of normalized (V_{t+1} - V_t) for unit-variance residual Flow."""
+    vm, vs = stats["v_mean"], stats["v_std"]
+    diffs = []
+    for r in recs:
+        if r.get("v_2x2") is None or int(r["num_ticks"]) < 2:
+            continue
+        vn = (r["v_2x2"].float() - vm) / vs
+        diffs.append((vn[1:] - vn[:-1]).reshape(-1))
+        if len(diffs) >= max_clips:
+            break
+    if not diffs:
+        return 0.40
+    all_d = torch.cat(diffs, dim=0)
+    return float(all_d.std(unbiased=False).clamp(min=1e-3).item())
+
+
 def collate_overclock(
     recs: List[dict],
     stats: dict,
     max_ticks: int = 48,
     max_w_per_tick: int = 12,
     max_seq_len: int = 768,
+    residual_v: bool = False,
+    residual_v_std: float = 0.40,
 ) -> dict:
     """Pack variable-rate overclocked sequences [B, S_max, ...] on CPU.
 
@@ -204,7 +223,10 @@ def collate_overclock(
             if has_v:
                 feat_vecs[bi, pos : pos + 4] = v_norm[t]
                 if t + 1 < used_T:
-                    tgt_sensory[bi, pos : pos + 4] = v_norm[t + 1]
+                    if residual_v:
+                        tgt_sensory[bi, pos : pos + 4] = (v_norm[t + 1] - v_norm[t]) / residual_v_std
+                    else:
+                        tgt_sensory[bi, pos : pos + 4] = v_norm[t + 1]
                     has_tgt_v[bi, pos : pos + 4] = True
             else:
                 is_masked[bi, pos : pos + 4] = True
@@ -324,6 +346,8 @@ def compute_batch_loss(
     lm_weight: float,
     device: torch.device,
     label_smoothing: float = 0.0,
+    span_blackout: bool = False,
+    sync_text_drop: float = 0.0,
 ):
     raw_m = unwrap(model)
     feat_vecs = batch["feat_vecs"].to(device, non_blocking=True)
@@ -350,13 +374,30 @@ def compute_batch_loss(
         sig = random.uniform(0.02, 0.15)
         feat_vecs = feat_vecs + torch.randn_like(feat_vecs) * sig
 
-    # Per-tick stochastic sensory channel dropout (p=0.25 on present V and A)
+    # Sensory channel dropout: v10 contiguous span blackout (2-6 ticks) OR v9 i.i.d. (p=0.25)
     B, S = mod_type.shape
     max_t = int(tick_ids.max().item()) + 1
-    drop_va = torch.rand(B, max_t, 2, device=device) < 0.25
+    if span_blackout:
+        drop_va = torch.rand(B, max_t, 2, device=device) < 0.10
+        for bi in range(B):
+            for ch in range(2):
+                if max_t >= 6 and random.random() < 0.50:
+                    span_len = random.randint(2, min(6, max_t - 1))
+                    t_start = random.randint(1, max(1, max_t - span_len))
+                    drop_va[bi, t_start : t_start + span_len, ch] = True
+    else:
+        drop_va = torch.rand(B, max_t, 2, device=device) < 0.25
     drop_v_tok = drop_va[:, :, 0].gather(1, tick_ids) & (mod_type == CH_VISION)
     drop_a_tok = drop_va[:, :, 1].gather(1, tick_ids) & (mod_type == CH_AUDIO)
     eff_masked = is_masked | drop_v_tok | drop_a_tok
+
+    # v10 whole-clip text dropout on sync (V+A) clips to force pure V <-> A binding
+    if sync_text_drop > 0.0:
+        is_sync_clip = has_tgt_v.any(dim=1) & has_tgt_a.any(dim=1)
+        drop_w_clip = is_sync_clip & (torch.rand(B, device=device) < sync_text_drop)
+        if drop_w_clip.any():
+            eff_masked = eff_masked | (w_in_mask & drop_w_clip.unsqueeze(1))
+            tgt_w_ids = tgt_w_ids.masked_fill(drop_w_clip.unsqueeze(1), -100)
 
     if isinstance(model, DDP):
         h = model.module.forward_packed(feat_vecs, mod_type, slot_ids, is_bot, eff_masked, tick_ids, valid_tok)
@@ -398,6 +439,8 @@ def evaluate_val(
     batch_size: int = 16,
     flow_num_samples: int = 2,
     max_w_per_tick: int = 12,
+    residual_v: bool = False,
+    residual_v_std: float = 0.40,
 ) -> dict:
     raw_m = unwrap(model)
     was_training = raw_m.training
@@ -413,7 +456,7 @@ def evaluate_val(
 
     for i in range(0, len(val_recs), batch_size):
         chunk = val_recs[i : i + batch_size]
-        b = collate_overclock(chunk, stats, max_w_per_tick=max_w_per_tick)
+        b = collate_overclock(chunk, stats, max_w_per_tick=max_w_per_tick, residual_v=residual_v, residual_v_std=residual_v_std)
         feat_vecs = b["feat_vecs"].to(device)
         tgt_sensory = b["tgt_sensory"].to(device)
         mod_type = b["mod_type"].to(device)
@@ -488,7 +531,15 @@ def evaluate_val(
 
 
 @torch.no_grad()
-def evaluate_av_sync(model, val_recs: List[dict], stats: dict, device: torch.device, max_w_per_tick: int = 12) -> dict:
+def evaluate_av_sync(
+    model,
+    val_recs: List[dict],
+    stats: dict,
+    device: torch.device,
+    max_w_per_tick: int = 12,
+    residual_v: bool = False,
+    residual_v_std: float = 0.40,
+) -> dict:
     raw_m = unwrap(model)
     was_training = raw_m.training
     raw_m.eval()
@@ -503,7 +554,7 @@ def evaluate_av_sync(model, val_recs: List[dict], stats: dict, device: torch.dev
             r_shift["a_sub4"] = torch.roll(r["a_sub4"], shifts=delta, dims=0)
             losses = []
             for rec in (r, r_shift):
-                b = collate_overclock([rec], stats, max_w_per_tick=max_w_per_tick)
+                b = collate_overclock([rec], stats, max_w_per_tick=max_w_per_tick, residual_v=residual_v, residual_v_std=residual_v_std)
                 feat_vecs = b["feat_vecs"].to(device)
                 tgt_sensory = b["tgt_sensory"].to(device)
                 mod_type = b["mod_type"].to(device)
@@ -562,6 +613,10 @@ def main():
     ap.add_argument("--warmup", type=int, default=500)
     ap.add_argument("--lm-weight", type=float, default=0.5)
     ap.add_argument("--label-smoothing", type=float, default=0.1)
+    ap.add_argument("--residual-v", action="store_true", help="v10: predict normalized residual dV=(V_{t+1}-V_t)/sigma_dv")
+    ap.add_argument("--residual-v-std", type=float, default=0.0, help="Empirical std of (V_{t+1}-V_t); <=0 auto-estimates from val_mt.pt")
+    ap.add_argument("--span-blackout", action="store_true", help="v10: contiguous 2-6 tick sensory blackout spans during training")
+    ap.add_argument("--sync-text-drop", type=float, default=0.0, help="v10: probability of dropping all text on sync (V+A) clips (e.g. 0.30)")
     ap.add_argument("--memmap-dir", type=str, default="", help="Optional explicit memmap dir (auto-detects <data-dir>/memmap)")
     ap.add_argument("--rotate-every", type=int, default=200, help="Shard pool rotation interval when using .pt rotating pool")
     ap.add_argument("--flow-num-samples", type=int, default=4)
@@ -679,6 +734,12 @@ def main():
     val_recs = torch.load(val_p, map_location="cpu", weights_only=False) if val_p.exists() else []
     stats = torch.load(data_dir / "stats_mt.pt", map_location="cpu", weights_only=False)
 
+    residual_v_std = args.residual_v_std
+    if args.residual_v and residual_v_std <= 0.0:
+        residual_v_std = estimate_residual_v_std(val_recs, stats)
+    if rank == 0 and args.residual_v:
+        print(f"[v10 RESIDUAL-V] Enabled: target=(V_{{t+1}} - V_t) / {residual_v_std:.4f} | span_blackout={args.span_blackout} | sync_text_drop={args.sync_text_drop}", flush=True)
+
     mmap_dir = Path(args.memmap_dir) if args.memmap_dir else (data_dir / "memmap")
     mmap_ds: Optional[MemmapDataset] = None
     by_mod = None
@@ -720,7 +781,13 @@ def main():
 
     def _sample_batch(bs: int):
         if mmap_ds is not None:
-            return collate_overclock(mmap_ds.sample_batch(bs), stats, max_w_per_tick=cfg.max_w_per_tick)
+            return collate_overclock(
+                mmap_ds.sample_batch(bs),
+                stats,
+                max_w_per_tick=cfg.max_w_per_tick,
+                residual_v=args.residual_v,
+                residual_v_std=residual_v_std,
+            )
         out = []
         for _ in range(bs):
             u = random.random()
@@ -732,7 +799,13 @@ def main():
                 out.append(random.choice(by_mod["w"]))
             else:
                 out.append(random.choice(by_mod["sync"] or by_mod["aw"] or by_mod["w"]))
-        return collate_overclock(out, stats, max_w_per_tick=cfg.max_w_per_tick)
+        return collate_overclock(
+            out,
+            stats,
+            max_w_per_tick=cfg.max_w_per_tick,
+            residual_v=args.residual_v,
+            residual_v_std=residual_v_std,
+        )
 
     log_path = out_dir / "train_log.jsonl"
     best_val = float("inf")
@@ -777,7 +850,16 @@ def main():
         for _ in range(args.grad_accum):
             batch = _sample_batch(args.micro_bs)
             with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=(device.type == "cuda")):
-                loss, info = compute_batch_loss(model, batch, args.flow_num_samples, args.lm_weight, device, label_smoothing=args.label_smoothing)
+                loss, info = compute_batch_loss(
+                    model,
+                    batch,
+                    args.flow_num_samples,
+                    args.lm_weight,
+                    device,
+                    label_smoothing=args.label_smoothing,
+                    span_blackout=args.span_blackout,
+                    sync_text_drop=args.sync_text_drop,
+                )
                 (loss / args.grad_accum).backward()
             step_loss += loss.item() / args.grad_accum
             step_v += info["flow_v"] / args.grad_accum
@@ -833,7 +915,16 @@ def main():
 
         if rank == 0 and ((step + 1) % args.eval_every == 0 or (step + 1) == args.steps) and val_recs:
             gc.collect()
-            ev = evaluate_val(model, val_recs, stats, device, batch_size=16, max_w_per_tick=cfg.max_w_per_tick)
+            ev = evaluate_val(
+                model,
+                val_recs,
+                stats,
+                device,
+                batch_size=16,
+                max_w_per_tick=cfg.max_w_per_tick,
+                residual_v=args.residual_v,
+                residual_v_std=residual_v_std,
+            )
             rec = {"step": step + 1, "lr": round(lr, 8), "elapsed_s": round(time.time() - t0, 1), **ev}
             with open(log_path, "a") as lf:
                 lf.write(json.dumps(rec) + "\n")
@@ -859,12 +950,12 @@ def main():
             if ev["val_flow_mean"] < best_val:
                 best_val = ev["val_flow_mean"]
                 best_p = out_dir / "best.pt"
-                torch.save({"step": step + 1, "arch": "v9_overclock", "cfg": PRESETS[args.preset], "val": ev, "model": unwrap(model).state_dict()}, best_p)
+                torch.save({"step": step + 1, "arch": "v10_overclock" if args.residual_v else "v9_overclock", "cfg": PRESETS[args.preset], "residual_v": args.residual_v, "residual_v_std": residual_v_std, "val": ev, "model": unwrap(model).state_dict()}, best_p)
                 print(f"  [BEST] Saved {best_p} @ step {step+1} (val_flow_mean={best_val:.4f})", flush=True)
 
         if rank == 0 and ((step + 1) % args.save_every == 0 or (step + 1) == args.steps):
             gc.collect()
-            torch.save({"step": step + 1, "arch": "v9_overclock", "cfg": PRESETS[args.preset], "model": unwrap(model).state_dict(), "opt": opt.state_dict()}, latest_p)
+            torch.save({"step": step + 1, "arch": "v10_overclock" if args.residual_v else "v9_overclock", "cfg": PRESETS[args.preset], "residual_v": args.residual_v, "residual_v_std": residual_v_std, "model": unwrap(model).state_dict(), "opt": opt.state_dict()}, latest_p)
             print(f"  Saved {latest_p} @ step {step+1}", flush=True)
 
         if rank == 0 and args.hf_repo and (step + 1) % args.push_every == 0:
@@ -878,13 +969,17 @@ def main():
                 break
 
     if rank == 0:
-        final_ev = evaluate_val(model, val_recs, stats, device, batch_size=16, max_w_per_tick=cfg.max_w_per_tick) if val_recs else {}
-        av_sync = evaluate_av_sync(model, val_recs, stats, device, max_w_per_tick=cfg.max_w_per_tick) if val_recs else {}
+        final_ev = evaluate_val(model, val_recs, stats, device, batch_size=16, max_w_per_tick=cfg.max_w_per_tick, residual_v=args.residual_v, residual_v_std=residual_v_std) if val_recs else {}
+        av_sync = evaluate_av_sync(model, val_recs, stats, device, max_w_per_tick=cfg.max_w_per_tick, residual_v=args.residual_v, residual_v_std=residual_v_std) if val_recs else {}
         final_p = out_dir / "final_ckpt.pt"
-        torch.save({"step": last_step, "arch": "v9_overclock", "cfg": PRESETS[args.preset], "val": final_ev, "av_sync": av_sync, "model": unwrap(model).state_dict()}, final_p)
+        torch.save({"step": last_step, "arch": "v10_overclock" if args.residual_v else "v9_overclock", "cfg": PRESETS[args.preset], "residual_v": args.residual_v, "residual_v_std": residual_v_std, "val": final_ev, "av_sync": av_sync, "model": unwrap(model).state_dict()}, final_p)
         summary = {
-            "arch": "v9_overclock",
+            "arch": "v10_overclock" if args.residual_v else "v9_overclock",
             "preset": args.preset,
+            "residual_v": args.residual_v,
+            "residual_v_std": round(residual_v_std, 5) if args.residual_v else None,
+            "span_blackout": args.span_blackout,
+            "sync_text_drop": args.sync_text_drop,
             "n_params": n_params,
             "world_size": world_size,
             "global_bs": global_bs,
