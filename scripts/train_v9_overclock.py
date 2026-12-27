@@ -549,11 +549,15 @@ def evaluate_av_sync(
     torch.manual_seed(123)
     for delta in (-4, -2, 2, 4):
         ok = tot = 0
-        for r in sync_recs:
+        for ci, r in enumerate(sync_recs):
             r_shift = dict(r)
             r_shift["a_sub4"] = torch.roll(r["a_sub4"], shifts=delta, dims=0)
             losses = []
             for rec in (r, r_shift):
+                # Common Random Numbers (CRN): identical flow (eps, t) for real vs shifted clip
+                torch.manual_seed(1000 + ci)
+                if device.type == "cuda":
+                    torch.cuda.manual_seed(1000 + ci)
                 b = collate_overclock([rec], stats, max_w_per_tick=max_w_per_tick, residual_v=residual_v, residual_v_std=residual_v_std)
                 feat_vecs = b["feat_vecs"].to(device)
                 tgt_sensory = b["tgt_sensory"].to(device)
@@ -572,8 +576,8 @@ def evaluate_av_sync(
                 with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=(device.type == "cuda")):
                     h = raw_m.forward_packed(feat_vecs, mod_type, slot_ids, is_bot, is_masked, tick_ids, valid_tok)
                     l_va = (
-                        flow_loss_tokens(raw_m.next_heads[CH_VISION], h[has_tgt_v], tgt_sensory[has_tgt_v], 2)
-                        + flow_loss_tokens(raw_m.next_heads[CH_AUDIO], h[has_tgt_a], tgt_sensory[has_tgt_a], 2)
+                        flow_loss_tokens(raw_m.next_heads[CH_VISION], h[has_tgt_v], tgt_sensory[has_tgt_v], 4)
+                        + flow_loss_tokens(raw_m.next_heads[CH_AUDIO], h[has_tgt_a], tgt_sensory[has_tgt_a], 4)
                     )
                 losses.append(float(l_va.item()))
             if losses[0] < losses[1]:

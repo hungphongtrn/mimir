@@ -48,6 +48,8 @@ def eval_subset_masking(
     keep_w_ctx: bool,
     batch_size: int = 16,
     flow_num_samples: int = 2,
+    residual_v: bool = False,
+    residual_v_std: float = 0.40,
 ) -> dict:
     """Evaluate V_{t+1}, A_{t+1}, and W_t prediction under arbitrary modality masking.
     If keep_w_ctx=False, past/current text input tokens (not <BOT>) are masked with mask_tokens[W].
@@ -59,7 +61,11 @@ def eval_subset_masking(
     sv = sa = sw = slm = 0.0
     nv = na = nw = nlm = 0
     for i in range(0, len(sync_recs), batch_size):
-        b = collate_overclock(sync_recs[i : i + batch_size], stats, max_w_per_tick=model.cfg.max_w_per_tick)
+        b = collate_overclock(
+            sync_recs[i : i + batch_size], stats,
+            max_w_per_tick=model.cfg.max_w_per_tick,
+            residual_v=residual_v, residual_v_std=residual_v_std,
+        )
         feat_vecs = b["feat_vecs"].to(device)
         tgt_sensory = b["tgt_sensory"].to(device)
         mod_type = b["mod_type"].to(device)
@@ -122,7 +128,10 @@ def eval_subset_masking(
 
 
 @torch.no_grad()
-def exp2_trimodal_mismatch(model: MimirV9Overclock, sync_recs: List[dict], stats: dict, device: torch.device) -> dict:
+def exp2_trimodal_mismatch(
+    model: MimirV9Overclock, sync_recs: List[dict], stats: dict, device: torch.device,
+    residual_v: bool = False, residual_v_std: float = 0.40,
+) -> dict:
     """For each clip i, compare true (V_i, A_i, W_i) against:
        - V_wrong (V_j, A_i, W_i)
        - A_wrong (V_i, A_j, W_i)
@@ -135,7 +144,10 @@ def exp2_trimodal_mismatch(model: MimirV9Overclock, sync_recs: List[dict], stats
         torch.manual_seed(7)
         if device.type == "cuda":
             torch.cuda.manual_seed(7)
-        b = collate_overclock([rec], stats, max_w_per_tick=model.cfg.max_w_per_tick)
+        b = collate_overclock(
+            [rec], stats, max_w_per_tick=model.cfg.max_w_per_tick,
+            residual_v=residual_v, residual_v_std=residual_v_std,
+        )
         feat_vecs = b["feat_vecs"].to(device)
         tgt_sensory = b["tgt_sensory"].to(device)
         mod_type = b["mod_type"].to(device)
@@ -258,7 +270,10 @@ def exp3_cremad_3way_conflict(model: MimirV9Overclock, stats: dict, tokenizer, d
 
 
 @torch.no_grad()
-def exp4_midclip_blackout(model: MimirV9Overclock, sync_recs: List[dict], stats: dict, device: torch.device) -> dict:
+def exp4_midclip_blackout(
+    model: MimirV9Overclock, sync_recs: List[dict], stats: dict, device: torch.device,
+    residual_v: bool = False, residual_v_std: float = 0.40,
+) -> dict:
     """Black out Vision (or Audio) for 3 seconds (ticks 10..15) mid-clip, then restore at tick 16.
     Measure before (ticks 2..9), during blackout (ticks 10..15), and immediately after recovery (ticks 16..23).
     """
@@ -270,7 +285,10 @@ def exp4_midclip_blackout(model: MimirV9Overclock, sync_recs: List[dict], stats:
     def _run(blackout_mod: int | None):
         buckets = {"pre_2_9": [], "during_10_15": [], "post_16_23": []}
         ppl_b = {"pre_2_9": [], "during_10_15": [], "post_16_23": []}
-        b = collate_overclock(long_recs, stats, max_w_per_tick=model.cfg.max_w_per_tick)
+        b = collate_overclock(
+            long_recs, stats, max_w_per_tick=model.cfg.max_w_per_tick,
+            residual_v=residual_v, residual_v_std=residual_v_std,
+        )
         feat_vecs = b["feat_vecs"].to(device)
         tgt_sensory = b["tgt_sensory"].to(device)
         mod_type = b["mod_type"].to(device)
@@ -459,12 +477,12 @@ def main():
         ("V + A (no W_ctx)", True, True, False),
         ("V + A + W_ctx (FULL)", True, True, True),
     ]:
-        r = eval_subset_masking(model, sync_recs, stats, device, kv, ka, kw)
+        r = eval_subset_masking(model, sync_recs, stats, device, kv, ka, kw, residual_v=residual_v, residual_v_std=residual_v_std)
         exp1[label] = r
         print(f"  {label:22s} | flow_v={r['flow_v']:.4f} | flow_a={r['flow_a']:.4f} | flow_w_c={r['flow_w_c']:.4f} | ppl_c={r['ppl_c']:6.2f}")
 
     print("\n=== EXP 2: TRIMODAL WORLD-CONSISTENCY MISMATCH DETECTION ===")
-    exp2 = exp2_trimodal_mismatch(model, sync_recs, stats, device)
+    exp2 = exp2_trimodal_mismatch(model, sync_recs, stats, device, residual_v=residual_v, residual_v_std=residual_v_std)
     print(f"  {exp2}")
 
     print("\n=== EXP 3: CREMA-D 3-WAY CAUSAL CONFLICT (FACE V vs VOICE A vs BOTH) ===")
@@ -472,7 +490,7 @@ def main():
     print(f"  {exp3}")
 
     print("\n=== EXP 4: MID-CLIP SENSOR BLACKOUT & INSTANT RECOVERY (ticks 10..15) ===")
-    exp4 = exp4_midclip_blackout(model, sync_recs, stats, device)
+    exp4 = exp4_midclip_blackout(model, sync_recs, stats, device, residual_v=residual_v, residual_v_std=residual_v_std)
     for k, v in exp4.items():
         if isinstance(v, dict):
             print(f"  {k:28s}: {v}")
