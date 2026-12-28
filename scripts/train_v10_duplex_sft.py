@@ -186,37 +186,45 @@ def split_stratified_val_shards(
 
 
 class RotatingDuplexPool:
-    """Memory-bounded rotating shard pool balancing Easy-Turn & Seamless-interaction shards."""
+    """Memory-bounded rotating shard pool balancing Easy-Turn, Seamless, and optional Omni-Instruct shards."""
 
     def __init__(
         self,
         et_shards: List[Path],
         sm_shards: List[Path],
+        omni_shards: Optional[List[Path]] = None,
         pool_shards: int = 8,
         seamless_prob: float = 0.50,
+        omni_prob: float = 0.0,
         seed: int = 0,
     ):
         self.et_shards = list(et_shards)
         self.sm_shards = list(sm_shards)
+        self.omni_shards = list(omni_shards or [])
         self.pool_shards = max(2, pool_shards)
         self.seamless_prob = seamless_prob
+        self.omni_prob = omni_prob if self.omni_shards else 0.0
         self.rng = random.Random(seed)
         self.et_buf: List[dict] = []
         self.sm_buf: List[dict] = []
+        self.omni_buf: List[dict] = []
         self.et_ptr = 0
         self.sm_ptr = 0
+        self.omni_ptr = 0
         self.rng.shuffle(self.et_shards)
         self.rng.shuffle(self.sm_shards)
+        self.rng.shuffle(self.omni_shards)
         self.refill("et")
         self.refill("sm")
+        self.refill("omni")
 
     def refill(self, which: str):
-        shards = self.et_shards if which == "et" else self.sm_shards
+        shards = self.et_shards if which == "et" else (self.sm_shards if which == "sm" else self.omni_shards)
         if not shards:
             return
         n_load = min(len(shards), max(1, self.pool_shards // 2))
         buf: List[dict] = []
-        ptr = self.et_ptr if which == "et" else self.sm_ptr
+        ptr = self.et_ptr if which == "et" else (self.sm_ptr if which == "sm" else self.omni_ptr)
         for _ in range(n_load):
             if ptr >= len(shards):
                 self.rng.shuffle(shards)
@@ -228,13 +236,22 @@ class RotatingDuplexPool:
         if which == "et":
             self.et_ptr = ptr
             self.et_buf = buf
-        else:
+        elif which == "sm":
             self.sm_ptr = ptr
             self.sm_buf = buf
+        else:
+            self.omni_ptr = ptr
+            self.omni_buf = buf
 
     def sample_batch(self, bs: int) -> List[dict]:
         out = []
         for _ in range(bs):
+            r = self.rng.random()
+            if self.omni_buf and r < self.omni_prob:
+                out.append(self.omni_buf.pop())
+                if not self.omni_buf:
+                    self.refill("omni")
+                continue
             use_sm = bool(self.sm_buf) and (not self.et_buf or self.rng.random() < self.seamless_prob)
             if use_sm:
                 if not self.sm_buf:
@@ -242,12 +259,14 @@ class RotatingDuplexPool:
                 out.append(self.sm_buf.pop())
                 if not self.sm_buf:
                     self.refill("sm")
-            else:
-                if not self.et_buf:
-                    self.refill("et")
+            elif self.et_buf:
                 out.append(self.et_buf.pop())
                 if not self.et_buf:
                     self.refill("et")
+            elif self.omni_buf:
+                out.append(self.omni_buf.pop())
+                if not self.omni_buf:
+                    self.refill("omni")
         return out
 
 
@@ -475,6 +494,8 @@ def main():
     ap.add_argument("--init-ckpt", type=str, required=True, help="Pretrained v10 best.pt")
     ap.add_argument("--stats-path", type=str, default="data/features_a100_mt/stats_mt.pt")
     ap.add_argument("--sft-dir", type=str, default="data/sft_duplex_2hz")
+    ap.add_argument("--omni-dir", type=str, default="", help="Optional Phase 6 Omni-Instruction shard dir (VLM+ALM+SLM)")
+    ap.add_argument("--omni-prob", type=float, default=0.50, help="Sampling prob for omni-instruct shards when --omni-dir is set")
     ap.add_argument("--out-dir", type=str, default="checkpoints/v10_duplex_sft")
     ap.add_argument("--steps", type=int, default=4000)
     ap.add_argument("--micro-bs", type=int, default=32)
@@ -542,21 +563,27 @@ def main():
         sm_shards, val_sm_paths, val_sm = split_stratified_val_shards(
             sm_shards, max_val_shards=4, max_val_clips=args.val_clips, seed=12345
         )
+        omni_shards: List[Path] = []
+        if args.omni_dir and Path(args.omni_dir).exists():
+            omni_shards = sorted(Path(args.omni_dir).rglob("*.pt"))
         if is_main:
             print(
                 f"[DATA] Label remap active: Phase3B {{0:YIELD,1:HOLD,2:LISTEN,3:BACKCHANNEL}} -> "
-                f"Duplex {{0:LISTEN,1:HOLD,2:BACKCHANNEL,3:YIELD}}",
+                f"Duplex {{0:LISTEN,1:HOLD,2:BACKCHANNEL,3:YIELD}} (pre-remapped omni shards untouched)",
                 flush=True,
             )
             print(
-                f"[DATA] Train shards: easy_turn={len(et_shards)}, seamless={len(sm_shards)} | "
+                f"[DATA] Train shards: easy_turn={len(et_shards)}, seamless={len(sm_shards)}, omni={len(omni_shards)} | "
                 f"Val shards: easy_turn={len(val_et_paths)} ({len(val_et)} clips), "
                 f"seamless={len(val_sm_paths)} ({len(val_sm)} clips)",
                 flush=True,
             )
             print(f"[DATA] Val Easy-Turn tick counts: {summarize_turn_counts(val_et)}", flush=True)
             print(f"[DATA] Val Seamless  tick counts: {summarize_turn_counts(val_sm)}", flush=True)
-        pool = RotatingDuplexPool(et_shards, sm_shards, seamless_prob=args.seamless_prob, seed=42 + rank)
+        pool = RotatingDuplexPool(
+            et_shards, sm_shards, omni_shards=omni_shards,
+            seamless_prob=args.seamless_prob, omni_prob=args.omni_prob, seed=42 + rank,
+        )
 
     # Mild inverse-sqrt class weighting so rare BACKCHANNEL ticks aren't drowned out
     class_weights = torch.tensor([1.0, 1.2, 2.5, 1.0], dtype=torch.float32)
