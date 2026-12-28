@@ -663,8 +663,11 @@ def main():
 
         if world_size > 1:
             for p in model.parameters():
-                if p.grad is not None:
-                    dist.all_reduce(p.grad, op=dist.ReduceOp.AVG)
+                if not p.requires_grad:
+                    continue
+                if p.grad is None:
+                    p.grad = torch.zeros_like(p)
+                dist.all_reduce(p.grad, op=dist.ReduceOp.AVG)
 
         torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
         opt.step()

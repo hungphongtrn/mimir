@@ -955,6 +955,8 @@ def main():
                         span_blackout=span_blackout,
                         sync_text_drop=args.sync_text_drop,
                     )
+                    if is_ddp:
+                        loss = loss + 0.0 * sum(p.sum() for p in model.parameters() if p.requires_grad)
                     (loss * inv_ga).backward()
 
             win_loss += loss.detach() * inv_ga
