@@ -133,7 +133,39 @@ def remap_phase3b_turn_labels(rec: dict) -> dict:
     return rec
 
 
-def load_shard_records(path: Path, remap_labels: bool = True) -> List[dict]:
+def build_roberta_to_hf_retokenizer(hf_model_name: str):
+    """Fast batch RoBERTa -> HF LLM (e.g. SmolLM2-135M) retokenizer called once per loaded shard."""
+    from transformers import AutoTokenizer
+    src_tok = AutoTokenizer.from_pretrained("roberta-base")
+    dst_tok = AutoTokenizer.from_pretrained(hf_model_name)
+
+    def _retok_records(recs: List[dict]) -> List[dict]:
+        # Flatten non-empty tick token lists across the shard for fast Rust batch decode/encode
+        flat_ids: List[List[int]] = []
+        refs: List[Tuple[dict, str, int]] = []
+        for r in recs:
+            if r.get("_retok_hf") == hf_model_name:
+                continue
+            for key in ("bpe_ids", "bpe_ids_B", "bpe_ids_b"):
+                arr = r.get(key)
+                if not arr:
+                    continue
+                for t, tids in enumerate(arr):
+                    if tids:
+                        flat_ids.append([int(x) for x in tids])
+                        refs.append((r, key, t))
+            r["_retok_hf"] = hf_model_name
+        if flat_ids:
+            texts = src_tok.batch_decode(flat_ids, skip_special_tokens=True)
+            enc = dst_tok(texts, add_special_tokens=False)["input_ids"]
+            for (r, key, t), new_ids in zip(refs, enc):
+                r[key][t] = new_ids
+        return recs
+
+    return _retok_records
+
+
+def load_shard_records(path: Path, remap_labels: bool = True, retok_fn=None) -> List[dict]:
     obj = torch.load(path, map_location="cpu", weights_only=False)
     recs: List[dict] = []
     if isinstance(obj, list):
@@ -146,6 +178,8 @@ def load_shard_records(path: Path, remap_labels: bool = True) -> List[dict]:
     if remap_labels:
         for r in recs:
             remap_phase3b_turn_labels(r)
+    if retok_fn is not None:
+        retok_fn(recs)
     return recs
 
 
@@ -168,6 +202,7 @@ def split_stratified_val_shards(
     max_val_shards: int,
     max_val_clips: int,
     seed: int = 12345,
+    retok_fn=None,
 ) -> Tuple[List[Path], List[Path], List[dict]]:
     """Hold out evenly-spaced shards across the full sorted list so all classes/splits appear in val."""
     if len(shards) < 2:
@@ -179,7 +214,7 @@ def split_stratified_val_shards(
     train_paths = [p for i, p in enumerate(shards) if i not in val_set]
     val_recs: List[dict] = []
     for p in val_paths:
-        val_recs.extend(load_shard_records(p))
+        val_recs.extend(load_shard_records(p, retok_fn=retok_fn))
     rng = random.Random(seed)
     rng.shuffle(val_recs)
     return train_paths, val_paths, val_recs[:max_val_clips]
@@ -197,6 +232,7 @@ class RotatingDuplexPool:
         seamless_prob: float = 0.50,
         omni_prob: float = 0.0,
         seed: int = 0,
+        retok_fn=None,
     ):
         self.et_shards = list(et_shards)
         self.sm_shards = list(sm_shards)
@@ -204,6 +240,7 @@ class RotatingDuplexPool:
         self.pool_shards = max(2, pool_shards)
         self.seamless_prob = seamless_prob
         self.omni_prob = omni_prob if self.omni_shards else 0.0
+        self.retok_fn = retok_fn
         self.rng = random.Random(seed)
         self.et_buf: List[dict] = []
         self.sm_buf: List[dict] = []
@@ -229,7 +266,7 @@ class RotatingDuplexPool:
             if ptr >= len(shards):
                 self.rng.shuffle(shards)
                 ptr = 0
-            recs = load_shard_records(shards[ptr])
+            recs = load_shard_records(shards[ptr], retok_fn=self.retok_fn)
             buf.extend(recs)
             ptr += 1
         self.rng.shuffle(buf)
@@ -329,7 +366,7 @@ def compute_duplex_loss(
     turn_targets = batch["turn_targets"].to(device, non_blocking=True)
 
     w_in_mask = (mod_type == CH_TEXT) & (~is_bot) & valid_tok
-    if w_in_mask.any():
+    if (not raw_m.is_llm_backbone) and w_in_mask.any():
         feat_vecs = feat_vecs.clone()
         feat_vecs[w_in_mask] = raw_m.backbone.norm_tok_emb(in_w_ids[w_in_mask]).to(feat_vecs.dtype)
 
@@ -346,7 +383,10 @@ def compute_duplex_loss(
         drop_w = (torch.rand(B, 1, device=device) < mod_drop_p) & w_in_mask
         eff_masked = eff_masked | drop_v | drop_a | drop_w
 
-    h, turn_logits = model.forward_packed(feat_vecs, mod_type, slot_ids, is_bot, eff_masked, tick_ids, valid_tok) if not isinstance(model, DDP) else model(feat_vecs, mod_type, slot_ids, is_bot, eff_masked, tick_ids, valid_tok)
+    if not isinstance(model, DDP):
+        h, turn_logits = model.forward_packed(feat_vecs, mod_type, slot_ids, is_bot, eff_masked, tick_ids, valid_tok, in_w_ids=in_w_ids)
+    else:
+        h, turn_logits = model(feat_vecs, mod_type, slot_ids, is_bot, eff_masked, tick_ids, valid_tok, in_w_ids=in_w_ids)
 
     # 1. 4-class Turn-Control CE on <BOT> tokens
     bot_mask = is_bot & valid_tok
@@ -421,6 +461,8 @@ def evaluate_duplex(
             max_w_per_tick=raw_m.cfg.max_w_per_tick,
             residual_v=residual_v,
             residual_v_std=residual_v_std,
+            asst_delim_id=raw_m.asst_delim_id,
+            eot_id=raw_m.eot_id,
         )
         feat_vecs = b["feat_vecs"].to(device)
         mod_type = b["mod_type"].to(device)
@@ -435,7 +477,7 @@ def evaluate_duplex(
         turn_targets = b["turn_targets"].to(device)
 
         w_in_mask = (mod_type == CH_TEXT) & (~is_bot) & valid_tok
-        if w_in_mask.any():
+        if (not raw_m.is_llm_backbone) and w_in_mask.any():
             feat_vecs[w_in_mask] = raw_m.backbone.norm_tok_emb(in_w_ids[w_in_mask]).to(feat_vecs.dtype)
 
         if not keep_v:
@@ -446,7 +488,7 @@ def evaluate_duplex(
             is_masked = is_masked | w_in_mask
 
         with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=(device.type == "cuda")):
-            h, turn_logits = raw_m.forward_packed(feat_vecs, mod_type, slot_ids, is_bot, is_masked, tick_ids, valid_tok)
+            h, turn_logits = raw_m.forward_packed(feat_vecs, mod_type, slot_ids, is_bot, is_masked, tick_ids, valid_tok, in_w_ids=in_w_ids)
             bot_mask = is_bot & valid_tok
             bt = turn_targets[bot_mask]
             vt = bt != -100
@@ -459,7 +501,7 @@ def evaluate_duplex(
                 logits = raw_m.backbone.decode_lm_logits(h[m_w])
                 y_w = tgt_w_ids[m_w]
                 is_a = tgt_is_asst[m_w]
-                content = (y_w != ROBERTA_EOT_ID) & (y_w != ASST_DELIM_ID)
+                content = (y_w != raw_m.eot_id) & (y_w != raw_m.asst_delim_id)
                 um = content & (~is_a)
                 am = content & is_a
                 if um.any():
@@ -516,6 +558,7 @@ def main():
     ap.add_argument("--wandb-project", type=str, default="mimir")
     ap.add_argument("--wandb-run-name", type=str, default="")
     ap.add_argument("--no-wandb", action="store_true")
+    ap.add_argument("--grad-checkpoint", action="store_true")
     ap.add_argument("--smoke-test", action="store_true")
     args = ap.parse_args()
 
@@ -525,21 +568,24 @@ def main():
     random.seed(42 + rank)
 
     stats = torch.load(args.stats_path, map_location="cpu", weights_only=False)
-    model, meta = MimirV10Duplex.from_pretrained(args.init_ckpt, device=device)
+    model, meta = MimirV10Duplex.from_pretrained(args.init_ckpt, device=device, grad_checkpoint=args.grad_checkpoint)
     residual_v = meta["residual_v"]
     residual_v_std = meta["residual_v_std"]
+    retok_fn = build_roberta_to_hf_retokenizer(model.hf_model_name) if model.is_llm_backbone else None
 
     if is_main:
         n_tot = sum(p.numel() for p in model.parameters()) / 1e6
         n_hd = sum(p.numel() for p in model.turn_head.parameters()) / 1e6
         print(
-            f"[DUPLEX SFT] Loaded {args.init_ckpt} ({n_tot:.2f}M total, turn_head={n_hd:.3f}M, "
-            f"residual_v={residual_v}, std={residual_v_std:.5f}) | world={world_size}",
+            f"[DUPLEX SFT] Loaded {args.init_ckpt} (hf={model.hf_model_name}, {n_tot:.2f}M total, turn_head={n_hd:.3f}M, "
+            f"residual_v={residual_v}, std={residual_v_std:.5f}, asst_delim={model.asst_delim_id}, eot={model.eot_id}) | world={world_size}",
             flush=True,
         )
 
     val_et_paths: List[Path] = []
     val_sm_paths: List[Path] = []
+    val_omni_paths: List[Path] = []
+    val_omni: List[dict] = []
     if args.smoke_test:
         synth = make_synthetic_duplex_clips(32, include_vision=True)
         val_et = [r for r in synth if r["v_2x2"] is None]
@@ -551,21 +597,24 @@ def main():
         args.grad_accum = 1
     else:
         sft_dir = Path(args.sft_dir)
-        all_pts = sorted(sft_dir.rglob("*.pt"))
+        all_pts = sorted(sft_dir.rglob("*.pt")) if sft_dir.exists() else []
         et_shards = [p for p in all_pts if "easy" in p.name.lower() or "easy" in p.parent.name.lower()]
         sm_shards = [p for p in all_pts if "seamless" in p.name.lower() or "seamless" in p.parent.name.lower()]
         if not et_shards and not sm_shards:
             et_shards = all_pts
         # Hold out evenly-spaced shards across each source for stratified, zero-leak validation
         et_shards, val_et_paths, val_et = split_stratified_val_shards(
-            et_shards, max_val_shards=8, max_val_clips=args.val_clips, seed=12345
+            et_shards, max_val_shards=8, max_val_clips=args.val_clips, seed=12345, retok_fn=retok_fn
         )
         sm_shards, val_sm_paths, val_sm = split_stratified_val_shards(
-            sm_shards, max_val_shards=4, max_val_clips=args.val_clips, seed=12345
+            sm_shards, max_val_shards=4, max_val_clips=args.val_clips, seed=12345, retok_fn=retok_fn
         )
         omni_shards: List[Path] = []
         if args.omni_dir and Path(args.omni_dir).exists():
-            omni_shards = sorted(Path(args.omni_dir).rglob("*.pt"))
+            omni_all = sorted(Path(args.omni_dir).rglob("*.pt"))
+            omni_shards, val_omni_paths, val_omni = split_stratified_val_shards(
+                omni_all, max_val_shards=4, max_val_clips=args.val_clips, seed=12345, retok_fn=retok_fn
+            )
         if is_main:
             print(
                 f"[DATA] Label remap active: Phase3B {{0:YIELD,1:HOLD,2:LISTEN,3:BACKCHANNEL}} -> "
@@ -575,14 +624,18 @@ def main():
             print(
                 f"[DATA] Train shards: easy_turn={len(et_shards)}, seamless={len(sm_shards)}, omni={len(omni_shards)} | "
                 f"Val shards: easy_turn={len(val_et_paths)} ({len(val_et)} clips), "
-                f"seamless={len(val_sm_paths)} ({len(val_sm)} clips)",
+                f"seamless={len(val_sm_paths)} ({len(val_sm)} clips), "
+                f"omni={len(val_omni_paths)} ({len(val_omni)} clips)",
                 flush=True,
             )
             print(f"[DATA] Val Easy-Turn tick counts: {summarize_turn_counts(val_et)}", flush=True)
             print(f"[DATA] Val Seamless  tick counts: {summarize_turn_counts(val_sm)}", flush=True)
+            if val_omni:
+                print(f"[DATA] Val Omni      tick counts: {summarize_turn_counts(val_omni)}", flush=True)
         pool = RotatingDuplexPool(
             et_shards, sm_shards, omni_shards=omni_shards,
             seamless_prob=args.seamless_prob, omni_prob=args.omni_prob, seed=42 + rank,
+            retok_fn=retok_fn,
         )
 
     # Mild inverse-sqrt class weighting so rare BACKCHANNEL ticks aren't drowned out
@@ -622,6 +675,7 @@ def main():
                 {
                     "easy_turn": [str(p) for p in val_et_paths],
                     "seamless": [str(p) for p in val_sm_paths],
+                    "omni": [str(p) for p in val_omni_paths],
                     "val_clips": args.val_clips,
                     "label_remap": {"0": 3, "1": 1, "2": 0, "3": 2},
                 },
@@ -648,6 +702,7 @@ def main():
             batch = collate_duplex(
                 recs, stats, max_w_per_tick=model.cfg.max_w_per_tick,
                 residual_v=residual_v, residual_v_std=residual_v_std,
+                asst_delim_id=model.asst_delim_id, eot_id=model.eot_id,
             )
             with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=(device.type == "cuda")):
                 loss, m = compute_duplex_loss(
@@ -694,6 +749,8 @@ def main():
                 ev["seamless_VAW"] = evaluate_duplex(model, val_sm, stats, device, residual_v=residual_v, residual_v_std=residual_v_std, keep_v=True, keep_a=True, keep_w_ctx=True)
                 ev["seamless_AW_noV"] = evaluate_duplex(model, val_sm, stats, device, residual_v=residual_v, residual_v_std=residual_v_std, keep_v=False, keep_a=True, keep_w_ctx=True)
                 ev["seamless_W_only"] = evaluate_duplex(model, val_sm, stats, device, residual_v=residual_v, residual_v_std=residual_v_std, keep_v=False, keep_a=False, keep_w_ctx=True)
+            if val_omni:
+                ev["omni_VAW"] = evaluate_duplex(model, val_omni, stats, device, residual_v=residual_v, residual_v_std=residual_v_std, keep_v=True, keep_a=True, keep_w_ctx=True)
             print(f"[EVAL step={step}] {json.dumps(ev)}", flush=True)
             if wb_run is not None:
                 wb_ev = {}
@@ -704,7 +761,7 @@ def main():
                 if wb_ev:
                     wb_run.log(wb_ev, step=step)
 
-            score = ev.get("seamless_VAW", ev.get("easy_turn_AW", {})).get("macro_f1", 0.0)
+            score = ev.get("seamless_VAW", ev.get("omni_VAW", ev.get("easy_turn_AW", {}))).get("macro_f1", 0.0)
             if not args.smoke_test:
                 with open(out_dir / "sft_log.jsonl", "a") as f:
                     f.write(json.dumps({"step": step, **ev}) + "\n")
@@ -712,6 +769,7 @@ def main():
                     "duplex_model": model.state_dict(),
                     "model": model.backbone.state_dict(),
                     "cfg": model.cfg.__dict__,
+                    "hf_backbone": model.hf_model_name,
                     "residual_v": residual_v,
                     "residual_v_std": residual_v_std,
                     "step": step,
@@ -725,7 +783,13 @@ def main():
 
     if is_main and args.smoke_test:
         # Also verify live single-tick full-duplex inference step (<15ms!)
-        b1 = collate_duplex(make_synthetic_duplex_clips(1, include_vision=True), stats, max_w_per_tick=model.cfg.max_w_per_tick)
+        b1 = collate_duplex(
+            make_synthetic_duplex_clips(1, include_vision=True),
+            stats,
+            max_w_per_tick=model.cfg.max_w_per_tick,
+            asst_delim_id=model.asst_delim_id,
+            eot_id=model.eot_id,
+        )
         # Slice to first tick's [4V, 4A, <BOT>]
         s0 = 9
         res = model.step_duplex_tick(

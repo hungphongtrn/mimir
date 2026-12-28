@@ -15,7 +15,7 @@ Extends a pretrained `MimirV9Overclock` backbone with:
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, fields
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
@@ -26,6 +26,7 @@ import torch.nn.functional as F
 from mimir.model import CH_AUDIO, CH_TEXT, CH_VISION
 from mimir.model_v3 import RMSNorm
 from mimir.model_v9 import MimirV9Overclock, OverclockConfig, ROBERTA_BOS_ID, ROBERTA_EOT_ID
+from mimir.model_v10_llm import MimirV10LLMBackbone
 
 # RoBERTa <s> (id=0) never appears inside mid-tick BPE words, so it serves cleanly as <ASST>
 ASST_DELIM_ID = ROBERTA_BOS_ID
@@ -57,13 +58,41 @@ class TurnControlHead(nn.Module):
 
 
 class MimirV10Duplex(nn.Module):
-    """Pretrained MimirV9Overclock backbone + 4-class TurnControlHead."""
+    """Pretrained MimirV9Overclock or MimirV10LLMBackbone + 4-class TurnControlHead."""
 
-    def __init__(self, cfg: OverclockConfig, turn_dropout: float = 0.1):
+    def __init__(
+        self,
+        cfg: OverclockConfig,
+        turn_dropout: float = 0.1,
+        hf_model_name: Optional[str] = None,
+        grad_checkpoint: bool = False,
+    ):
         super().__init__()
         self.cfg = cfg
-        self.backbone = MimirV9Overclock(cfg)
-        self.turn_head = TurnControlHead(cfg.d_model, dropout=turn_dropout)
+        self.hf_model_name = hf_model_name
+        self.is_llm_backbone = bool(hf_model_name)
+        if self.is_llm_backbone:
+            self.backbone = MimirV10LLMBackbone(
+                hf_model_name=hf_model_name,
+                n_v=cfg.n_v,
+                n_a=cfg.n_a,
+                latent_dim=cfg.latent_dim,
+                flow_hidden_dim=cfg.flow_hidden_dim,
+                flow_layers=cfg.flow_layers,
+                max_w_per_tick=cfg.max_w_per_tick,
+                dropout=cfg.dropout,
+                grad_checkpoint=grad_checkpoint,
+            )
+            # SmolLM2 / ChatML native special tokens: <|im_start|>=1, <|im_end|>=2
+            self.asst_delim_id = 1
+            self.eot_id = 2
+            d_model = int(self.backbone.d_model)
+        else:
+            self.backbone = MimirV9Overclock(cfg)
+            self.asst_delim_id = ASST_DELIM_ID
+            self.eot_id = ROBERTA_EOT_ID
+            d_model = cfg.d_model
+        self.turn_head = TurnControlHead(d_model, dropout=turn_dropout)
 
     @classmethod
     def from_pretrained(
@@ -71,11 +100,18 @@ class MimirV10Duplex(nn.Module):
         ckpt_path: str | Path,
         device: torch.device | str = "cpu",
         turn_dropout: float = 0.1,
+        grad_checkpoint: bool = False,
     ) -> Tuple["MimirV10Duplex", dict]:
-        """Load a pretrained v9/v10 checkpoint (or an existing duplex SFT checkpoint)."""
+        """Load a pretrained v9/v10 checkpoint (from-scratch or HF LLM backbone) or duplex SFT checkpoint."""
         ck = torch.load(ckpt_path, map_location=device, weights_only=False)
-        cfg = OverclockConfig(**ck["cfg"])
-        model = cls(cfg, turn_dropout=turn_dropout).to(device)
+        raw_cfg = ck.get("cfg") or {}
+        hf_name = ck.get("hf_backbone") or ck.get("hf_model_name") or raw_cfg.get("hf_model_name")
+        valid_fields = {f.name for f in fields(OverclockConfig)}
+        cfg_kwargs = {k: v for k, v in raw_cfg.items() if k in valid_fields}
+        if hf_name and "flow_hidden_dim" not in cfg_kwargs:
+            cfg_kwargs["flow_hidden_dim"] = 640
+        cfg = OverclockConfig(**cfg_kwargs)
+        model = cls(cfg, turn_dropout=turn_dropout, hf_model_name=hf_name, grad_checkpoint=grad_checkpoint).to(device)
         if "duplex_model" in ck:
             model.load_state_dict(ck["duplex_model"])
         elif "model" in ck:
@@ -86,6 +122,7 @@ class MimirV10Duplex(nn.Module):
             "residual_v": bool(ck.get("residual_v", False)),
             "residual_v_std": float(ck.get("residual_v_std", 0.44121) or 0.44121),
             "step": int(ck.get("step", 0)),
+            "hf_backbone": hf_name,
         }
         return model, meta
 
@@ -98,6 +135,7 @@ class MimirV10Duplex(nn.Module):
         is_masked: torch.Tensor,
         tick_ids: torch.Tensor,
         valid_tok: torch.Tensor,
+        in_w_ids: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         """Run shared backbone and compute 4-class turn logits on `<BOT>` positions.
 
@@ -105,9 +143,16 @@ class MimirV10Duplex(nn.Module):
           h: [B, S, d_model]
           turn_logits: [N_bot, 4] (indexed by `is_bot & valid_tok`)
         """
-        h = self.backbone.forward_packed(
-            feat_vecs, mod_type, slot_ids, is_bot, is_masked, tick_ids, valid_tok
-        )
+        if self.is_llm_backbone:
+            if in_w_ids is None:
+                in_w_ids = torch.zeros_like(mod_type)
+            h = self.backbone.forward_packed(
+                feat_vecs, mod_type, slot_ids, is_bot, is_masked, tick_ids, valid_tok, in_w_ids=in_w_ids
+            )
+        else:
+            h = self.backbone.forward_packed(
+                feat_vecs, mod_type, slot_ids, is_bot, is_masked, tick_ids, valid_tok
+            )
         bot_mask = is_bot & valid_tok
         turn_logits = self.turn_head(h[bot_mask]) if bot_mask.any() else h.new_zeros((0, NUM_TURN_CLASSES))
         return h, turn_logits
@@ -127,6 +172,7 @@ class MimirV10Duplex(nn.Module):
         max_asst_tokens: int = 8,
         temperature: float = 0.7,
         yield_threshold: float = 0.5,
+        prefix_w_ids: Optional[torch.Tensor] = None,
     ) -> Dict[str, object]:
         """Single 0.5s live full-duplex step:
           1. Evaluate 4-class Turn-Control probabilities on `<BOT>`.
@@ -142,9 +188,29 @@ class MimirV10Duplex(nn.Module):
         is_bot = prefix_is_bot.clone()
         masked = prefix_masked.clone()
         tick = prefix_tick.clone()
+        w_ids = prefix_w_ids.clone() if prefix_w_ids is not None else torch.zeros_like(mod)
 
-        valid = torch.ones_like(mod, dtype=torch.bool)
-        h = self.backbone.forward_packed(vecs, mod, slot, is_bot, masked, tick, valid)
+        def _run_backbone():
+            valid = torch.ones_like(mod, dtype=torch.bool)
+            if self.is_llm_backbone:
+                return self.backbone.forward_packed(vecs, mod, slot, is_bot, masked, tick, valid, in_w_ids=w_ids)
+            return self.backbone.forward_packed(vecs, mod, slot, is_bot, masked, tick, valid)
+
+        def _append_tok(tid: int, s_idx: int):
+            nonlocal vecs, mod, slot, is_bot, masked, tick, w_ids
+            if self.is_llm_backbone:
+                nv = torch.zeros((1, 1, vecs.shape[-1]), device=device, dtype=vecs.dtype)
+            else:
+                nv = self.backbone.norm_tok_emb(torch.tensor([[int(tid)]], device=device))
+            vecs = torch.cat([vecs, nv], dim=1)
+            mod = torch.cat([mod, torch.tensor([[CH_TEXT]], device=device)], dim=1)
+            slot = torch.cat([slot, torch.tensor([[s_idx]], device=device)], dim=1)
+            is_bot = torch.cat([is_bot, torch.tensor([[False]], device=device)], dim=1)
+            masked = torch.cat([masked, torch.tensor([[False]], device=device)], dim=1)
+            tick = torch.cat([tick, torch.tensor([[current_tick]], device=device)], dim=1)
+            w_ids = torch.cat([w_ids, torch.tensor([[int(tid)]], device=device)], dim=1)
+
+        h = _run_backbone()
         turn_probs = F.softmax(self.turn_head(h[:, -1, :])[0].float(), dim=-1)
         turn_pred = int(turn_probs.argmax().item())
 
@@ -154,13 +220,7 @@ class MimirV10Duplex(nn.Module):
         if usr_toks:
             for tid in usr_toks[: max(0, max_w - 2)]:
                 cur_slot += 1
-                nv = self.backbone.norm_tok_emb(torch.tensor([[int(tid)]], device=device))
-                vecs = torch.cat([vecs, nv], dim=1)
-                mod = torch.cat([mod, torch.tensor([[CH_TEXT]], device=device)], dim=1)
-                slot = torch.cat([slot, torch.tensor([[cur_slot]], device=device)], dim=1)
-                is_bot = torch.cat([is_bot, torch.tensor([[False]], device=device)], dim=1)
-                masked = torch.cat([masked, torch.tensor([[False]], device=device)], dim=1)
-                tick = torch.cat([tick, torch.tensor([[current_tick]], device=device)], dim=1)
+                _append_tok(int(tid), cur_slot)
 
         should_speak = (
             turn_pred in (TURN_BACKCHANNEL, TURN_YIELD)
@@ -170,20 +230,13 @@ class MimirV10Duplex(nn.Module):
         if should_speak and cur_slot + 1 <= max_w:
             # Inject <ASST> delimiter and overclock Assistant response tokens
             cur_slot += 1
-            av = self.backbone.norm_tok_emb(torch.tensor([[ASST_DELIM_ID]], device=device))
-            vecs = torch.cat([vecs, av], dim=1)
-            mod = torch.cat([mod, torch.tensor([[CH_TEXT]], device=device)], dim=1)
-            slot = torch.cat([slot, torch.tensor([[cur_slot]], device=device)], dim=1)
-            is_bot = torch.cat([is_bot, torch.tensor([[False]], device=device)], dim=1)
-            masked = torch.cat([masked, torch.tensor([[False]], device=device)], dim=1)
-            tick = torch.cat([tick, torch.tensor([[current_tick]], device=device)], dim=1)
+            _append_tok(self.asst_delim_id, cur_slot)
 
             budget = min(max_asst_tokens, max_w - cur_slot)
             for _ in range(budget):
-                valid = torch.ones_like(mod, dtype=torch.bool)
-                h = self.backbone.forward_packed(vecs, mod, slot, is_bot, masked, tick, valid)
+                h = _run_backbone()
                 h_last = h[:, -1, :]
-                if mode == "flow":
+                if mode == "flow" and not self.is_llm_backbone:
                     pred_vec = self.backbone.next_heads[CH_TEXT].sample(h_last, num_steps=8)
                     tok_id = int(self.backbone.nearest_roberta_tokens(pred_vec).item())
                 else:
@@ -192,24 +245,18 @@ class MimirV10Duplex(nn.Module):
                         tok_id = int(logits.argmax().item())
                     else:
                         tok_id = int(torch.multinomial(F.softmax(logits / temperature, dim=-1), 1).item())
-                if tok_id == ROBERTA_EOT_ID:
+                if tok_id == self.eot_id:
                     break
                 asst_tokens.append(tok_id)
                 cur_slot += 1
-                nv = self.backbone.norm_tok_emb(torch.tensor([[tok_id]], device=device))
-                vecs = torch.cat([vecs, nv], dim=1)
-                mod = torch.cat([mod, torch.tensor([[CH_TEXT]], device=device)], dim=1)
-                slot = torch.cat([slot, torch.tensor([[cur_slot]], device=device)], dim=1)
-                is_bot = torch.cat([is_bot, torch.tensor([[False]], device=device)], dim=1)
-                masked = torch.cat([masked, torch.tensor([[False]], device=device)], dim=1)
-                tick = torch.cat([tick, torch.tensor([[current_tick]], device=device)], dim=1)
+                _append_tok(tok_id, cur_slot)
 
         return {
             "turn_pred": turn_pred,
             "turn_name": TURN_NAMES[turn_pred],
             "turn_probs": [round(float(x), 4) for x in turn_probs.tolist()],
             "asst_tokens": asst_tokens,
-            "state": (vecs, mod, slot, is_bot, masked, tick),
+            "state": (vecs, mod, slot, is_bot, masked, tick, w_ids),
         }
 
 
@@ -231,7 +278,7 @@ def _extract_turn_labels(rec: dict, T: int) -> torch.Tensor:
     return torch.full((T,), -100, dtype=torch.long)
 
 
-def _extract_asst_bpe(rec: dict, T: int) -> Tuple[List[List[int]], torch.Tensor]:
+def _extract_asst_bpe(rec: dict, T: int, asst_delim_id: int = ASST_DELIM_ID) -> Tuple[List[List[int]], torch.Tensor]:
     """Extract Speaker B / Assistant overclocked BPE tokens if present (Seamless-interaction)."""
     bpe_b = rec.get("bpe_ids_B") if rec.get("bpe_ids_B") is not None else rec.get("bpe_ids_b")
     ht_b = rec.get("has_text_B") if rec.get("has_text_B") is not None else rec.get("has_text_b")
@@ -245,7 +292,7 @@ def _extract_asst_bpe(rec: dict, T: int) -> Tuple[List[List[int]], torch.Tensor]
     out = []
     for t in range(T):
         if t < len(bpe_b) and bool(ht_t[t]):
-            out.append([int(x) for x in bpe_b[t] if int(x) != ASST_DELIM_ID])
+            out.append([int(x) for x in bpe_b[t] if int(x) != asst_delim_id])
         else:
             out.append([])
     return out, ht_t
@@ -259,6 +306,8 @@ def collate_duplex(
     max_seq_len: int = 768,
     residual_v: bool = True,
     residual_v_std: float = 0.44121,
+    asst_delim_id: int = ASST_DELIM_ID,
+    eot_id: int = ROBERTA_EOT_ID,
 ) -> dict:
     """Pack full-duplex sequences with 4V + 4A + dual-stream (<USR> + <ASST>) overclocked text
     and per-tick 4-class turn-control labels aligned to `<BOT>` tokens.
@@ -279,7 +328,7 @@ def collate_duplex(
             if ht_raw is not None
             else torch.tensor([len(bpe[t]) > 0 if t < len(bpe) else False for t in range(T)], dtype=torch.bool)
         )
-        bpe_b, _ = _extract_asst_bpe(r, T)
+        bpe_b, _ = _extract_asst_bpe(r, T, asst_delim_id=asst_delim_id)
         t_labels = _extract_turn_labels(r, T)
 
         v_norm = ((r["v_2x2"][:T].float() - vm) / vs) if has_v else None
@@ -290,14 +339,14 @@ def collate_duplex(
         s_len = 0
         used_T = 0
         for t in range(T):
-            u_toks = [int(x) for x in bpe[t] if int(x) != ASST_DELIM_ID] if (t < len(bpe) and bool(ht[t])) else []
+            u_toks = [int(x) for x in bpe[t] if int(x) != asst_delim_id] if (t < len(bpe) and bool(ht[t])) else []
             b_toks = bpe_b[t]
             if b_toks:
                 # Reserve room for <ASST> + assistant tokens while staying within max_w_per_tick
                 max_u = max(0, max_w_per_tick - 1 - min(len(b_toks), max_w_per_tick // 2))
                 u_toks = u_toks[:max_u]
                 b_toks = b_toks[: max(1, max_w_per_tick - 1 - len(u_toks))]
-                combined = u_toks + [ASST_DELIM_ID] + b_toks
+                combined = u_toks + [asst_delim_id] + b_toks
                 # Targets aligned to [<BOT>, u_1..u_N, <ASST>, b_1..b_M] -> [u_1..u_N, <ASST>, b_1..b_M, <EOT>]
                 asst_flags = [False] * len(u_toks) + [True] * (1 + len(b_toks) + 1)
             else:
@@ -383,7 +432,7 @@ def collate_duplex(
                 turn_targets[bi, pos] = lbl
             if n_w > 0:
                 in_w_ids[bi, pos + 1 : pos + n_slots] = torch.tensor(toks, dtype=torch.long)
-            tgt_list = toks + [ROBERTA_EOT_ID]
+            tgt_list = toks + [eot_id]
             tgt_w_ids[bi, pos : pos + n_slots] = torch.tensor(tgt_list, dtype=torch.long)
             tgt_is_asst[bi, pos : pos + n_slots] = torch.tensor(tick_asst[t], dtype=torch.bool)
             pos += n_slots
