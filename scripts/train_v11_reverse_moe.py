@@ -136,6 +136,7 @@ def compute_v11_loss(
     lm_weight: float = 1.0,
     asst_lm_mult: float = 2.0,
     flow_weight: float = 0.15,
+    prosody_flow_weight: float = 0.50,
     audio_drop_p: float = 0.15,
 ):
     feat_vecs = batch["feat_vecs"].to(device)
@@ -154,6 +155,8 @@ def compute_v11_loss(
     turn_targets = batch["turn_targets"].to(device)
     pyr_vecs = batch["pyr_vecs"].to(device) if batch.get("pyr_vecs") is not None else None
     has_pyr = batch["has_pyr"].to(device) if batch.get("has_pyr") is not None else None
+    tgt_pyr_a = batch["tgt_pyr_a"].to(device) if batch.get("tgt_pyr_a") is not None else None
+    has_tgt_pyr_a = batch["has_tgt_pyr_a"].to(device) if batch.get("has_tgt_pyr_a") is not None else None
 
     # Modality dropout on V+A clips only (never drop audio on audio-only clips!)
     if audio_drop_p > 0.0:
@@ -220,8 +223,29 @@ def compute_v11_loss(
         if n_f > 0:
             l_flow = l_flow / n_f
 
-    loss = turn_weight * l_turn + lm_weight * l_lm + flow_weight * l_flow
-    return loss, {"turn": float(l_turn.item()), "lm": float(l_lm.item()), "flow": float(l_flow.item())}
+    # 4. Multi-Scale Prosodic Flow loss: predict next-tick L3(t+1) and L6(t+1) from Layer 32!
+    l_pflow = h.sum() * 0.0
+    if (
+        prosody_flow_weight > 0.0
+        and model.backbone.prosody_flow_head is not None
+        and has_tgt_pyr_a is not None
+        and has_tgt_pyr_a.any()
+    ):
+        h_p = h[has_tgt_pyr_a]  # [N, d_model]
+        t_p = tgt_pyr_a[has_tgt_pyr_a]  # [N, 2(L3,L6), 768]
+        e0 = model.backbone.prosody_layer_emb.weight[0].to(h_p.dtype).unsqueeze(0)
+        e1 = model.backbone.prosody_layer_emb.weight[1].to(h_p.dtype).unsqueeze(0)
+        l_l3 = _flow_loss(model.backbone.prosody_flow_head, h_p + e0, t_p[:, 0, :], 2)
+        l_l6 = _flow_loss(model.backbone.prosody_flow_head, h_p + e1, t_p[:, 1, :], 2)
+        l_pflow = 0.5 * (l_l3 + l_l6)
+
+    loss = turn_weight * l_turn + lm_weight * l_lm + flow_weight * l_flow + prosody_flow_weight * l_pflow
+    return loss, {
+        "turn": float(l_turn.item()),
+        "lm": float(l_lm.item()),
+        "flow": float(l_flow.item()),
+        "pflow": float(l_pflow.item()),
+    }
 
 
 def main():
@@ -239,6 +263,8 @@ def main():
     ap.add_argument("--moe-lr-mult", type=float, default=15.0)
     ap.add_argument("--warmup", type=int, default=150)
     ap.add_argument("--moe-l12-drop-p", type=float, default=0.20)
+    ap.add_argument("--prosody-flow-weight", type=float, default=0.50)
+    ap.add_argument("--exclude-val-json", type=str, default="checkpoints/v10_smollm2_360m_dyadic_sft/val_shards.json")
     ap.add_argument("--pyr-prob", type=float, default=0.60)
     ap.add_argument("--dyadic-prob", type=float, default=0.20)
     ap.add_argument("--save-every", type=int, default=500)
@@ -265,9 +291,18 @@ def main():
     residual_v_std = meta["residual_v_std"]
     retok_fn = build_retokenizer(model.hf_model_name)
 
-    pyr_shards = sorted(Path(args.pyr_dir).rglob("*.pt")) if Path(args.pyr_dir).exists() else []
-    dyadic_shards = sorted(Path(args.dyadic_dir).rglob("*.pt")) if Path(args.dyadic_dir).exists() else []
-    omni_shards = sorted(Path(args.omni_dir).rglob("*.pt")) if Path(args.omni_dir).exists() else []
+    excluded = set()
+    if args.exclude_val_json and Path(args.exclude_val_json).exists():
+        vj = json.loads(Path(args.exclude_val_json).read_text())
+        for k in ("easy_turn", "seamless", "omni", "prosody"):
+            for vp in vj.get(k, []):
+                excluded.add(Path(vp).name)
+    # Also strictly exclude held-out AudioCaps s0007
+    excluded.add("omni_alm_audiocaps_s0007.pt")
+
+    pyr_shards = [p for p in sorted(Path(args.pyr_dir).rglob("*.pt")) if p.name not in excluded] if Path(args.pyr_dir).exists() else []
+    dyadic_shards = [p for p in sorted(Path(args.dyadic_dir).rglob("*.pt")) if p.name not in excluded] if Path(args.dyadic_dir).exists() else []
+    omni_shards = [p for p in sorted(Path(args.omni_dir).rglob("*.pt")) if p.name not in excluded] if Path(args.omni_dir).exists() else []
 
     if is_main:
         n_tot = sum(p.numel() for p in model.parameters()) / 1e6
@@ -289,8 +324,8 @@ def main():
         for p in model.parameters():
             dist.broadcast(p.data, src=0)
 
-    moe_params = [p for n, p in model.named_parameters() if "_moe" in n and p.requires_grad]
-    other_params = [p for n, p in model.named_parameters() if "_moe" not in n and p.requires_grad]
+    moe_params = [p for n, p in model.named_parameters() if ("_moe" in n or "prosody_" in n) and p.requires_grad]
+    other_params = [p for n, p in model.named_parameters() if ("_moe" not in n and "prosody_" not in n) and p.requires_grad]
     opt = torch.optim.AdamW(
         [
             {"params": other_params, "lr": args.lr},
@@ -319,7 +354,7 @@ def main():
         opt.param_groups[1]["lr"] = args.lr * args.moe_lr_mult * scale
 
         opt.zero_grad(set_to_none=True)
-        acc = {"turn": 0.0, "lm": 0.0, "flow": 0.0}
+        acc = {"turn": 0.0, "lm": 0.0, "flow": 0.0, "pflow": 0.0}
         for _ in range(args.grad_accum):
             recs = pool.sample_batch(args.micro_bs)
             batch = collate_duplex(
@@ -328,7 +363,7 @@ def main():
                 asst_delim_id=model.asst_delim_id, eot_id=model.eot_id,
             )
             with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=(device.type == "cuda")):
-                loss, m = compute_v11_loss(model, batch, device)
+                loss, m = compute_v11_loss(model, batch, device, prosody_flow_weight=args.prosody_flow_weight)
                 (loss / args.grad_accum).backward()
             for k in acc:
                 acc[k] += m[k] / args.grad_accum
@@ -350,7 +385,7 @@ def main():
             a_bias = [round(x, 3) for x in model.backbone.audio_moe.router_bias.tolist()]
             print(
                 f"step={step:4d}/{args.steps} | lm={acc['lm']:.4f} | turn={acc['turn']:.4f} | flow={acc['flow']:.4f} "
-                f"| a_alpha={a_alpha:+.4f} | a_gates(L3,L6,L9)={a_gates} | a_bias={a_bias} | {time.time()-t0:.1f}s",
+                f"| pflow={acc['pflow']:.4f} | a_alpha={a_alpha:+.4f} | a_gates(L3,L6,L9)={a_gates} | a_bias={a_bias} | {time.time()-t0:.1f}s",
                 flush=True,
             )
             if wb_run is not None:
@@ -358,6 +393,7 @@ def main():
                     "v11/lm_loss": acc["lm"],
                     "v11/turn_loss": acc["turn"],
                     "v11/flow_loss": acc["flow"],
+                    "v11/prosody_flow_loss": acc["pflow"],
                     "v11/audio_alpha": a_alpha,
                     "v11/audio_gate_L3": a_gates[0],
                     "v11/audio_gate_L6": a_gates[1],

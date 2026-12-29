@@ -93,9 +93,14 @@ class MimirV10LLMBackbone(nn.Module):
         if self.use_reverse_moe:
             self.vision_moe = SensoryReverseMoE(in_dim=latent_dim, out_dim=self.d_model, l12_drop_p=moe_l12_drop_p)
             self.audio_moe = SensoryReverseMoE(in_dim=latent_dim, out_dim=self.d_model, l12_drop_p=moe_l12_drop_p)
+            # Layer-conditioned Prosodic Flow head predicting next-tick L3(t+1) and L6(t+1) from Layer 32
+            self.prosody_flow_head = FlowMatchingHead(self.d_model, latent_dim, flow_hidden_dim, flow_layers)
+            self.prosody_layer_emb = nn.Embedding(2, self.d_model)
         else:
             self.vision_moe = None
             self.audio_moe = None
+            self.prosody_flow_head = None
+            self.prosody_layer_emb = None
 
     def norm_tok_emb(self, token_ids: torch.Tensor) -> torch.Tensor:
         """Look up normalized LLM word vectors (~N(0, 1)) for W Flow-Matching targets."""

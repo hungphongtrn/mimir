@@ -128,7 +128,7 @@ class MimirV10Duplex(nn.Module):
             use_reverse_moe=eff_moe,
             moe_l12_drop_p=moe_l12_drop_p,
         ).to(device)
-        strict_load = not (eff_moe and not ckpt_has_moe)
+        strict_load = False if eff_moe else True
         if "duplex_model" in ck:
             model.load_state_dict(ck["duplex_model"], strict=strict_load)
         elif "model" in ck:
@@ -402,6 +402,8 @@ def collate_duplex(
     any_pyr = any((m[5] is not None or m[6] is not None) for m in clips_meta)
     pyr_vecs = torch.zeros(B, S, 4, 768) if any_pyr else None
     has_pyr = torch.zeros(B, S, dtype=torch.bool) if any_pyr else None
+    tgt_pyr_a = torch.zeros(B, S, 2, 768) if any_pyr else None
+    has_tgt_pyr_a = torch.zeros(B, S, dtype=torch.bool) if any_pyr else None
     feat_vecs = torch.zeros(B, S, 768)
     tgt_sensory = torch.zeros(B, S, 768)
     mod_type = torch.zeros(B, S, dtype=torch.long)
@@ -449,6 +451,15 @@ def collate_duplex(
                     # a_pyr[t]: [4_layers, 4_slots, 768] -> [4_slots, 4_layers, 768]
                     pyr_vecs[bi, pos : pos + 4] = a_pyr[t].transpose(0, 1)
                     has_pyr[bi, pos : pos + 4] = True
+                    # Next-tick L3(t+1) and L6(t+1) standardized targets for Prosodic Flow
+                    if t + 1 < used_T and tgt_pyr_a is not None:
+                        nxt_l36 = a_pyr[t + 1, :2, :, :].transpose(0, 1)  # [4_slots, 2_layers(L3,L6), 768]
+                        # Only supervise real audio ticks (non-zero padded ticks)
+                        if nxt_l36.abs().sum() > 1e-3:
+                            mu = nxt_l36.mean(dim=-1, keepdim=True)
+                            sd = nxt_l36.std(dim=-1, keepdim=True).clamp(min=1e-4)
+                            tgt_pyr_a[bi, pos : pos + 4] = (nxt_l36 - mu) / sd
+                            has_tgt_pyr_a[bi, pos : pos + 4] = True
                 if t + 1 < used_T:
                     tgt_sensory[bi, pos : pos + 4] = a_norm[t + 1]
                     has_tgt_a[bi, pos : pos + 4] = True
@@ -496,4 +507,6 @@ def collate_duplex(
         "turn_targets": turn_targets,
         "pyr_vecs": pyr_vecs,
         "has_pyr": has_pyr,
+        "tgt_pyr_a": tgt_pyr_a,
+        "has_tgt_pyr_a": has_tgt_pyr_a,
     }
