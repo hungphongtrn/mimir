@@ -478,10 +478,25 @@ def main():
     ap.add_argument("--grad-accum", type=int, default=8)
     ap.add_argument("--lr", type=float, default=5e-5)
     ap.add_argument("--grad-checkpoint", action="store_true")
+    ap.add_argument("--wandb-project", default="mimir")
+    ap.add_argument("--wandb-name", default="")
+    ap.add_argument("--no-wandb", action="store_true")
     args = ap.parse_args()
 
     rank, world_size, _, device = setup_ddp()
     is_main = rank == 0
+    wb = None
+    if is_main and not args.no_wandb:
+        try:
+            import wandb
+            wb = wandb.init(
+                project=args.wandb_project,
+                name=args.wandb_name or f"v12-pilot-{args.mode}",
+                config=vars(args),
+                tags=["v12-pilot", args.mode],
+            )
+        except Exception as e:
+            print(f"[WARN] wandb init failed: {e}", flush=True)
     torch.manual_seed(42 + rank)
     random.seed(42 + rank)
 
@@ -605,11 +620,16 @@ def main():
 
         if is_main and (step % 100 == 0 or step == 1):
             extra = ""
+            log_d = {"train/lm_loss": acc["lm"], "train/turn_loss": acc["turn"], "train/flow_loss": acc["flow"], "train/l6_flow_loss": acc["l6_flow"]}
             if model.use_4x4:
                 av = float(torch.tanh(model.vision_l6_adapter.alpha).item())
                 aa = float(torch.tanh(model.audio_l6_adapter.alpha).item())
                 extra = f" | a_v={av:+.3f} a_a={aa:+.3f}"
+                log_d["train/alpha_v"] = av
+                log_d["train/alpha_a"] = aa
             print(f"[{args.mode}] step={step:4d}/{args.steps} | lm={acc['lm']:.4f} | turn={acc['turn']:.4f} | flow={acc['flow']:.4f} | l6_flow={acc['l6_flow']:.4f}{extra} | {time.time()-t0:.1f}s", flush=True)
+            if wb is not None:
+                wb.log(log_d, step=step)
 
     if is_main:
         out_dir = Path(args.out_dir); out_dir.mkdir(parents=True, exist_ok=True)
@@ -632,6 +652,21 @@ def main():
         Path(args.out_json).parent.mkdir(parents=True, exist_ok=True)
         Path(args.out_json).write_text(json.dumps(res, indent=2))
         print(f"[SAVED] {args.out_json}", flush=True)
+        if wb is not None:
+            wb.log({
+                "eval/realtalk_full_ppl": res["realtalk_full_VA"]["asst_ppl"],
+                "eval/realtalk_full_turn": res["realtalk_full_VA"]["turn_acc"],
+                "eval/realtalk_blind_ppl": res["realtalk_blind_Aonly"]["asst_ppl"],
+                "eval/realtalk_blind_turn": res["realtalk_blind_Aonly"]["turn_acc"],
+                "eval/realtalk_deaf_ppl": res["realtalk_deaf_Vonly"]["asst_ppl"],
+                "eval/realtalk_text_ppl": res["realtalk_text_only"]["asst_ppl"],
+                "eval/iemocap_loso_aud": res["provost_iemocap_LOSO"]["AUD"]["acc"],
+                "eval/iemocap_loso_bot": res["provost_iemocap_LOSO"]["BOT"]["acc"],
+                "eval/esd_unseen_aud": res["sisman_esd_unseen_spk"]["AUD"]["acc"],
+                "eval/esd_unseen_bot": res["sisman_esd_unseen_spk"]["BOT"]["acc"],
+                "perf/elapsed_s": res["elapsed_s"],
+            }, step=args.steps)
+            wb.finish()
 
     if world_size > 1:
         dist.destroy_process_group()
