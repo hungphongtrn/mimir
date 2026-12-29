@@ -205,7 +205,7 @@ def compute_v11_loss(
         x0 = torch.randn_like(x1)
         t = torch.rand(x1.shape[0], device=x1.device, dtype=x1.dtype)
         xt = (1.0 - t.unsqueeze(-1)) * x0 + t.unsqueeze(-1) * x1
-        v_pred = head(c, xt, t)
+        v_pred = head(xt, t, c)
         return F.mse_loss(v_pred.float(), (x1 - x0).float())
 
     l_flow = h.sum() * 0.0
