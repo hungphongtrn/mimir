@@ -23,6 +23,7 @@ from transformers import AutoModelForCausalLM
 from mimir.model import CH_AUDIO, CH_TEXT, CH_VISION, FlowMatchingHead
 from mimir.model_v3 import RMSNorm
 from mimir.model_v9 import build_overclock_attn_mask
+from mimir.sensory_reverse_moe import SensoryReverseMoE
 
 
 class MimirV10LLMBackbone(nn.Module):
@@ -39,6 +40,8 @@ class MimirV10LLMBackbone(nn.Module):
         max_w_per_tick: int = 12,
         dropout: float = 0.05,
         grad_checkpoint: bool = False,
+        use_reverse_moe: bool = False,
+        moe_l12_drop_p: float = 0.20,
     ):
         super().__init__()
         self.hf_model_name = hf_model_name
@@ -47,6 +50,8 @@ class MimirV10LLMBackbone(nn.Module):
         self.n_sensory = n_v + n_a
         self.latent_dim = latent_dim
         self.max_w_per_tick = max_w_per_tick
+        self.use_reverse_moe = use_reverse_moe
+        self.last_moe_stats: dict = {}
 
         # Load pretrained CausalLM in fp32 (autocast handles bf16 cleanly during training)
         self.llm = AutoModelForCausalLM.from_pretrained(hf_model_name, dtype=torch.float32)
@@ -84,6 +89,14 @@ class MimirV10LLMBackbone(nn.Module):
         self.register_buffer("w_emb_mean", w_init.mean(dim=0))
         self.register_buffer("w_emb_std", w_init.std(dim=0, unbiased=False).clamp(min=1e-4))
 
+        # Optional v11 Sensory Reverse-MoE (zero-init grafted onto pretrained L12 in_projs)
+        if self.use_reverse_moe:
+            self.vision_moe = SensoryReverseMoE(in_dim=latent_dim, out_dim=self.d_model, l12_drop_p=moe_l12_drop_p)
+            self.audio_moe = SensoryReverseMoE(in_dim=latent_dim, out_dim=self.d_model, l12_drop_p=moe_l12_drop_p)
+        else:
+            self.vision_moe = None
+            self.audio_moe = None
+
     def norm_tok_emb(self, token_ids: torch.Tensor) -> torch.Tensor:
         """Look up normalized LLM word vectors (~N(0, 1)) for W Flow-Matching targets."""
         raw = self.llm.get_input_embeddings()(token_ids).detach()
@@ -115,6 +128,8 @@ class MimirV10LLMBackbone(nn.Module):
         tick_ids: torch.Tensor,      # [B, S] long: 0..T-1
         valid_tok: torch.Tensor,     # [B, S] bool: True for non-pad tokens
         in_w_ids: Optional[torch.Tensor] = None,  # [B, S] long: LLM token IDs on text positions
+        pyr_vecs: Optional[torch.Tensor] = None,  # [B, S, 4, 768] optional 4-band pyramid [L3,L6,L9,L12]
+        has_pyr: Optional[torch.Tensor] = None,   # [B, S] bool: True where pyr_vecs is populated
     ) -> torch.Tensor:
         B, S, _ = feat_vecs.shape
         D = self.d_model
@@ -127,6 +142,21 @@ class MimirV10LLMBackbone(nn.Module):
 
         v_proj = self.in_projs[CH_VISION](feat_vecs).to(out_dtype)
         a_proj = self.in_projs[CH_AUDIO](feat_vecs).to(out_dtype)
+
+        self.last_moe_stats = {}
+        if self.use_reverse_moe and pyr_vecs is not None and has_pyr is not None:
+            v_pm = is_v & has_pyr & (~is_masked) & valid_tok
+            if self.vision_moe is not None and v_pm.any():
+                v_fused, v_st = self.vision_moe(v_proj[v_pm], pyr_vecs[v_pm].to(feat_vecs.dtype))
+                v_proj = v_proj.clone()
+                v_proj[v_pm] = v_fused.to(out_dtype)
+                self.last_moe_stats["vision"] = v_st
+            a_pm = is_a & has_pyr & (~is_masked) & valid_tok
+            if self.audio_moe is not None and a_pm.any():
+                a_fused, a_st = self.audio_moe(a_proj[a_pm], pyr_vecs[a_pm].to(feat_vecs.dtype))
+                a_proj = a_proj.clone()
+                a_proj[a_pm] = a_fused.to(out_dtype)
+                self.last_moe_stats["audio"] = a_st
 
         x = torch.where(is_w.unsqueeze(-1), w_embed, v_proj)
         x = torch.where(is_a.unsqueeze(-1), a_proj, x)
@@ -174,7 +204,9 @@ class MimirV10LLMBackbone(nn.Module):
         tick_ids: torch.Tensor,
         valid_tok: torch.Tensor,
         in_w_ids: Optional[torch.Tensor] = None,
+        pyr_vecs: Optional[torch.Tensor] = None,
+        has_pyr: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         return self.forward_packed(
-            feat_vecs, mod_type, slot_ids, is_bot, is_masked, tick_ids, valid_tok, in_w_ids
+            feat_vecs, mod_type, slot_ids, is_bot, is_masked, tick_ids, valid_tok, in_w_ids, pyr_vecs, has_pyr
         )

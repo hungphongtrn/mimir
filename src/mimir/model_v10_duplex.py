@@ -66,11 +66,14 @@ class MimirV10Duplex(nn.Module):
         turn_dropout: float = 0.1,
         hf_model_name: Optional[str] = None,
         grad_checkpoint: bool = False,
+        use_reverse_moe: bool = False,
+        moe_l12_drop_p: float = 0.20,
     ):
         super().__init__()
         self.cfg = cfg
         self.hf_model_name = hf_model_name
         self.is_llm_backbone = bool(hf_model_name)
+        self.use_reverse_moe = bool(use_reverse_moe)
         if self.is_llm_backbone:
             self.backbone = MimirV10LLMBackbone(
                 hf_model_name=hf_model_name,
@@ -82,6 +85,8 @@ class MimirV10Duplex(nn.Module):
                 max_w_per_tick=cfg.max_w_per_tick,
                 dropout=cfg.dropout,
                 grad_checkpoint=grad_checkpoint,
+                use_reverse_moe=self.use_reverse_moe,
+                moe_l12_drop_p=moe_l12_drop_p,
             )
             # SmolLM2 / ChatML native special tokens: <|im_start|>=1, <|im_end|>=2
             self.asst_delim_id = 1
@@ -101,21 +106,33 @@ class MimirV10Duplex(nn.Module):
         device: torch.device | str = "cpu",
         turn_dropout: float = 0.1,
         grad_checkpoint: bool = False,
+        use_reverse_moe: Optional[bool] = None,
+        moe_l12_drop_p: float = 0.20,
     ) -> Tuple["MimirV10Duplex", dict]:
-        """Load a pretrained v9/v10 checkpoint (from-scratch or HF LLM backbone) or duplex SFT checkpoint."""
+        """Load a pretrained v9/v10 checkpoint (from-scratch or HF LLM backbone) or duplex/v11 SFT checkpoint."""
         ck = torch.load(ckpt_path, map_location=device, weights_only=False)
         raw_cfg = ck.get("cfg") or {}
         hf_name = ck.get("hf_backbone") or ck.get("hf_model_name") or raw_cfg.get("hf_model_name")
+        ckpt_has_moe = bool(ck.get("use_reverse_moe", False))
+        eff_moe = ckpt_has_moe if use_reverse_moe is None else bool(use_reverse_moe)
         valid_fields = {f.name for f in fields(OverclockConfig)}
         cfg_kwargs = {k: v for k, v in raw_cfg.items() if k in valid_fields}
         if hf_name and "flow_hidden_dim" not in cfg_kwargs:
             cfg_kwargs["flow_hidden_dim"] = 640
         cfg = OverclockConfig(**cfg_kwargs)
-        model = cls(cfg, turn_dropout=turn_dropout, hf_model_name=hf_name, grad_checkpoint=grad_checkpoint).to(device)
+        model = cls(
+            cfg,
+            turn_dropout=turn_dropout,
+            hf_model_name=hf_name,
+            grad_checkpoint=grad_checkpoint,
+            use_reverse_moe=eff_moe,
+            moe_l12_drop_p=moe_l12_drop_p,
+        ).to(device)
+        strict_load = not (eff_moe and not ckpt_has_moe)
         if "duplex_model" in ck:
-            model.load_state_dict(ck["duplex_model"])
+            model.load_state_dict(ck["duplex_model"], strict=strict_load)
         elif "model" in ck:
-            model.backbone.load_state_dict(ck["model"])
+            model.backbone.load_state_dict(ck["model"], strict=strict_load)
         else:
             raise KeyError(f"Checkpoint {ckpt_path} has neither 'duplex_model' nor 'model' key")
         meta = {
@@ -123,6 +140,7 @@ class MimirV10Duplex(nn.Module):
             "residual_v_std": float(ck.get("residual_v_std", 0.44121) or 0.44121),
             "step": int(ck.get("step", 0)),
             "hf_backbone": hf_name,
+            "use_reverse_moe": eff_moe,
         }
         return model, meta
 
@@ -136,6 +154,8 @@ class MimirV10Duplex(nn.Module):
         tick_ids: torch.Tensor,
         valid_tok: torch.Tensor,
         in_w_ids: Optional[torch.Tensor] = None,
+        pyr_vecs: Optional[torch.Tensor] = None,
+        has_pyr: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         """Run shared backbone and compute 4-class turn logits on `<BOT>` positions.
 
@@ -147,7 +167,16 @@ class MimirV10Duplex(nn.Module):
             if in_w_ids is None:
                 in_w_ids = torch.zeros_like(mod_type)
             h = self.backbone.forward_packed(
-                feat_vecs, mod_type, slot_ids, is_bot, is_masked, tick_ids, valid_tok, in_w_ids=in_w_ids
+                feat_vecs,
+                mod_type,
+                slot_ids,
+                is_bot,
+                is_masked,
+                tick_ids,
+                valid_tok,
+                in_w_ids=in_w_ids,
+                pyr_vecs=pyr_vecs,
+                has_pyr=has_pyr,
             )
         else:
             h = self.backbone.forward_packed(
@@ -333,6 +362,8 @@ def collate_duplex(
 
         v_norm = ((r["v_2x2"][:T].float() - vm) / vs) if has_v else None
         a_norm = ((r["a_sub4"][:T].float() - am) / as_) if has_a else None
+        v_pyr = r.get("v_pyr4")[:T].float() if r.get("v_pyr4") is not None else None
+        a_pyr = r.get("a_pyr4")[:T].float() if r.get("a_pyr4") is not None else None
 
         tick_toks: List[List[int]] = []
         tick_is_asst_tgt: List[List[bool]] = []
@@ -362,12 +393,15 @@ def collate_duplex(
             s_len += need
             used_T += 1
 
-        clips_meta.append((used_T, has_v, has_a, v_norm, a_norm, tick_toks, tick_is_asst_tgt, t_labels[:used_T]))
+        clips_meta.append((used_T, has_v, has_a, v_norm, a_norm, v_pyr, a_pyr, tick_toks, tick_is_asst_tgt, t_labels[:used_T]))
         if s_len > max_s:
             max_s = s_len
 
     B = len(recs)
     S = max_s
+    any_pyr = any((m[5] is not None or m[6] is not None) for m in clips_meta)
+    pyr_vecs = torch.zeros(B, S, 4, 768) if any_pyr else None
+    has_pyr = torch.zeros(B, S, dtype=torch.bool) if any_pyr else None
     feat_vecs = torch.zeros(B, S, 768)
     tgt_sensory = torch.zeros(B, S, 768)
     mod_type = torch.zeros(B, S, dtype=torch.long)
@@ -384,12 +418,16 @@ def collate_duplex(
     tgt_is_asst = torch.zeros(B, S, dtype=torch.bool)
     turn_targets = torch.full((B, S), -100, dtype=torch.long)
 
-    for bi, (used_T, has_v, has_a, v_norm, a_norm, tick_toks, tick_asst, t_labels) in enumerate(clips_meta):
+    for bi, (used_T, has_v, has_a, v_norm, a_norm, v_pyr, a_pyr, tick_toks, tick_asst, t_labels) in enumerate(clips_meta):
         pos = 0
         for t in range(used_T):
             # 4 Vision slots
             if has_v:
                 feat_vecs[bi, pos : pos + 4] = v_norm[t]
+                if v_pyr is not None and pyr_vecs is not None:
+                    # v_pyr[t]: [4_layers, 4_slots, 768] -> [4_slots, 4_layers, 768]
+                    pyr_vecs[bi, pos : pos + 4] = v_pyr[t].transpose(0, 1)
+                    has_pyr[bi, pos : pos + 4] = True
                 if t + 1 < used_T:
                     if residual_v:
                         tgt_sensory[bi, pos : pos + 4] = (v_norm[t + 1] - v_norm[t]) / residual_v_std
@@ -407,6 +445,10 @@ def collate_duplex(
             # 4 Audio slots
             if has_a:
                 feat_vecs[bi, pos : pos + 4] = a_norm[t]
+                if a_pyr is not None and pyr_vecs is not None:
+                    # a_pyr[t]: [4_layers, 4_slots, 768] -> [4_slots, 4_layers, 768]
+                    pyr_vecs[bi, pos : pos + 4] = a_pyr[t].transpose(0, 1)
+                    has_pyr[bi, pos : pos + 4] = True
                 if t + 1 < used_T:
                     tgt_sensory[bi, pos : pos + 4] = a_norm[t + 1]
                     has_tgt_a[bi, pos : pos + 4] = True
@@ -452,4 +494,6 @@ def collate_duplex(
         "tgt_w_ids": tgt_w_ids,
         "tgt_is_asst": tgt_is_asst,
         "turn_targets": turn_targets,
+        "pyr_vecs": pyr_vecs,
+        "has_pyr": has_pyr,
     }
