@@ -94,19 +94,30 @@ def decode_audio_window_pyav(mp3_path: str, start_s: float, dur_s: float, target
 
 
 def decode_video_frames_cv2(avi_path: str, start_s: float, num_ticks: int) -> torch.Tensor:
-    """Decode `num_ticks` RGB frames at 2 Hz starting at `start_s`, resized to 224x224 in [0, 1]."""
+    """Decode `num_ticks` RGB frames at 2 Hz starting at `start_s` with ONE seek + fast sequential grab()."""
     frames = np.zeros((num_ticks, 224, 224, 3), dtype=np.uint8)
     cap = cv2.VideoCapture(avi_path)
     if cap.isOpened():
         fps = cap.get(cv2.CAP_PROP_FPS) or 25.0
-        for i in range(num_ticks):
-            f_idx = int(round((start_s + i * 0.5) * fps))
-            cap.set(cv2.CAP_PROP_POS_FRAMES, f_idx)
-            ok, img = cap.read()
-            if ok and img is not None:
+        target_idxs = [int(round((start_s + i * 0.5) * fps)) for i in range(num_ticks)]
+        start_f = target_idxs[0]
+        end_f = target_idxs[-1]
+        cap.set(cv2.CAP_PROP_POS_FRAMES, start_f)
+        cur = start_f
+        t_ptr = 0
+        while cur <= end_f and t_ptr < num_ticks:
+            if cur == target_idxs[t_ptr]:
+                ok, img = cap.read()
+                if not ok or img is None:
+                    break
                 img = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
                 img = cv2.resize(img, (224, 224), interpolation=cv2.INTER_AREA)
-                frames[i] = img
+                frames[t_ptr] = img
+                t_ptr += 1
+            else:
+                if not cap.grab():
+                    break
+            cur += 1
         cap.release()
     return torch.from_numpy(frames).permute(0, 3, 1, 2).float() / 255.0
 
@@ -358,7 +369,7 @@ def main():
     train_ds = LiveMultimodalDataset(rt_train, st_ds, st_pool, tok, num_ticks=args.num_ticks, stress_prob=0.15, length=args.steps * args.micro_bs * args.grad_accum + 1024)
     val_ds = LiveMultimodalDataset(rt_val, None, [], tok, num_ticks=args.num_ticks, deterministic_eval=True)
 
-    train_loader = DataLoader(train_ds, batch_size=args.micro_bs, shuffle=True, num_workers=args.num_workers, pin_memory=True, collate_fn=collate_live, persistent_workers=(args.num_workers > 0))
+    train_loader = DataLoader(train_ds, batch_size=args.micro_bs, shuffle=True, num_workers=args.num_workers, pin_memory=True, collate_fn=collate_live, persistent_workers=(args.num_workers > 0), prefetch_factor=(4 if args.num_workers > 0 else None))
     val_loader = DataLoader(val_ds, batch_size=args.micro_bs, shuffle=False, num_workers=2, pin_memory=True, collate_fn=collate_live)
 
     model = MimirV12Live(hf_model_name=args.llm, grad_checkpoint=args.grad_checkpoint).to(device)
