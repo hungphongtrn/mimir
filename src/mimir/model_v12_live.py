@@ -1,0 +1,317 @@
+"""Mimir v12: Live-Encoder Unified [N x D] Continuous-Flow Multimodal Transformer.
+
+Architecture:
+  - Frozen Vision Cortex: facebook/dinov2-with-registers-base (L12, 256 patches @ 2 Hz, live bf16)
+      -> Learned 16-Query Foveal Attention Resampler -> [16 x D] visual tokens / 0.5s tick
+      -> Parallel Vision Flow Head predicts frozen 4x4 DINOv2 L12 delta (V_{t+1} - V_t)
+  - Frozen Audio Cortex: microsoft/wavlm-base-plus (L12, 48->24 Hz, live bf16)
+      -> Learned Strided Conv1D (stride=2) -> [12 x D] crisp audio tokens / 0.5s tick
+      -> Parallel Audio Flow Head predicts frozen 24 Hz WavLM L12 frame A_{t+1}
+  - Single Unified Transformer Backbone: HuggingFaceTB/SmolLM2-360M (D=960)
+      -> Bidirectional within tick t across V_t (16) + A_t (12), strictly causal across ticks
+      -> Standard LM Head on text positions [BOT + W_t]
+"""
+
+from __future__ import annotations
+
+from typing import Dict, List, Optional, Tuple
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from transformers import AutoModel, AutoModelForCausalLM, WavLMModel
+
+from mimir.model import CH_AUDIO, CH_TEXT, CH_VISION, FlowMatchingHead
+from mimir.model_v9 import build_overclock_attn_mask
+
+
+class FovealAttentionResampler(nn.Module):
+    """2-layer Learned Cross-Attention Resampler ("Human Fovea"): 256 DINOv2 patches -> 16 tokens."""
+
+    def __init__(self, n_queries: int = 16, in_dim: int = 768, d_model: int = 960, n_heads: int = 8):
+        super().__init__()
+        self.n_queries = n_queries
+        self.in_proj = nn.Sequential(nn.LayerNorm(in_dim), nn.Linear(in_dim, d_model))
+        self.patch_pos = nn.Parameter(torch.randn(1, 256, d_model) * 0.02)
+        self.queries = nn.Parameter(torch.randn(1, n_queries, d_model) * 0.02)
+
+        self.xattn1 = nn.MultiheadAttention(d_model, n_heads, batch_first=True)
+        self.ln_q1 = nn.LayerNorm(d_model)
+        self.ln_kv1 = nn.LayerNorm(d_model)
+        self.ffn1 = nn.Sequential(nn.LayerNorm(d_model), nn.Linear(d_model, d_model * 2), nn.SiLU(), nn.Linear(d_model * 2, d_model))
+
+        self.xattn2 = nn.MultiheadAttention(d_model, n_heads, batch_first=True)
+        self.ln_q2 = nn.LayerNorm(d_model)
+        self.ln_kv2 = nn.LayerNorm(d_model)
+        self.ffn2 = nn.Sequential(nn.LayerNorm(d_model), nn.Linear(d_model, d_model * 2), nn.SiLU(), nn.Linear(d_model * 2, d_model))
+        self.out_ln = nn.LayerNorm(d_model)
+
+    def forward(self, patches: torch.Tensor) -> torch.Tensor:
+        """patches: [N, 256, 768] -> [N, 16, d_model]."""
+        N = patches.shape[0]
+        kv = self.in_proj(patches) + self.patch_pos[:, : patches.shape[1], :]
+        q = self.queries.expand(N, -1, -1)
+
+        kv1 = self.ln_kv1(kv)
+        q = q + self.xattn1(self.ln_q1(q), kv1, kv1, need_weights=False)[0]
+        q = q + self.ffn1(q)
+
+        kv2 = self.ln_kv2(kv)
+        q = q + self.xattn2(self.ln_q2(q), kv2, kv2, need_weights=False)[0]
+        q = q + self.ffn2(q)
+        return self.out_ln(q)
+
+
+class MimirV12Live(nn.Module):
+    N_V = 16
+    N_A = 12
+    N_SENSORY = 28
+
+    def __init__(
+        self,
+        hf_model_name: str = "HuggingFaceTB/SmolLM2-360M",
+        dino_name: str = "facebook/dinov2-with-registers-base",
+        wavlm_name: str = "microsoft/wavlm-base-plus",
+        grad_checkpoint: bool = True,
+        max_w_per_tick: int = 16,
+    ):
+        super().__init__()
+        self.hf_model_name = hf_model_name
+        self.max_w_per_tick = max_w_per_tick
+
+        # 1. Frozen live self-supervised encoders (bf16, no_grad)
+        self.dino = AutoModel.from_pretrained(dino_name, dtype=torch.bfloat16)
+        self.dino.eval()
+        for p in self.dino.parameters():
+            p.requires_grad = False
+
+        self.wavlm = WavLMModel.from_pretrained(wavlm_name, dtype=torch.bfloat16)
+        self.wavlm.eval()
+        for p in self.wavlm.parameters():
+            p.requires_grad = False
+
+        # 2. Unified Transformer backbone
+        self.llm = AutoModelForCausalLM.from_pretrained(hf_model_name, dtype=torch.bfloat16)
+        if grad_checkpoint:
+            self.llm.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+        self.d_model = int(self.llm.config.hidden_size)
+        self.vocab_size = int(self.llm.config.vocab_size)
+
+        # 3. Learned sensory front-ends (replace dumb pooling!)
+        self.vision_resampler = FovealAttentionResampler(n_queries=self.N_V, in_dim=768, d_model=self.d_model, n_heads=8)
+        self.audio_conv = nn.Conv1d(768, 768, kernel_size=3, stride=2, padding=1)
+        self.audio_proj = nn.Sequential(nn.LayerNorm(768), nn.SiLU(), nn.Linear(768, self.d_model))
+
+        # 4. Slot / mask / BOT embeddings
+        self.sensory_slot_emb = nn.Parameter(torch.randn(self.N_SENSORY, self.d_model) * 0.02)
+        self.w_subpos_emb = nn.Parameter(torch.randn(max_w_per_tick + 2, self.d_model) * 0.02)
+        self.mask_tokens = nn.Parameter(torch.randn(3, self.d_model) * 0.02)
+        self.bot_token = nn.Parameter(torch.randn(1, self.d_model) * 0.02)
+        self.in_drop = nn.Dropout(0.05)
+
+        # 5. Parallel per-slot Continuous Flow Heads (predict frozen DINOv2 4x4 delta & frozen 24Hz WavLM!)
+        self.vision_flow_head = FlowMatchingHead(self.d_model, 768, 640, 3)
+        self.audio_flow_head = FlowMatchingHead(self.d_model, 768, 640, 3)
+
+        # ImageNet normalization buffers for DINOv2
+        self.register_buffer("img_mean", torch.tensor([0.485, 0.456, 0.406]).view(1, 3, 1, 1), persistent=False)
+        self.register_buffer("img_std", torch.tensor([0.229, 0.224, 0.225]).view(1, 3, 1, 1), persistent=False)
+
+    @torch.no_grad()
+    def extract_live_vision(self, frames: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+        """frames: [N_frames, 3, 224, 224] in [0, 1] -> (patches [N, 256, 768], target_4x4 [N, 16, 768])."""
+        x = (frames.float() - self.img_mean) / self.img_std
+        with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+            out = self.dino(pixel_values=x.to(torch.bfloat16)).last_hidden_state  # [N, 261, 768]
+        patches = out[:, 5:, :]  # skip CLS + 4 register tokens -> [N, 256, 768]
+        # Frozen 4x4 spatial grid target: [N, 16, 16, 768] -> [N, 4, 4, 4, 4, 768] -> [N, 16, 768]
+        p4 = patches.float().view(-1, 4, 4, 4, 4, 768).mean(dim=(2, 4)).reshape(-1, 16, 768)
+        # Per-token LayerNorm so frozen target is scale-invariant (std=1.0)
+        p4 = F.layer_norm(p4, (768,))
+        return patches, p4
+
+    @torch.no_grad()
+    def extract_live_audio(self, wav: torch.Tensor, num_ticks: int) -> Tuple[torch.Tensor, torch.Tensor]:
+        """wav: [B, L] @ 16kHz -> (h48 [B, T*24, 768], target_24hz [B, T, 12, 768])."""
+        with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+            h50 = self.wavlm(wav).last_hidden_state  # [B, T50, 768]
+        # Resample cleanly to exact T * 24 frames (48 Hz) so stride=2 Conv1D -> exact T * 12 (24 Hz)
+        h48 = F.interpolate(h50.float().transpose(1, 2), size=num_ticks * 24, mode="linear", align_corners=False).transpose(1, 2)
+        a_tgt = F.avg_pool1d(h48.transpose(1, 2), kernel_size=2, stride=2).transpose(1, 2)  # [B, T*12, 768]
+        a_tgt = F.layer_norm(a_tgt, (768,)).view(wav.shape[0], num_ticks, self.N_A, 768)
+        return h48.to(torch.bfloat16), a_tgt
+
+    def decode_lm_logits(self, h: torch.Tensor) -> torch.Tensor:
+        return self.llm.lm_head(h.to(self.llm.lm_head.weight.dtype))
+
+    @staticmethod
+    def flow_loss(head: FlowMatchingHead, cond: torch.Tensor, target: torch.Tensor, num_samples: int = 2) -> torch.Tensor:
+        if cond.numel() == 0:
+            return cond.sum() * 0.0
+        n = cond.shape[0]
+        c = cond.unsqueeze(1).expand(n, num_samples, -1).reshape(-1, cond.shape[-1])
+        x1 = target.unsqueeze(1).expand(n, num_samples, -1).reshape(-1, target.shape[-1])
+        x0 = torch.randn_like(x1)
+        t = torch.rand(x1.shape[0], device=x1.device, dtype=x1.dtype)
+        xt = (1.0 - t.unsqueeze(-1)) * x0 + t.unsqueeze(-1) * x1
+        pred = head(xt, t, c)
+        return F.mse_loss(pred.float(), (x1 - x0).float())
+
+    def forward_batch(
+        self,
+        frames_list: List[Optional[torch.Tensor]],
+        wavs: torch.Tensor,
+        ticks_per_clip: List[int],
+        tick_text_ids: List[List[List[int]]],
+        eot_id: int,
+        drop_v_mask: Optional[torch.Tensor] = None,
+        drop_a_mask: Optional[torch.Tensor] = None,
+        max_seq_len: int = 768,
+    ) -> Dict[str, torch.Tensor]:
+        """Run frozen encoders live, apply Foveal Resampler + 24Hz Conv1D, pack [S x D], run Transformer & Flow."""
+        device = wavs.device
+        B = len(ticks_per_clip)
+        D = self.d_model
+        T_max = max(ticks_per_clip)
+
+        # 1. Live Audio encoding (all clips in 1 batched WavLM forward!)
+        h48, a_tgt_all = self.extract_live_audio(wavs, T_max)  # [B, T_max*24, 768], [B, T_max, 12, 768]
+        a_conv = self.audio_conv(h48.transpose(1, 2).float()).transpose(1, 2)  # [B, T_max*12, 768]
+        a_in_all = self.audio_proj(a_conv).view(B, T_max, self.N_A, D)  # [B, T_max, 12, D]
+
+        # 2. Live Vision encoding (batch all present frames in 1 DINOv2 + 1 Resampler forward!)
+        flat_frames = []
+        v_slices = []
+        offset = 0
+        for bi in range(B):
+            fr = frames_list[bi]
+            if fr is not None and fr.shape[0] > 0:
+                n_f = min(fr.shape[0], ticks_per_clip[bi])
+                flat_frames.append(fr[:n_f])
+                v_slices.append((offset, offset + n_f))
+                offset += n_f
+            else:
+                v_slices.append(None)
+
+        if flat_frames:
+            all_fr = torch.cat(flat_frames, dim=0).to(device, non_blocking=True)
+            v_patches, v_tgt_flat = self.extract_live_vision(all_fr)
+            v_in_flat = self.vision_resampler(v_patches.float())  # [N_tot, 16, D]
+        else:
+            v_in_flat = a_in_all.new_zeros((0, self.N_V, D))
+            v_tgt_flat = a_tgt_all.new_zeros((0, self.N_V, 768))
+
+        # 3. Pack unified [B, S, D] sequence
+        emb_layer = self.llm.get_input_embeddings()
+        out_dtype = emb_layer.weight.dtype
+        v_in_flat = v_in_flat.to(out_dtype)
+        a_in_all = a_in_all.to(out_dtype)
+
+        seq_lens = []
+        used_ticks_list = []
+        for bi in range(B):
+            T = ticks_per_clip[bi]
+            s = 0; uT = 0
+            for t in range(T):
+                w_t = tick_text_ids[bi][t][: self.max_w_per_tick] if t < len(tick_text_ids[bi]) else []
+                need = self.N_SENSORY + 1 + len(w_t)
+                if s + need > max_seq_len and uT > 0:
+                    break
+                s += need; uT += 1
+            seq_lens.append(max(1, s)); used_ticks_list.append(uT)
+
+        S = max(seq_lens)
+        x = torch.zeros(B, S, D, device=device, dtype=out_dtype)
+        mod_type = torch.zeros(B, S, device=device, dtype=torch.long)
+        slot_ids = torch.zeros(B, S, device=device, dtype=torch.long)
+        tick_ids = torch.zeros(B, S, device=device, dtype=torch.long)
+        valid_tok = torch.zeros(B, S, device=device, dtype=torch.bool)
+        tgt_w_ids = torch.full((B, S), -100, device=device, dtype=torch.long)
+
+        tgt_v = torch.zeros(B, S, 768, device=device, dtype=torch.float32)
+        tgt_a = torch.zeros(B, S, 768, device=device, dtype=torch.float32)
+        has_tgt_v = torch.zeros(B, S, device=device, dtype=torch.bool)
+        has_tgt_a = torch.zeros(B, S, device=device, dtype=torch.bool)
+
+        m_vis = self.mask_tokens[CH_VISION].to(out_dtype)
+        m_aud = self.mask_tokens[CH_AUDIO].to(out_dtype)
+        bot_e = self.bot_token[0].to(out_dtype)
+
+        for bi in range(B):
+            uT = used_ticks_list[bi]
+            v_sl = v_slices[bi]
+            has_v = (v_sl is not None) and (not (drop_v_mask is not None and bool(drop_v_mask[bi].item())))
+            has_a = not (drop_a_mask is not None and bool(drop_a_mask[bi].item()))
+            if v_sl is not None:
+                v_clip_in = v_in_flat[v_sl[0] : v_sl[1]]
+                v_clip_tgt = v_tgt_flat[v_sl[0] : v_sl[1]]
+
+            pos = 0
+            for t in range(uT):
+                # 16 Vision slots
+                if has_v and t < v_clip_in.shape[0]:
+                    x[bi, pos : pos + self.N_V] = v_clip_in[t]
+                    if t + 1 < uT and t + 1 < v_clip_tgt.shape[0]:
+                        dv = v_clip_tgt[t + 1] - v_clip_tgt[t]
+                        tgt_v[bi, pos : pos + self.N_V] = dv / 0.45
+                        has_tgt_v[bi, pos : pos + self.N_V] = True
+                else:
+                    x[bi, pos : pos + self.N_V] = m_vis
+                mod_type[bi, pos : pos + self.N_V] = CH_VISION
+                slot_ids[bi, pos : pos + self.N_V] = torch.arange(0, self.N_V, device=device)
+                tick_ids[bi, pos : pos + self.N_V] = t
+                valid_tok[bi, pos : pos + self.N_V] = True
+                pos += self.N_V
+
+                # 12 Audio slots
+                if has_a:
+                    x[bi, pos : pos + self.N_A] = a_in_all[bi, t]
+                    if t + 1 < uT:
+                        tgt_a[bi, pos : pos + self.N_A] = a_tgt_all[bi, t + 1]
+                        has_tgt_a[bi, pos : pos + self.N_A] = True
+                else:
+                    x[bi, pos : pos + self.N_A] = m_aud
+                mod_type[bi, pos : pos + self.N_A] = CH_AUDIO
+                slot_ids[bi, pos : pos + self.N_A] = torch.arange(self.N_V, self.N_SENSORY, device=device)
+                tick_ids[bi, pos : pos + self.N_A] = t
+                valid_tok[bi, pos : pos + self.N_A] = True
+                pos += self.N_A
+
+                # Text slots: BOT + W_t
+                w_t = tick_text_ids[bi][t][: self.max_w_per_tick] if t < len(tick_text_ids[bi]) else []
+                n_w = 1 + len(w_t)
+                x[bi, pos] = bot_e
+                if w_t:
+                    w_ten = torch.tensor(w_t, device=device, dtype=torch.long).clamp(0, self.vocab_size - 1)
+                    x[bi, pos + 1 : pos + n_w] = emb_layer(w_ten)
+                mod_type[bi, pos : pos + n_w] = CH_TEXT
+                slot_ids[bi, pos : pos + n_w] = torch.arange(n_w, device=device)
+                tick_ids[bi, pos : pos + n_w] = t
+                valid_tok[bi, pos : pos + n_w] = True
+                tgt_w_ids[bi, pos : pos + n_w] = torch.tensor(w_t + [eot_id], device=device, dtype=torch.long)
+                pos += n_w
+
+        # Add slot embeddings
+        is_w = mod_type == CH_TEXT
+        sens_emb = self.sensory_slot_emb[slot_ids.clamp(0, self.N_SENSORY - 1)].to(out_dtype)
+        w_emb = self.w_subpos_emb[slot_ids.clamp(0, self.max_w_per_tick + 1)].to(out_dtype)
+        x = self.in_drop(x + torch.where(is_w.unsqueeze(-1), w_emb, sens_emb))
+
+        # Unified Transformer forward with exact overclock attention mask
+        allowed = build_overclock_attn_mask(tick_ids, is_w, slot_ids, valid_tok)
+        neg_inf = torch.finfo(out_dtype).min
+        attn_mask_4d = torch.where(allowed, torch.zeros(1, device=device, dtype=out_dtype), torch.tensor(neg_inf, device=device, dtype=out_dtype))
+        pos_ids = torch.arange(S, device=device, dtype=torch.long).unsqueeze(0).expand(B, S)
+        h = self.llm.model(inputs_embeds=x, attention_mask=attn_mask_4d, position_ids=pos_ids, use_cache=False, return_dict=True).last_hidden_state
+
+        # Losses
+        m_w = tgt_w_ids != -100
+        if m_w.any():
+            logits = self.decode_lm_logits(h[m_w])
+            l_lm = F.cross_entropy(logits.float(), tgt_w_ids[m_w])
+        else:
+            l_lm = h.sum() * 0.0
+
+        l_v = self.flow_loss(self.vision_flow_head, h[has_tgt_v], tgt_v[has_tgt_v]) if has_tgt_v.any() else h.sum() * 0.0
+        l_a = self.flow_loss(self.audio_flow_head, h[has_tgt_a], tgt_a[has_tgt_a]) if has_tgt_a.any() else h.sum() * 0.0
+        return {"h": h, "l_lm": l_lm, "l_v": l_v, "l_a": l_a, "has_v": has_tgt_v.any(), "has_a": has_tgt_a.any()}

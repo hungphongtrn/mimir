@@ -1,0 +1,473 @@
+#!/usr/bin/env python3
+"""Mimir v12 Live-Encoder Continuous-Flow Pretraining (Zero .pt Extraction!).
+
+Streams raw 10-second clips (20 ticks @ 2 Hz) directly from:
+  - 85% RealTalk raw videos (.avi + .mp3 + Whisper ASR .json) — strictly excluding 8 held-out eval videos!
+  - 15% Stress-17K-raw (audio + prosodic stress) — strictly excluding StressTest & StressPresso sentences!
+
+Runs frozen DINOv2 L12 (256 patches -> 16-query Foveal Resampler) + frozen WavLM L12 (48->24 Hz Conv1D)
+LIVE on GPU in bf16, inside a single unified SmolLM2-360M Continuous-Flow Transformer.
+Evaluates held-out RealTalk (Full / Blind / Deaf / TextOnly PPL + V/A Flow) every --eval-every steps
+and logs everything natively to W&B (project="mimir").
+"""
+
+from __future__ import annotations
+
+import argparse
+import io
+import json
+import math
+import os
+import random
+import re
+import sys
+import time
+from pathlib import Path
+from typing import Dict, List, Optional, Tuple
+
+import av
+import cv2
+import numpy as np
+import soundfile as sf
+import torch
+import torch.distributed as dist
+import torch.nn.functional as F
+from datasets import Audio, load_dataset
+from torch.utils.data import DataLoader, Dataset
+from transformers import AutoTokenizer
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
+from mimir.model_v12_live import MimirV12Live
+
+HELDOUT_REALTALK_VIDS = {
+    "2bDX4Uzy8Wc", "2voGGZvKOZ8", "3t8JGblR__0", "5M9kx6mrXrA",
+    "GL4-_sVTlxU", "Ta80nbePlpg", "bk8P0oWAX8E", "ffrAC4YpcEo",
+}
+
+
+def setup_ddp():
+    if "RANK" in os.environ and "WORLD_SIZE" in os.environ:
+        rank = int(os.environ["RANK"])
+        world_size = int(os.environ["WORLD_SIZE"])
+        local_rank = int(os.environ.get("LOCAL_RANK", rank))
+        torch.cuda.set_device(local_rank)
+        dist.init_process_group(backend="nccl")
+        return rank, world_size, local_rank, torch.device(f"cuda:{local_rank}")
+    dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    return 0, 1, 0, dev
+
+
+def decode_audio_window_pyav(mp3_path: str, start_s: float, dur_s: float, target_sr: int = 16000) -> np.ndarray:
+    """Fast seek + decode audio slice [start_s, start_s + dur_s] at 16 kHz mono."""
+    n_target = int(round(dur_s * target_sr))
+    try:
+        with av.open(mp3_path) as container:
+            stream = container.streams.audio[0]
+            resampler = av.audio.resampler.AudioResampler(format="flt", layout="mono", rate=target_sr)
+            seek_ts = max(0, int(max(0.0, start_s - 0.1) / float(stream.time_base)))
+            container.seek(seek_ts, stream=stream)
+            chunks = []
+            got = 0
+            for frame in container.decode(stream):
+                t_f = float(frame.pts * stream.time_base) if frame.pts is not None else start_s
+                if t_f + (frame.samples / float(frame.sample_rate or target_sr)) < start_s:
+                    continue
+                for rf in resampler.resample(frame):
+                    arr = rf.to_ndarray().reshape(-1)
+                    if t_f < start_s:
+                        skip = int((start_s - t_f) * target_sr)
+                        arr = arr[skip:]
+                        t_f = start_s
+                    if arr.size > 0:
+                        chunks.append(arr)
+                        got += arr.size
+                if got >= n_target:
+                    break
+            if chunks:
+                wav = np.concatenate(chunks)[:n_target]
+                if wav.size < n_target:
+                    wav = np.pad(wav, (0, n_target - wav.size))
+                return wav.astype(np.float32)
+    except Exception:
+        pass
+    return np.zeros(n_target, dtype=np.float32)
+
+
+def decode_video_frames_cv2(avi_path: str, start_s: float, num_ticks: int) -> torch.Tensor:
+    """Decode `num_ticks` RGB frames at 2 Hz starting at `start_s`, resized to 224x224 in [0, 1]."""
+    frames = np.zeros((num_ticks, 224, 224, 3), dtype=np.uint8)
+    cap = cv2.VideoCapture(avi_path)
+    if cap.isOpened():
+        fps = cap.get(cv2.CAP_PROP_FPS) or 25.0
+        for i in range(num_ticks):
+            f_idx = int(round((start_s + i * 0.5) * fps))
+            cap.set(cv2.CAP_PROP_POS_FRAMES, f_idx)
+            ok, img = cap.read()
+            if ok and img is not None:
+                img = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
+                img = cv2.resize(img, (224, 224), interpolation=cv2.INTER_AREA)
+                frames[i] = img
+        cap.release()
+    return torch.from_numpy(frames).permute(0, 3, 1, 2).float() / 255.0
+
+
+def build_realtalk_index(raw_dir: Path, heldout_only: bool = False) -> List[dict]:
+    vid_dir = raw_dir / "videos_extracted"
+    aud_dir = raw_dir / "audio_extracted" / "audio"
+    asr_dir = raw_dir / "asr_extracted" / "asr"
+    items = []
+    for avi in sorted(vid_dir.glob("*.avi")):
+        vid = avi.stem
+        is_ho = vid in HELDOUT_REALTALK_VIDS
+        if heldout_only and not is_ho:
+            continue
+        if (not heldout_only) and is_ho:
+            continue
+        mp3 = aud_dir / f"{vid}.mp3"
+        asr = asr_dir / f"{vid}.json"
+        if not mp3.exists() or not asr.exists():
+            continue
+        try:
+            d = json.loads(asr.read_text())
+            segs = d.get("segments", [])
+            if not segs:
+                continue
+            dur = float(segs[-1].get("end", 0.0))
+            if dur < 12.0:
+                continue
+            items.append({"vid": vid, "avi": str(avi), "mp3": str(mp3), "segs": segs, "dur": dur})
+        except Exception:
+            continue
+    return items
+
+
+def build_stress17k_pool(eval_keys: set) -> List[dict]:
+    ds = load_dataset("slprl/Stress-17K-raw", split="train_full")
+    for col, feat in ds.features.items():
+        if isinstance(feat, Audio):
+            ds = ds.cast_column(col, Audio(decode=False))
+    pool = []
+    for i in range(len(ds)):
+        s = ds[i]["intonation"].strip()
+        s = re.sub(r"(?<!\*)\*([^*]+)\*(?!\*)", r"**\1**", s)
+        plain = s.replace("**", "").strip()
+        if plain.lower() in eval_keys or "**" not in s:
+            continue
+        pool.append({"idx": i, "plain": plain, "bold": s})
+    return ds, pool
+
+
+class LiveMultimodalDataset(Dataset):
+    """Streams live raw RealTalk video+audio+ASR clips (85%) + Stress-17K-raw prosody clips (15%)."""
+
+    def __init__(
+        self,
+        realtalk_items: List[dict],
+        stress_ds,
+        stress_pool: List[dict],
+        tok,
+        num_ticks: int = 20,
+        stress_prob: float = 0.15,
+        length: int = 100000,
+        deterministic_eval: bool = False,
+    ):
+        self.rt = realtalk_items
+        self.st_ds = stress_ds
+        self.st_pool = stress_pool
+        self.tok = tok
+        self.num_ticks = num_ticks
+        self.stress_prob = stress_prob
+        self.length = length
+        self.det = deterministic_eval
+        if deterministic_eval:
+            self.eval_windows = []
+            for it in self.rt:
+                max_s = max(1.0, it["dur"] - (num_ticks * 0.5 + 1.0))
+                for frac in np.linspace(0.05, 0.90, 12):
+                    self.eval_windows.append((it, float(frac * max_s)))
+            self.length = len(self.eval_windows)
+
+    def __len__(self) -> int:
+        return self.length
+
+    def _sample_realtalk(self, it: dict, start_s: float) -> dict:
+        T = self.num_ticks
+        dur_s = T * 0.5
+        frames = decode_video_frames_cv2(it["avi"], start_s, T)
+        wav = decode_audio_window_pyav(it["mp3"], start_s, dur_s, 16000)
+
+        # Assign ASR words/segments into 0.5s ticks
+        tick_text: List[List[int]] = [[] for _ in range(T)]
+        end_s = start_s + dur_s
+        for seg in it["segs"]:
+            s0 = float(seg.get("start", 0.0))
+            s1 = float(seg.get("end", 0.0))
+            if s1 <= start_s or s0 >= end_s:
+                continue
+            words = seg.get("text", "").strip().split()
+            if not words:
+                continue
+            seg_dur = max(0.05, s1 - s0)
+            for wi, w in enumerate(words):
+                wt = s0 + (wi + 0.5) * (seg_dur / len(words))
+                t_idx = int((wt - start_s) * 2.0)
+                if 0 <= t_idx < T:
+                    ids = self.tok.encode(" " + w, add_special_tokens=False)
+                    tick_text[t_idx].extend(ids)
+        return {"frames": frames, "wav": torch.from_numpy(wav), "num_ticks": T, "tick_text": tick_text, "is_rt": True}
+
+    def _sample_stress(self, rng: random.Random) -> dict:
+        item = self.st_pool[rng.randrange(len(self.st_pool))]
+        aud = self.st_ds[item["idx"]]["audio"]
+        arr, sr = sf.read(io.BytesIO(aud["bytes"]), dtype="float32")
+        if arr.ndim > 1:
+            arr = arr.mean(axis=-1)
+        if sr != 16000:
+            t = torch.from_numpy(arr).unsqueeze(0).unsqueeze(0)
+            arr = F.interpolate(t, size=max(1, int(round(len(arr) * 16000.0 / sr))), mode="linear", align_corners=False).squeeze().numpy()
+        dur_s = min(8.0, max(1.0, len(arr) / 16000.0))
+        T_aud = max(2, int(math.ceil(dur_s * 2.0)))
+        n_samp = T_aud * 8000
+        if len(arr) < n_samp:
+            arr = np.pad(arr, (0, n_samp - len(arr)))
+        else:
+            arr = arr[:n_samp]
+
+        # Put prompt at end of audio, bolded target on next ticks
+        p_ids = self.tok.encode(f"Highlight stressed word: {item['plain']} ->", add_special_tokens=False)
+        t_ids = self.tok.encode(f" {item['bold']}", add_special_tokens=False)
+        p_chunks = [p_ids[i : i + 12] for i in range(0, len(p_ids), 12)]
+        t_chunks = [t_ids[i : i + 12] for i in range(0, len(t_ids), 12)]
+        T_tot = min(self.num_ticks, max(T_aud, len(p_chunks)) + len(t_chunks))
+        tick_text: List[List[int]] = [[] for _ in range(T_tot)]
+        p_start = max(0, T_aud - len(p_chunks))
+        for k, pc in enumerate(p_chunks):
+            if p_start + k < T_tot:
+                tick_text[p_start + k] = pc
+        t_start = max(T_aud, len(p_chunks))
+        for k, tc in enumerate(t_chunks):
+            if t_start + k < T_tot:
+                tick_text[t_start + k] = tc
+        # Pad wav to T_tot * 8000
+        wav_full = np.zeros(T_tot * 8000, dtype=np.float32)
+        wav_full[: min(len(arr), len(wav_full))] = arr[: min(len(arr), len(wav_full))]
+        return {"frames": None, "wav": torch.from_numpy(wav_full), "num_ticks": T_tot, "tick_text": tick_text, "is_rt": False}
+
+    def __getitem__(self, idx: int) -> dict:
+        if self.det:
+            it, start_s = self.eval_windows[idx]
+            return self._sample_realtalk(it, start_s)
+        rng = random.Random(idx * 1000003 + os.getpid() + int(time.time() * 1000) % 100000)
+        if self.st_pool and rng.random() < self.stress_prob:
+            return self._sample_stress(rng)
+        it = self.rt[rng.randrange(len(self.rt))]
+        max_s = max(0.5, it["dur"] - (self.num_ticks * 0.5 + 1.0))
+        start_s = rng.uniform(0.0, max_s)
+        return self._sample_realtalk(it, start_s)
+
+
+def collate_live(batch: List[dict]) -> dict:
+    max_t = max(b["num_ticks"] for b in batch)
+    max_wav = max_t * 8000
+    wavs = torch.zeros(len(batch), max_wav, dtype=torch.float32)
+    for i, b in enumerate(batch):
+        w = b["wav"]
+        wavs[i, : min(w.shape[0], max_wav)] = w[: min(w.shape[0], max_wav)]
+    return {
+        "frames_list": [b["frames"] for b in batch],
+        "wavs": wavs,
+        "ticks_per_clip": [b["num_ticks"] for b in batch],
+        "tick_text_ids": [b["tick_text"] for b in batch],
+        "is_rt": torch.tensor([b["is_rt"] for b in batch], dtype=torch.bool),
+    }
+
+
+@torch.inference_mode()
+def eval_heldout_realtalk(model: MimirV12Live, loader: DataLoader, eot_id: int, device: torch.device, max_seq_len: int) -> dict:
+    model.eval()
+    results = {}
+    for name, drop_v, drop_a in [("full_VA", False, False), ("blind_A", True, False), ("deaf_V", False, True), ("text_only", True, True)]:
+        sum_lm = 0.0; sum_v = 0.0; sum_a = 0.0; nb = 0; nv = 0; na = 0
+        for b in loader:
+            B = len(b["ticks_per_clip"])
+            dv = torch.full((B,), drop_v, dtype=torch.bool, device=device)
+            da = torch.full((B,), drop_a, dtype=torch.bool, device=device)
+            with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+                out = model.forward_batch(b["frames_list"], b["wavs"].to(device), b["ticks_per_clip"], b["tick_text_ids"], eot_id, drop_v_mask=dv, drop_a_mask=da, max_seq_len=max_seq_len)
+            sum_lm += float(out["l_lm"].item()); nb += 1
+            if bool(out["has_v"].item()): sum_v += float(out["l_v"].item()); nv += 1
+            if bool(out["has_a"].item()): sum_a += float(out["l_a"].item()); na += 1
+        avg_lm = sum_lm / max(1, nb)
+        results[name] = {
+            "ppl": round(math.exp(min(20.0, avg_lm)), 3),
+            "lm_loss": round(avg_lm, 4),
+            "v_flow": round(sum_v / max(1, nv), 4) if nv else 0.0,
+            "a_flow": round(sum_a / max(1, na), 4) if na else 0.0,
+        }
+    return results
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--llm", default="HuggingFaceTB/SmolLM2-360M")
+    ap.add_argument("--realtalk-dir", default="data/raw_realtalk")
+    ap.add_argument("--steps", type=int, default=6000)
+    ap.add_argument("--micro-bs", type=int, default=4)
+    ap.add_argument("--grad-accum", type=int, default=8)
+    ap.add_argument("--max-seq-len", type=int, default=768)
+    ap.add_argument("--num-ticks", type=int, default=20)
+    ap.add_argument("--lr", type=float, default=3e-4)
+    ap.add_argument("--freeze-backbone-steps", type=int, default=300)
+    ap.add_argument("--eval-every", type=int, default=1000)
+    ap.add_argument("--num-workers", type=int, default=4)
+    ap.add_argument("--grad-checkpoint", action="store_true")
+    ap.add_argument("--out-dir", default="checkpoints/v12_smollm2_360m_live")
+    ap.add_argument("--wandb-name", default="v12-360m-live-fovea16-wavlm24hz")
+    ap.add_argument("--no-wandb", action="store_true")
+    args = ap.parse_args()
+
+    rank, world_size, _, device = setup_ddp()
+    is_main = rank == 0
+    torch.manual_seed(42 + rank); random.seed(42 + rank); np.random.seed(42 + rank)
+
+    wb = None
+    if is_main and not args.no_wandb:
+        import wandb
+        wb = wandb.init(project="mimir", name=args.wandb_name, config=vars(args), tags=["v12-live", "fovea-16", "wavlm-24hz"])
+
+    tok = AutoTokenizer.from_pretrained(args.llm)
+    eot_id = tok.eos_token_id
+
+    # Build strict zero-leakage train/eval datasets
+    rt_train = build_realtalk_index(Path(args.realtalk_dir), heldout_only=False)
+    rt_val = build_realtalk_index(Path(args.realtalk_dir), heldout_only=True)
+
+    # Exclude StressTest & StressPresso sentences strictly from Stress-17K
+    ev_keys = set()
+    for hf_ev in ["slprl/StressTest", "slprl/StressPresso"]:
+        ds_e = load_dataset(hf_ev, split="test")
+        for col, feat in ds_e.features.items():
+            if isinstance(feat, Audio): ds_e = ds_e.cast_column(col, Audio(decode=False))
+        for r in ds_e:
+            ev_keys.add(r["intonation"].replace("*", "").strip().lower())
+    st_ds, st_pool = build_stress17k_pool(ev_keys)
+
+    if is_main:
+        print(f"[MIMIR v12 LIVE] RealTalk train_vids={len(rt_train)}, val_vids={len(rt_val)} (0 overlap) | Stress-17K={len(st_pool)} (0 overlap) | world={world_size}", flush=True)
+
+    train_ds = LiveMultimodalDataset(rt_train, st_ds, st_pool, tok, num_ticks=args.num_ticks, stress_prob=0.15, length=args.steps * args.micro_bs * args.grad_accum + 1024)
+    val_ds = LiveMultimodalDataset(rt_val, None, [], tok, num_ticks=args.num_ticks, deterministic_eval=True)
+
+    train_loader = DataLoader(train_ds, batch_size=args.micro_bs, shuffle=True, num_workers=args.num_workers, pin_memory=True, collate_fn=collate_live, persistent_workers=(args.num_workers > 0))
+    val_loader = DataLoader(val_ds, batch_size=args.micro_bs, shuffle=False, num_workers=2, pin_memory=True, collate_fn=collate_live)
+
+    model = MimirV12Live(hf_model_name=args.llm, grad_checkpoint=args.grad_checkpoint).to(device)
+    if world_size > 1:
+        for p in model.parameters():
+            if p.requires_grad:
+                dist.broadcast(p.data, src=0)
+
+    # Separate adapter/flow params (1.0x LR) vs LLM backbone (0.3x LR)
+    llm_p = [p for n, p in model.named_parameters() if p.requires_grad and n.startswith("llm.")]
+    new_p = [p for n, p in model.named_parameters() if p.requires_grad and not n.startswith("llm.")]
+    opt = torch.optim.AdamW([{"params": llm_p, "lr": 0.0}, {"params": new_p, "lr": args.lr}], weight_decay=0.01, betas=(0.9, 0.95))
+
+    if is_main:
+        n_train = sum(p.numel() for p in model.parameters() if p.requires_grad) / 1e6
+        n_tot = sum(p.numel() for p in model.parameters()) / 1e6
+        print(f"[MIMIR v12 LIVE] trainable={n_train:.2f}M / total={n_tot:.2f}M | micro_bs={args.micro_bs} x accum={args.grad_accum} x gpus={world_size} = global_bs={args.micro_bs*args.grad_accum*world_size}", flush=True)
+
+    it = iter(train_loader)
+    t0 = time.time()
+    best_val_ppl = 1e9
+    out_dir = Path(args.out_dir)
+
+    for step in range(1, args.steps + 1):
+        model.train(); model.dino.eval(); model.wavlm.eval()
+        # Backbone freeze warmup
+        bb_active = step > args.freeze_backbone_steps
+        for p in llm_p:
+            p.requires_grad = bb_active
+
+        scale = (step / 200.0) if step <= 200 else (0.1 + 0.9 * 0.5 * (1.0 + math.cos(math.pi * (step - 200) / max(1, args.steps - 200))))
+        opt.param_groups[0]["lr"] = (args.lr * 0.3 * scale) if bb_active else 0.0
+        opt.param_groups[1]["lr"] = args.lr * scale
+
+        opt.zero_grad(set_to_none=True)
+        acc = {"lm": 0.0, "v": 0.0, "a": 0.0}
+        for _ in range(args.grad_accum):
+            try:
+                b = next(it)
+            except StopIteration:
+                it = iter(train_loader)
+                b = next(it)
+            B = len(b["ticks_per_clip"])
+            is_rt = b["is_rt"].to(device)
+            # 15% Blind + 15% Deaf modality dropout on RealTalk to force true multimodal usage
+            u = torch.rand(B, device=device)
+            drop_v = is_rt & (u < 0.15)
+            drop_a = is_rt & (u >= 0.15) & (u < 0.30)
+
+            with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+                out = model.forward_batch(
+                    b["frames_list"], b["wavs"].to(device, non_blocking=True),
+                    b["ticks_per_clip"], b["tick_text_ids"], eot_id,
+                    drop_v_mask=drop_v, drop_a_mask=drop_a, max_seq_len=args.max_seq_len,
+                )
+                loss = 1.0 * out["l_lm"] + 0.5 * out["l_v"] + 0.5 * out["l_a"]
+                # DDP unused-param safety guard
+                if world_size > 1:
+                    loss = loss + 0.0 * sum(p.sum() for p in model.parameters() if p.requires_grad)
+                (loss / args.grad_accum).backward()
+            acc["lm"] += float(out["l_lm"].item()) / args.grad_accum
+            acc["v"] += float(out["l_v"].item()) / args.grad_accum
+            acc["a"] += float(out["l_a"].item()) / args.grad_accum
+
+        if world_size > 1:
+            for p in model.parameters():
+                if not p.requires_grad:
+                    continue
+                if p.grad is None:
+                    p.grad = torch.zeros_like(p)
+                dist.all_reduce(p.grad, op=dist.ReduceOp.AVG)
+        torch.nn.utils.clip_grad_norm_([p for p in model.parameters() if p.requires_grad], 1.0)
+        opt.step()
+
+        if is_main and (step % 25 == 0 or step == 1):
+            el = time.time() - t0
+            print(f"[v12] step={step:4d}/{args.steps} | lm={acc['lm']:.4f} | v_flow={acc['v']:.4f} | a_flow={acc['a']:.4f} | bb={'ON' if bb_active else 'FRZ'} | {el:.1f}s ({el/step:.2f}s/st)", flush=True)
+            if wb is not None:
+                wb.log({"train/lm_loss": acc["lm"], "train/v_flow": acc["v"], "train/a_flow": acc["a"], "train/lr": args.lr * scale}, step=step)
+
+        if (step % args.eval_every == 0 or step == args.steps) and len(val_ds) > 0:
+            if is_main:
+                ev = eval_heldout_realtalk(model, val_loader, eot_id, device, args.max_seq_len)
+                print(f"\n[v12 VAL step={step}] Full={ev['full_VA']} | Blind={ev['blind_A']} | Deaf={ev['deaf_V']} | Text={ev['text_only']}\n", flush=True)
+                if wb is not None:
+                    wb.log({
+                        "val/realtalk_full_ppl": ev["full_VA"]["ppl"],
+                        "val/realtalk_blind_ppl": ev["blind_A"]["ppl"],
+                        "val/realtalk_deaf_ppl": ev["deaf_V"]["ppl"],
+                        "val/realtalk_text_ppl": ev["text_only"]["ppl"],
+                        "val/v_flow": ev["full_VA"]["v_flow"],
+                        "val/a_flow": ev["full_VA"]["a_flow"],
+                    }, step=step)
+                out_dir.mkdir(parents=True, exist_ok=True)
+                # Save trainable weights only (skip frozen DINOv2 + WavLM to keep ckpt compact ~800 MB!)
+                trainable_state = {k: v.cpu() for k, v in model.state_dict().items() if not k.startswith(("dino.", "wavlm."))}
+                ckpt_obj = {"step": step, "args": vars(args), "val": ev, "state": trainable_state}
+                torch.save(ckpt_obj, out_dir / f"step_{step:05d}.pt")
+                if ev["full_VA"]["ppl"] < best_val_ppl:
+                    best_val_ppl = ev["full_VA"]["ppl"]
+                    torch.save(ckpt_obj, out_dir / "best.pt")
+            if world_size > 1:
+                dist.barrier()
+
+    if is_main and wb is not None:
+        wb.finish()
+    if world_size > 1:
+        dist.destroy_process_group()
+
+
+if __name__ == "__main__":
+    main()
