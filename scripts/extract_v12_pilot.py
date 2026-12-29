@@ -150,17 +150,11 @@ def main():
     a_mod = AutoModel.from_pretrained(AUDIO_MODEL_ID, dtype=torch.bfloat16).to(device).eval()
     tok = AutoTokenizer.from_pretrained("roberta-base")
 
-    asr_map: Dict[str, dict] = {}
-    with tarfile.open(raw_dir / "asr.tar.gz", "r:gz") as tf:
-        for m in tf.getmembers():
-            if m.isfile() and m.name.endswith(".json"):
-                asr_map[Path(m.name).stem] = json.loads(tf.extractfile(m).read().decode())
-
-    ann_map: Dict[str, dict] = {}
-    with tarfile.open(raw_dir / "annotations.tar.gz", "r:gz") as tf:
-        for m in tf.getmembers():
-            if m.isfile() and m.name.endswith(".json"):
-                ann_map[Path(m.name).stem] = json.loads(tf.extractfile(m).read().decode())
+    asr_dir = raw_dir / "asr_extracted"
+    ann_dir = raw_dir / "ann_extracted"
+    asr_lookup = {p.stem: p for p in asr_dir.rglob("*.json")} if asr_dir.exists() else {}
+    ann_lookup = {p.stem: p for p in ann_dir.rglob("*.json")} if ann_dir.exists() else {}
+    print(f"  Indexed asr={len(asr_lookup)}, ann={len(ann_lookup)} (lazy JSON load!)", flush=True)
 
     aud_dir = raw_dir / "audio_extracted"
     aud_lookup = {p.stem: p for p in aud_dir.rglob("*.mp3")} if aud_dir.exists() else {}
@@ -175,12 +169,12 @@ def main():
 
     with tempfile.TemporaryDirectory(prefix="v12_rt_") as tmpdir:
         tmp_p = Path(tmpdir)
-        with tarfile.open(vtar, "r:*") as tf:
-            for m in tf.getmembers():
+        with tarfile.open(vtar, "r|*") as tf:
+            for m in tf:
                 if not m.isfile() or not m.name.endswith((".avi", ".mp4", ".mkv")):
                     continue
                 vid = Path(m.name).stem
-                if vid not in asr_map or vid not in ann_map:
+                if vid not in asr_lookup or vid not in ann_lookup:
                     continue
                 if args.eval_out:
                     if vid not in holdout_ids:
@@ -206,7 +200,8 @@ def main():
                 v4_12, v4_6, v2_12 = encode_video_4x4_l6_l12(v_proc, v_mod, frames[:T_tot], device)
                 a12, a6 = encode_audio_l6_l12(a_proc, a_mod, wav, T_tot, device)
 
-                ann = ann_map[vid]
+                ann = json.loads(ann_lookup[vid].read_text())
+                asr_obj = json.loads(asr_lookup[vid].read_text())
                 spk_tick = [None] * T_tot
                 for t in range(T_tot):
                     f0, f1 = int(t * 0.5 * 25), int((t + 1) * 0.5 * 25)
@@ -216,7 +211,7 @@ def main():
 
                 toks_p0 = [[] for _ in range(T_tot)]
                 toks_p1 = [[] for _ in range(T_tot)]
-                for seg in asr_map[vid].get("segments", []):
+                for seg in asr_obj.get("segments", []):
                     st_s = float(seg.get("start", 0.0))
                     en_s = float(seg.get("end", st_s + 0.5))
                     txt = (seg.get("text") or "").strip()
