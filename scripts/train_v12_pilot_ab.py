@@ -70,15 +70,20 @@ class DualLayerGatedAdapter(nn.Module):
 
 
 class MimirV12PilotModel(nn.Module):
-    """Wraps pretrained MimirV10Duplex with optional 4x4 Vision upsampling + [L6, L12] adapters + L6 Flow."""
+    """Wraps pretrained MimirV10Duplex with optional:
+    - `2x2_L12`:       Baseline 2x2 Vision (4 tok) + L12 Audio (4 tok)
+    - `4x4_L6L12`:     4x4 Vision (16 tok) + gated [L6, L12] residual adapters + L6 Flow
+    - `2x2_L6_L12_sep`: 2x2 Vision (4 tok) + SEPARATE L12 Audio (4 tok) + SEPARATE L6 Audio (4 tok) + L6 Flow
+    """
 
     def __init__(self, base_duplex: MimirV10Duplex, mode: str = "4x4_L6L12"):
         super().__init__()
         self.duplex = base_duplex
         self.mode = mode
         self.use_4x4 = mode == "4x4_L6L12"
+        self.use_sep_l6 = mode == "2x2_L6_L12_sep"
         self.n_v = 16 if self.use_4x4 else 4
-        self.n_a = 4
+        self.n_a = 8 if self.use_sep_l6 else 4  # 4 L12 + 4 L6 when separate!
         self.n_sensory = self.n_v + self.n_a
         d_model = base_duplex.backbone.d_model
 
@@ -94,11 +99,26 @@ class MimirV12PilotModel(nn.Module):
             self.sensory_slot_emb_v12 = nn.Parameter(new_slot)
             self.vision_l6_adapter = DualLayerGatedAdapter(768, d_model)
             self.audio_l6_adapter = DualLayerGatedAdapter(768, d_model)
+            self.audio_l6_in_proj = None
+            self.audio_l6_flow_head = FlowMatchingHead(d_model, 768, 640, 3)
+        elif self.use_sep_l6:
+            # 2x2 Vision (0..3) + Audio L12 (4..7) + SEPARATE Audio L6 (8..11)
+            old_slot = base_duplex.backbone.sensory_slot_emb.detach().clone()  # [8, D]
+            new_slot = torch.zeros(12, d_model, device=old_slot.device, dtype=old_slot.dtype)
+            new_slot[0:8] = old_slot  # exact pretrained Vision + Audio L12 slots
+            new_slot[8:12] = old_slot[4:8] + 0.02 * torch.randn_like(old_slot[4:8])  # distinct L6 sub-tick slots
+            self.sensory_slot_emb_v12 = nn.Parameter(new_slot)
+            self.vision_l6_adapter = None
+            self.audio_l6_adapter = None
+            self.audio_l6_in_proj = nn.Sequential(nn.LayerNorm(768), nn.Linear(768, d_model))
+            nn.init.normal_(self.audio_l6_in_proj[1].weight, std=0.02)
+            nn.init.zeros_(self.audio_l6_in_proj[1].bias)
             self.audio_l6_flow_head = FlowMatchingHead(d_model, 768, 640, 3)
         else:
             self.sensory_slot_emb_v12 = None
             self.vision_l6_adapter = None
             self.audio_l6_adapter = None
+            self.audio_l6_in_proj = None
             self.audio_l6_flow_head = None
 
     def forward_packed(
@@ -136,6 +156,11 @@ class MimirV12PilotModel(nn.Module):
             if a_m.any():
                 a_proj = a_proj.clone()
                 a_proj[a_m] = self.audio_l6_adapter(a_proj[a_m], l6_vecs[a_m].to(feat_vecs.dtype), feat_vecs[a_m])
+        elif self.use_sep_l6:
+            is_a_l6 = is_a & (slot_ids >= 8) & (~is_masked) & valid_tok
+            if is_a_l6.any():
+                a_proj = a_proj.clone()
+                a_proj[is_a_l6] = self.audio_l6_in_proj(feat_vecs[is_a_l6]).to(out_dtype)
 
         x = torch.where(is_w.unsqueeze(-1), w_embed, v_proj)
         x = torch.where(is_a.unsqueeze(-1), a_proj, x)
@@ -143,7 +168,7 @@ class MimirV12PilotModel(nn.Module):
         m_tok = bb.mask_tokens[mod_type.clamp(0, 2)].to(out_dtype)
         x = torch.where((is_masked & ~is_bot).unsqueeze(-1), m_tok, x)
 
-        slot_table = self.sensory_slot_emb_v12 if self.use_4x4 else bb.sensory_slot_emb
+        slot_table = self.sensory_slot_emb_v12 if (self.use_4x4 or self.use_sep_l6) else bb.sensory_slot_emb
         sens_emb = slot_table[slot_ids.clamp(0, self.n_sensory - 1)].to(out_dtype)
         w_emb = bb.w_subpos_emb[slot_ids.clamp(0, bb.max_w_per_tick + 1)].to(out_dtype)
         x = x + torch.where(is_w.unsqueeze(-1), w_emb, sens_emb)
@@ -162,7 +187,7 @@ class MimirV12PilotModel(nn.Module):
 def collate_v12(
     recs: List[dict],
     stats: dict,
-    use_4x4: bool,
+    mode: str,
     asst_delim_id: int,
     eot_id: int,
     max_ticks: int = 20,
@@ -170,8 +195,10 @@ def collate_v12(
 ) -> dict:
     vm, vs = stats["v_mean"].float(), stats["v_std"].float().clamp(min=1e-5)
     am, as_ = stats["a_mean"].float(), stats["a_std"].float().clamp(min=1e-5)
+    use_4x4 = mode == "4x4_L6L12"
+    use_sep_l6 = mode == "2x2_L6_L12_sep"
     nv = 16 if use_4x4 else 4
-    na = 4
+    na = 8 if use_sep_l6 else 4
 
     clips = []
     max_s = 1
@@ -255,27 +282,58 @@ def collate_v12(
             valid_tok[bi, pos : pos + nv] = True
             pos += nv
 
-            # Audio slots (na = 4)
-            if has_a:
-                feat_vecs[bi, pos : pos + na] = a_norm[t]
-                if a_l6 is not None:
-                    l6_vecs[bi, pos : pos + na] = a_l6[t]
-                    has_l6[bi, pos : pos + na] = True
+            # Audio slots: either 4 L12 slots (2x2_L12 / 4x4_L6L12) or 4 L12 + 4 SEPARATE L6 slots (2x2_L6_L12_sep)
+            if use_sep_l6:
+                # Slots 4..7: Audio L12
+                if has_a:
+                    feat_vecs[bi, pos : pos + 4] = a_norm[t]
+                    if t + 1 < used_T:
+                        tgt_sensory[bi, pos : pos + 4] = a_norm[t + 1]
+                        has_tgt_a[bi, pos : pos + 4] = True
+                else:
+                    is_masked[bi, pos : pos + 4] = True
+                mod_type[bi, pos : pos + 4] = CH_AUDIO
+                slot_ids[bi, pos : pos + 4] = torch.arange(4, 8)
+                tick_ids[bi, pos : pos + 4] = t
+                valid_tok[bi, pos : pos + 4] = True
+                pos += 4
+
+                # Slots 8..11: SEPARATE Audio L6 tokens!
+                if has_a and a_l6 is not None:
+                    feat_vecs[bi, pos : pos + 4] = a_l6[t]
                     if t + 1 < used_T and a_l6[t + 1].abs().sum() > 1e-3:
                         mu = a_l6[t + 1].mean(dim=-1, keepdim=True)
                         sd = a_l6[t + 1].std(dim=-1, keepdim=True).clamp(min=1e-4)
-                        tgt_a_l6[bi, pos : pos + na] = (a_l6[t + 1] - mu) / sd
-                        has_tgt_a_l6[bi, pos : pos + na] = True
-                if t + 1 < used_T:
-                    tgt_sensory[bi, pos : pos + na] = a_norm[t + 1]
-                    has_tgt_a[bi, pos : pos + na] = True
+                        tgt_a_l6[bi, pos : pos + 4] = (a_l6[t + 1] - mu) / sd
+                        has_tgt_a_l6[bi, pos : pos + 4] = True
+                else:
+                    is_masked[bi, pos : pos + 4] = True
+                mod_type[bi, pos : pos + 4] = CH_AUDIO
+                slot_ids[bi, pos : pos + 4] = torch.arange(8, 12)
+                tick_ids[bi, pos : pos + 4] = t
+                valid_tok[bi, pos : pos + 4] = True
+                pos += 4
             else:
-                is_masked[bi, pos : pos + na] = True
-            mod_type[bi, pos : pos + na] = CH_AUDIO
-            slot_ids[bi, pos : pos + na] = torch.arange(nv, nv + na)
-            tick_ids[bi, pos : pos + na] = t
-            valid_tok[bi, pos : pos + na] = True
-            pos += na
+                if has_a:
+                    feat_vecs[bi, pos : pos + na] = a_norm[t]
+                    if a_l6 is not None:
+                        l6_vecs[bi, pos : pos + na] = a_l6[t]
+                        has_l6[bi, pos : pos + na] = True
+                        if t + 1 < used_T and a_l6[t + 1].abs().sum() > 1e-3:
+                            mu = a_l6[t + 1].mean(dim=-1, keepdim=True)
+                            sd = a_l6[t + 1].std(dim=-1, keepdim=True).clamp(min=1e-4)
+                            tgt_a_l6[bi, pos : pos + na] = (a_l6[t + 1] - mu) / sd
+                            has_tgt_a_l6[bi, pos : pos + na] = True
+                    if t + 1 < used_T:
+                        tgt_sensory[bi, pos : pos + na] = a_norm[t + 1]
+                        has_tgt_a[bi, pos : pos + na] = True
+                else:
+                    is_masked[bi, pos : pos + na] = True
+                mod_type[bi, pos : pos + na] = CH_AUDIO
+                slot_ids[bi, pos : pos + na] = torch.arange(nv, nv + na)
+                tick_ids[bi, pos : pos + na] = t
+                valid_tok[bi, pos : pos + na] = True
+                pos += na
 
             # Text slots
             toks = tick_toks[t]
@@ -322,7 +380,7 @@ def eval_realtalk_pilot(model: MimirV12PilotModel, recs: List[dict], stats: dict
     model.eval()
     sum_ce = 0.0; n_tok = 0; t_ok = 0; t_tot = 0
     for i in range(0, len(recs), 8):
-        b = collate_v12(recs[i : i + 8], stats, model.use_4x4, model.duplex.asst_delim_id, model.duplex.eot_id)
+        b = collate_v12(recs[i : i + 8], stats, model.mode, model.duplex.asst_delim_id, model.duplex.eot_id)
         is_masked = b["is_masked"].to(device)
         mod_type = b["mod_type"].to(device)
         if not keep_v:
@@ -368,9 +426,13 @@ def eval_speaker_disjoint_ser(model: MimirV12PilotModel, cache_path: Path, stats
             for j in range(nv):
                 vecs.append(zero_v); l6s.append(zero_v); hl6.append(False)
                 mods.append(CH_VISION); slots.append(j); bots.append(False); masks.append(True); ticks.append(t); wids.append(0)
-            for j in range(na):
+            for j in range(4):
                 vecs.append(a_l12[t, j]); l6s.append(a_l6[t, j]); hl6.append(True)
                 mods.append(CH_AUDIO); slots.append(nv + j); bots.append(False); masks.append(False); ticks.append(t); wids.append(0)
+            if model.use_sep_l6:
+                for j in range(4):
+                    vecs.append(a_l6[t, j]); l6s.append(zero_v); hl6.append(False)
+                    mods.append(CH_AUDIO); slots.append(nv + 4 + j); bots.append(False); masks.append(False); ticks.append(t); wids.append(0)
             vecs.append(zero_v); l6s.append(zero_v); hl6.append(False)
             mods.append(CH_TEXT); slots.append(0); bots.append(True); masks.append(False); ticks.append(t); wids.append(0)
         S = len(vecs)
@@ -403,7 +465,7 @@ def eval_speaker_disjoint_ser(model: MimirV12PilotModel, cache_path: Path, stats
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--mode", choices=["2x2_L12", "4x4_L6L12"], required=True)
+    ap.add_argument("--mode", choices=["2x2_L12", "4x4_L6L12", "2x2_L6_L12_sep"], required=True)
     ap.add_argument("--init-ckpt", default="checkpoints/v10_smollm2_360m_2200h/best.pt")
     ap.add_argument("--pilot-dir", default="data/sft_v12_pilot_4x4_L6L12")
     ap.add_argument("--stress-dir", default="data/sft_v11_multilayer_2hz")
@@ -484,7 +546,7 @@ def main():
         opt.zero_grad(set_to_none=True)
         acc = {"lm": 0.0, "turn": 0.0, "flow": 0.0, "l6_flow": 0.0}
         for _ in range(args.grad_accum):
-            b = collate_v12(sample_batch(args.micro_bs), stats, model.use_4x4, base_duplex.asst_delim_id, base_duplex.eot_id)
+            b = collate_v12(sample_batch(args.micro_bs), stats, model.mode, base_duplex.asst_delim_id, base_duplex.eot_id)
             mod_type = b["mod_type"].to(device)
             is_masked = b["is_masked"].to(device)
             valid_tok = b["valid_tok"].to(device)
@@ -522,7 +584,7 @@ def main():
                 if nf > 0: l_flow = l_flow / nf
 
                 l_l6 = h.sum() * 0.0
-                if model.use_4x4 and b["has_tgt_a_l6"].any():
+                if (model.use_4x4 or model.use_sep_l6) and b["has_tgt_a_l6"].any():
                     hl6 = b["has_tgt_a_l6"].to(device)
                     l_l6 = flow_loss(model.audio_l6_flow_head, h[hl6], b["tgt_a_l6"].to(device)[hl6])
 
