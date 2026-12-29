@@ -196,14 +196,26 @@ def compute_v11_loss(
         l_lm = h.new_zeros(())
 
     # 3. Continuous flow loss (keeps 2Hz sensory prediction grounded)
-    l_flow = h.new_zeros(())
+    def _flow_loss(head, cond: torch.Tensor, target: torch.Tensor, num_samples: int = 2) -> torch.Tensor:
+        if cond.numel() == 0:
+            return cond.sum() * 0.0
+        n = cond.shape[0]
+        c = cond.unsqueeze(1).expand(n, num_samples, -1).reshape(-1, cond.shape[-1])
+        x1 = target.unsqueeze(1).expand(n, num_samples, -1).reshape(-1, target.shape[-1])
+        x0 = torch.randn_like(x1)
+        t = torch.rand(x1.shape[0], device=x1.device, dtype=x1.dtype)
+        xt = (1.0 - t.unsqueeze(-1)) * x0 + t.unsqueeze(-1) * x1
+        v_pred = head(c, xt, t)
+        return F.mse_loss(v_pred.float(), (x1 - x0).float())
+
+    l_flow = h.sum() * 0.0
     if flow_weight > 0.0:
         n_f = 0
         if has_tgt_v.any():
-            l_flow = l_flow + model.backbone.next_heads[CH_VISION].loss(h[has_tgt_v], tgt_sensory[has_tgt_v], num_samples=2)
+            l_flow = l_flow + _flow_loss(model.backbone.next_heads[CH_VISION], h[has_tgt_v], tgt_sensory[has_tgt_v], 2)
             n_f += 1
         if has_tgt_a.any():
-            l_flow = l_flow + model.backbone.next_heads[CH_AUDIO].loss(h[has_tgt_a], tgt_sensory[has_tgt_a], num_samples=2)
+            l_flow = l_flow + _flow_loss(model.backbone.next_heads[CH_AUDIO], h[has_tgt_a], tgt_sensory[has_tgt_a], 2)
             n_f += 1
         if n_f > 0:
             l_flow = l_flow / n_f
