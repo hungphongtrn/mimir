@@ -300,7 +300,7 @@ def main():
     if is_main:
         print(f"[LIVE WAVLM {args.mode}] train={len(train_indices)} (0 overlap) | StressTest={len(st_eval)} | StressPresso={len(sp_eval)} | world={world_size}", flush=True)
 
-    model = LiveWavLMSmolLM(args.llm, args.mode, device)
+    model = LiveWavLMSmolLM(args.llm, args.mode, device).to(device)
     if world_size > 1:
         for p in model.parameters():
             if p.requires_grad:
