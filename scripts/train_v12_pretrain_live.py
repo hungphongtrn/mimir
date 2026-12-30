@@ -25,7 +25,7 @@ import random
 import re
 import sys
 import time
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
@@ -1043,7 +1043,7 @@ def collate_cache(batch: List[dict]) -> dict:
 
 
 @torch.inference_mode()
-def eval_heldout_realtalk(model: MimirV12Live, loader: DataLoader, eot_id: int, device: torch.device, max_seq_len: int) -> dict:
+def eval_heldout_realtalk(model: MimirV12Live, loader: DataLoader, eot_id: int, device: torch.device, max_seq_len: int, v_cut_cos_thresh: float = 0.50, v_flow_huber_beta: float = 1.0) -> dict:
     model.eval()
     results = {}
     for name, drop_v, drop_a in [("full_VA", False, False), ("blind_A", True, False), ("deaf_V", False, True), ("text_only", True, True)]:
@@ -1058,9 +1058,10 @@ def eval_heldout_realtalk(model: MimirV12Live, loader: DataLoader, eot_id: int, 
                         None, None, b["ticks_per_clip"], b["tick_text_ids"], eot_id,
                         drop_v_mask=dv, drop_a_mask=da, max_seq_len=max_seq_len,
                         v_patches_list=b["v_patches_list"], a_feats=b["a_feats"].to(device),
+                        v_cut_cos_thresh=v_cut_cos_thresh, v_flow_huber_beta=v_flow_huber_beta,
                     )
                 else:
-                    out = model.forward_batch(b["frames_list"], b["wavs"].to(device), b["ticks_per_clip"], b["tick_text_ids"], eot_id, drop_v_mask=dv, drop_a_mask=da, max_seq_len=max_seq_len)
+                    out = model.forward_batch(b["frames_list"], b["wavs"].to(device), b["ticks_per_clip"], b["tick_text_ids"], eot_id, drop_v_mask=dv, drop_a_mask=da, max_seq_len=max_seq_len, v_cut_cos_thresh=v_cut_cos_thresh, v_flow_huber_beta=v_flow_huber_beta)
             sum_lm += float(out["l_lm"].item()); nb += 1
             if bool(out["has_v"].item()): sum_v += float(out["l_v"].item()); nv += 1
             if bool(out["has_a"].item()): sum_a += float(out["l_a"].item()); na += 1
@@ -1103,6 +1104,8 @@ def main():
     ap.add_argument("--cache-rotate", type=int, default=128, help="Samples per worker shard before rotating to a fresh shard")
     ap.add_argument("--cache-max-open-shards", type=int, default=8, help="Worker-local mmap shard LRU capacity")
     ap.add_argument("--cache-wait-timeout", type=float, default=0.0, help="Startup wait timeout (s) for first shard; 0 = wait indefinitely")
+    ap.add_argument("--v-cut-cos-thresh", type=float, default=0.50, help="Mask vision flow t->t+1 target on hard scene cuts (frame-level DINOv2 cosine sim < thresh); -1.0 disables")
+    ap.add_argument("--v-flow-huber-beta", type=float, default=1.0, help="Smooth-L1/Huber beta for vision flow loss; 0.0 uses raw MSE")
     args = ap.parse_args()
 
     rank, world_size, _, device = setup_ddp()
@@ -1209,6 +1212,10 @@ def main():
     t0 = time.time()
     steps_at_start = start_step
     out_dir = Path(args.out_dir)
+    win_lm = deque(maxlen=25)
+    win_v = deque(maxlen=25)
+    win_a = deque(maxlen=25)
+    win_v_cut = deque(maxlen=25)
 
     for step in range(start_step + 1, args.steps + 1):
         model.train()
@@ -1226,7 +1233,8 @@ def main():
         opt.param_groups[1]["lr"] = args.lr * scale
 
         opt.zero_grad(set_to_none=True)
-        acc = {"lm": 0.0, "v": 0.0, "a": 0.0}
+        acc = {"lm": 0.0, "v": 0.0, "a": 0.0, "v_cut": 0.0}
+        n_lm = 0; n_v = 0; n_a = 0; n_v_cut = 0
         for _ in range(args.grad_accum):
             try:
                 b = next(it)
@@ -1247,21 +1255,28 @@ def main():
                         drop_v_mask=drop_v, drop_a_mask=drop_a, max_seq_len=args.max_seq_len,
                         v_patches_list=b["v_patches_list"],
                         a_feats=b["a_feats"].to(device, non_blocking=True),
+                        v_cut_cos_thresh=args.v_cut_cos_thresh,
+                        v_flow_huber_beta=args.v_flow_huber_beta,
                     )
                 else:
                     out = model.forward_batch(
                         b["frames_list"], b["wavs"].to(device, non_blocking=True),
                         b["ticks_per_clip"], b["tick_text_ids"], eot_id,
                         drop_v_mask=drop_v, drop_a_mask=drop_a, max_seq_len=args.max_seq_len,
+                        v_cut_cos_thresh=args.v_cut_cos_thresh,
+                        v_flow_huber_beta=args.v_flow_huber_beta,
                     )
                 loss = 1.0 * out["l_lm"] + 0.5 * out["l_v"] + 0.5 * out["l_a"]
                 # DDP unused-param safety guard
                 if world_size > 1:
                     loss = loss + 0.0 * sum(p.sum() for p in model.parameters() if p.requires_grad)
                 (loss / args.grad_accum).backward()
-            acc["lm"] += float(out["l_lm"].item()) / args.grad_accum
-            acc["v"] += float(out["l_v"].item()) / args.grad_accum
-            acc["a"] += float(out["l_a"].item()) / args.grad_accum
+            acc["lm"] += float(out["l_lm"].item()); n_lm += 1
+            if bool(out["has_v"].item()):
+                acc["v"] += float(out["l_v"].item()); n_v += 1
+            if bool(out["has_a"].item()):
+                acc["a"] += float(out["l_a"].item()); n_a += 1
+            acc["v_cut"] += float(out["v_cut_frac"].item()) if torch.is_tensor(out["v_cut_frac"]) else float(out["v_cut_frac"]); n_v_cut += 1
 
         if world_size > 1:
             for p in model.parameters():
@@ -1273,11 +1288,22 @@ def main():
         torch.nn.utils.clip_grad_norm_([p for p in model.parameters() if p.requires_grad], 1.0)
         opt.step()
 
-        if is_main and (step % 25 == 0 or step == 1):
+        # 25-step running averages (v_flow only over steps with vision targets; v_cut on every step).
+        win_lm.append(acc["lm"] / max(1, n_lm))
+        if n_v:
+            win_v.append(acc["v"] / n_v)
+        if n_a:
+            win_a.append(acc["a"] / n_a)
+        win_v_cut.append(acc["v_cut"] / max(1, n_v_cut))
+        if is_main and step % 25 == 0:
             el = time.time() - t0
-            print(f"[v12] step={step:4d}/{args.steps} | lm={acc['lm']:.4f} | v_flow={acc['v']:.4f} | a_flow={acc['a']:.4f} | bb={'ON' if bb_active else 'FRZ'} | {el:.1f}s ({el/max(1, step - steps_at_start):.2f}s/st)", flush=True)
+            log_lm = sum(win_lm) / max(1, len(win_lm))
+            log_v = sum(win_v) / max(1, len(win_v))
+            log_a = sum(win_a) / max(1, len(win_a))
+            log_v_cut = sum(win_v_cut) / max(1, len(win_v_cut))
+            print(f"[v12] step={step:4d}/{args.steps} | lm={log_lm:.4f} | v_flow={log_v:.4f} | a_flow={log_a:.4f} | v_cut={log_v_cut:.4f} | bb={'ON' if bb_active else 'FRZ'} | {el:.1f}s ({el/max(1, step - steps_at_start):.2f}s/st)", flush=True)
             if wb is not None:
-                wb.log({"train/lm_loss": acc["lm"], "train/v_flow": acc["v"], "train/a_flow": acc["a"], "train/lr": args.lr * scale}, step=step)
+                wb.log({"train/lm_loss": log_lm, "train/v_flow": log_v, "train/a_flow": log_a, "train/v_cut_frac": log_v_cut, "train/lr": args.lr * scale}, step=step)
 
         if (step % args.eval_every == 0 or step == args.steps):
             ev = None
@@ -1287,11 +1313,11 @@ def main():
                     vds = CacheValDataset(val_root, num_ticks=args.num_ticks)
                     if len(vds) > 0:
                         vloader = DataLoader(vds, batch_size=args.micro_bs, shuffle=False, num_workers=0, pin_memory=True, collate_fn=collate_cache)
-                        ev = eval_heldout_realtalk(model, vloader, eot_id, device, args.max_seq_len)
+                        ev = eval_heldout_realtalk(model, vloader, eot_id, device, args.max_seq_len, v_cut_cos_thresh=args.v_cut_cos_thresh, v_flow_huber_beta=args.v_flow_huber_beta)
                     else:
                         print(f"[v12 VAL step={step}] WARNING: no realtalk_val shards in {val_root} yet; skipping validation", flush=True)
                 elif val_ds is not None and len(val_ds) > 0:
-                    ev = eval_heldout_realtalk(model, val_loader, eot_id, device, args.max_seq_len)
+                    ev = eval_heldout_realtalk(model, val_loader, eot_id, device, args.max_seq_len, v_cut_cos_thresh=args.v_cut_cos_thresh, v_flow_huber_beta=args.v_flow_huber_beta)
             if is_main and ev is not None:
                 print(f"\n[v12 VAL step={step}] Full={ev['full_VA']} | Blind={ev['blind_A']} | Deaf={ev['deaf_V']} | Text={ev['text_only']}\n", flush=True)
                 if wb is not None:

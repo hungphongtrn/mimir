@@ -164,7 +164,7 @@ class MimirV12Live(nn.Module):
         return self.llm.lm_head(h.to(self.llm.lm_head.weight.dtype))
 
     @staticmethod
-    def flow_loss(head: FlowMatchingHead, cond: torch.Tensor, target: torch.Tensor, num_samples: int = 2) -> torch.Tensor:
+    def flow_loss(head: FlowMatchingHead, cond: torch.Tensor, target: torch.Tensor, num_samples: int = 2, huber_beta: float = 0.0) -> torch.Tensor:
         if cond.numel() == 0:
             return cond.sum() * 0.0
         n = cond.shape[0]
@@ -174,6 +174,8 @@ class MimirV12Live(nn.Module):
         t = torch.rand(x1.shape[0], device=x1.device, dtype=x1.dtype)
         xt = (1.0 - t.unsqueeze(-1)) * x0 + t.unsqueeze(-1) * x1
         pred = head(xt, t, c)
+        if huber_beta > 0:
+            return F.smooth_l1_loss(pred.float(), (x1 - x0).float(), beta=huber_beta)
         return F.mse_loss(pred.float(), (x1 - x0).float())
 
     def forward_batch(
@@ -188,6 +190,8 @@ class MimirV12Live(nn.Module):
         max_seq_len: int = 768,
         v_patches_list: Optional[List[Optional[torch.Tensor]]] = None,
         a_feats: Optional[torch.Tensor] = None,
+        v_cut_cos_thresh: float = 0.50,
+        v_flow_huber_beta: float = 1.0,
     ) -> Dict[str, torch.Tensor]:
         """Apply Foveal Resampler + 24Hz Conv1D, pack [S x D], run Transformer & Flow.
 
@@ -297,15 +301,23 @@ class MimirV12Live(nn.Module):
         m_vis = self.mask_tokens[CH_VISION].to(out_dtype)
         m_aud = self.mask_tokens[CH_AUDIO].to(out_dtype)
         bot_e = self.bot_token[0].to(out_dtype)
+        n_v_pairs = 0
+        n_v_cuts = 0
 
         for bi in range(B):
             uT = used_ticks_list[bi]
             v_sl = v_slices[bi]
             has_v = (v_sl is not None) and (not (drop_v_mask is not None and bool(drop_v_mask[bi].item())))
             has_a = not (drop_a_mask is not None and bool(drop_a_mask[bi].item()))
+            v_cut_flags = None
             if v_sl is not None:
                 v_clip_in = v_in_flat[v_sl[0] : v_sl[1]]
                 v_clip_tgt = v_tgt_flat[v_sl[0] : v_sl[1]]
+                # Hard YouTube scene-cut detection on frozen DINOv2 frame-level mean features.
+                if has_v and v_cut_cos_thresh >= 0.0 and v_clip_tgt.shape[0] >= 2:
+                    v_frames = v_clip_tgt.float().mean(dim=1)  # [N_frames, 768]
+                    v_cos = F.cosine_similarity(v_frames[1:], v_frames[:-1], dim=-1)
+                    v_cut_flags = v_cos < float(v_cut_cos_thresh)
 
             pos = 0
             for t in range(uT):
@@ -313,9 +325,14 @@ class MimirV12Live(nn.Module):
                 if has_v and t < v_clip_in.shape[0]:
                     x[bi, pos : pos + self.N_V] = v_clip_in[t]
                     if t + 1 < uT and t + 1 < v_clip_tgt.shape[0]:
-                        dv = v_clip_tgt[t + 1] - v_clip_tgt[t]
-                        tgt_v[bi, pos : pos + self.N_V] = dv / 0.45
-                        has_tgt_v[bi, pos : pos + self.N_V] = True
+                        n_v_pairs += 1
+                        is_cut = bool(v_cut_flags is not None and t < v_cut_flags.shape[0] and bool(v_cut_flags[t].item()))
+                        if is_cut:
+                            n_v_cuts += 1
+                        else:
+                            dv = v_clip_tgt[t + 1] - v_clip_tgt[t]
+                            tgt_v[bi, pos : pos + self.N_V] = dv / 0.45
+                            has_tgt_v[bi, pos : pos + self.N_V] = True
                 else:
                     x[bi, pos : pos + self.N_V] = m_vis
                 mod_type[bi, pos : pos + self.N_V] = CH_VISION
@@ -373,9 +390,10 @@ class MimirV12Live(nn.Module):
         else:
             l_lm = h.sum() * 0.0
 
-        l_v = self.flow_loss(self.vision_flow_head, h[has_tgt_v], tgt_v[has_tgt_v]) if has_tgt_v.any() else h.sum() * 0.0
-        l_a = self.flow_loss(self.audio_flow_head, h[has_tgt_a], tgt_a[has_tgt_a]) if has_tgt_a.any() else h.sum() * 0.0
-        return {"h": h, "l_lm": l_lm, "l_v": l_v, "l_a": l_a, "has_v": has_tgt_v.any(), "has_a": has_tgt_a.any()}
+        l_v = self.flow_loss(self.vision_flow_head, h[has_tgt_v], tgt_v[has_tgt_v], huber_beta=v_flow_huber_beta) if has_tgt_v.any() else h.sum() * 0.0
+        l_a = self.flow_loss(self.audio_flow_head, h[has_tgt_a], tgt_a[has_tgt_a], huber_beta=0.0) if has_tgt_a.any() else h.sum() * 0.0
+        v_cut_frac = torch.tensor(n_v_cuts / n_v_pairs if n_v_pairs > 0 else 0.0, device=device, dtype=torch.float32)
+        return {"h": h, "l_lm": l_lm, "l_v": l_v, "l_a": l_a, "has_v": has_tgt_v.any(), "has_a": has_tgt_a.any(), "v_cut_frac": v_cut_frac}
 
     def forward(self, *args, **kwargs) -> Dict[str, torch.Tensor]:
         """Alias for forward_batch so pre-extracted v_patches / a_feats work via model(...)."""
