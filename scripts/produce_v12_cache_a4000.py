@@ -16,6 +16,11 @@ Decouples feature extraction from training:
     Shard publish order: write shard_XXXX.pt.tmp -> fsync -> atomically update
     index.json -> os.replace(tmp, final). A crash at any point cannot duplicate
     published clips.
+  - Optional rolling FineVideo pipeline (--finevideo-auto-download,
+    --finevideo-shard-range START:END [half-open], --finevideo-prefetch-window N,
+    --delete-raw-after-extract): prefetches bounded FineVideo parquet shards,
+    flushes + verifies each shard in finevideo/index.json (completed_parquets),
+    and ONLY then unlinks raw FineVideo train-*-of-01357.parquet files.
 """
 
 from __future__ import annotations
@@ -69,6 +74,14 @@ def parse_args():
     ap.add_argument("--turns-per-shard", type=int, default=8, help="Round-robin turns needed to fill one shard")
 
     ap.add_argument("--finevideo-windows-per-video", type=int, default=4)
+    ap.add_argument("--finevideo-auto-download", action="store_true",
+                    help="Rolling FineVideo: download selected parquet shards from HuggingFaceFV/finevideo")
+    ap.add_argument("--finevideo-shard-range", default="",
+                    help="FineVideo shard range START:END (half-open, e.g. 100:400; empty=all 0:1357)")
+    ap.add_argument("--finevideo-prefetch-window", type=int, default=10,
+                    help="Rolling FineVideo: max raw parquet shards prefetched/kept on disk (default 10)")
+    ap.add_argument("--delete-raw-after-extract", action="store_true",
+                    help="Rolling FineVideo: delete raw FineVideo parquet only after all clips are committed to index.json")
     ap.add_argument("--realtalk-stride-s", type=float, default=10.0)
     ap.add_argument("--realtalk-windows-per-video", type=int, default=0, help="0=all non-overlapping windows")
     ap.add_argument("--max-clips-per-dataset", type=int, default=0, help="Debug/testing cap (0=unlimited)")
@@ -95,6 +108,7 @@ class ShardWriter:
         self.pending: List[dict] = []
         self.shards: List[dict] = []
         self.skipped: set = set()
+        self.completed_parquets: set = set()
         self.next_shard = 0
         self.created_shards = 0
         self.skipped_dirty = False
@@ -118,15 +132,18 @@ class ShardWriter:
     def _load_state(self):
         entries: List[dict] = []
         skipped: List[str] = []
+        completed_parquets: List[str] = []
         if self.index_path.exists():
             try:
                 obj = json.loads(self.index_path.read_text(encoding="utf-8"))
                 entries = list(obj.get("shards", []))
                 skipped = list(obj.get("skipped_clip_ids", []))
+                completed_parquets = list(obj.get("completed_parquets", []))
             except Exception as e:
                 print(f"[produce] WARNING: could not parse {self.index_path}: {e}; rebuilding", flush=True)
                 entries = []
                 skipped = []
+                completed_parquets = []
         valid: List[dict] = []
         for e in entries:
             fname = str(e.get("file", ""))
@@ -167,6 +184,7 @@ class ShardWriter:
                 max_idx = max(max_idx, int(m.group(1)))
         self.shards = valid
         self.skipped = {str(x) for x in skipped}
+        self.completed_parquets = {str(x) for x in completed_parquets}
         self.next_shard = max_idx + 1
         self._completed = set()
         for e in valid:
@@ -185,6 +203,51 @@ class ShardWriter:
             self._completed.add(cid)
             self.skipped_dirty = True
 
+    def is_parquet_completed(self, parquet_name: str) -> bool:
+        name = str(parquet_name)
+        return name in self.completed_parquets or Path(name).name in self.completed_parquets
+
+    def mark_parquet_completed(self, parquet_name: str):
+        name = Path(str(parquet_name)).name
+        if name not in self.completed_parquets:
+            self.completed_parquets.add(name)
+            self.persist_index()
+
+    def verify_clips_committed(self, clip_ids: Iterable[str]) -> bool:
+        """True iff every clip is in a published non-empty shard (or recorded skipped)
+        and finevideo/index.json exists and was committed atomically."""
+        ids = [str(c) for c in clip_ids]
+        idset = set(ids)
+        if not idset:
+            return True
+        if self.pending:
+            pending_ids = {str(c.get("clip_id", "")) for c in self.pending}
+            if pending_ids & idset:
+                return False
+        if not idset.issubset(self._completed):
+            return False
+        try:
+            if not self.index_path.exists() or self.index_path.stat().st_size <= 0:
+                return False
+        except OSError:
+            return False
+        covered = set()
+        for e in self.shards:
+            eids = {str(x) for x in e.get("clip_ids", [])}
+            inter = eids & idset
+            if not inter:
+                continue
+            fp = self.dir / str(e.get("file", ""))
+            try:
+                if not fp.exists() or fp.stat().st_size <= 0:
+                    return False
+            except OSError:
+                return False
+            covered.update(inter)
+        if idset - covered - self.skipped:
+            return False
+        return True
+
     def persist_index(self):
         obj = {
             "version": CACHE_VERSION,
@@ -192,6 +255,7 @@ class ShardWriter:
             "next_shard": self.next_shard,
             "shards": self.shards,
             "skipped_clip_ids": sorted(self.skipped),
+            "completed_parquets": sorted(self.completed_parquets),
         }
         tmp = self.dir / "index.json.tmp"
         with open(tmp, "w", encoding="utf-8") as f:
@@ -462,6 +526,223 @@ def _decode_realtalk(task: dict, tok, num_ticks: int) -> dict:
     }
 
 
+FINEVIDEO_TOTAL_SHARDS = 1357
+FINEVIDEO_HF_REPO = "HuggingFaceFV/finevideo"
+FINEVIDEO_PARQUET_RE = re.compile(r"^train-(\d{5})-of-01357\.parquet$")
+
+
+def _finevideo_parquet_filename(idx: int) -> str:
+    return f"train-{int(idx):05d}-of-01357.parquet"
+
+
+def _parse_finevideo_shard_range(spec: str, total: int = FINEVIDEO_TOTAL_SHARDS) -> List[int]:
+    spec = str(spec or "").strip()
+    if not spec:
+        return list(range(total))
+    if ":" not in spec:
+        raise ValueError(f"--finevideo-shard-range must be START:END (e.g. 100:400), got {spec!r}")
+    a, b = spec.split(":", 1)
+    start = int(a) if a.strip() else 0
+    end = int(b) if b.strip() else total
+    if start < 0 or end < start or end > total:
+        raise ValueError(
+            f"Invalid FineVideo shard range {spec!r}: need 0 <= START <= END <= {total} (half-open [START, END))"
+        )
+    return list(range(start, end))
+
+
+def _is_safe_finevideo_raw_parquet(path: Path, raw_dir: Path) -> bool:
+    """Safety guard: ONLY exact raw FineVideo train-NNNNN-of-01357.parquet under raw_dir."""
+    try:
+        p = Path(path).resolve()
+        root = Path(raw_dir).resolve()
+        p.relative_to(root)
+    except Exception:
+        return False
+    if not FINEVIDEO_PARQUET_RE.match(p.name):
+        return False
+    if p.parent not in (root, root / "data"):
+        return False
+    return p.is_file()
+
+
+def _list_raw_finevideo_parquets(raw_dir: Path) -> List[Path]:
+    raw_dir = Path(raw_dir)
+    if not raw_dir.exists():
+        return []
+    found: Dict[str, Path] = {}
+    for p in raw_dir.glob("train-*-of-01357.parquet"):
+        if p.is_file() and FINEVIDEO_PARQUET_RE.match(p.name):
+            found[p.name] = p
+    nested = raw_dir / "data"
+    if nested.exists():
+        for p in nested.glob("train-*-of-01357.parquet"):
+            if p.is_file() and FINEVIDEO_PARQUET_RE.match(p.name) and p.name not in found:
+                found[p.name] = p
+    return [found[k] for k in sorted(found)]
+
+
+def _delete_raw_finevideo_parquet(path: Path, raw_dir: Path) -> bool:
+    p = Path(path)
+    if not _is_safe_finevideo_raw_parquet(p, raw_dir):
+        print(f"[produce] WARNING: refusing to delete non-FineVideo raw file {p}", flush=True)
+        return False
+    try:
+        size_bytes = p.stat().st_size
+        os.unlink(p)
+    except FileNotFoundError:
+        return False
+    except Exception as e:
+        print(f"[produce] WARNING: failed to delete raw parquet {p}: {e}", flush=True)
+        return False
+    print(
+        f"[produce] CLEANUP deleted raw parquet {p} (freed {size_bytes / (1024.0 * 1024.0):.1f} MB)",
+        flush=True,
+    )
+    return True
+
+
+def _download_finevideo_parquet(raw_dir: Path, idx: int) -> Path:
+    raw_dir = Path(raw_dir)
+    raw_dir.mkdir(parents=True, exist_ok=True)
+    fname = _finevideo_parquet_filename(idx)
+    flat = raw_dir / fname
+    if flat.exists() and flat.stat().st_size > 0:
+        return flat
+    nested = raw_dir / "data" / fname
+    if nested.exists() and nested.stat().st_size > 0:
+        try:
+            os.replace(nested, flat)
+        except OSError:
+            import shutil
+            shutil.move(str(nested), str(flat))
+        return flat
+    from huggingface_hub import hf_hub_download
+    print(f"[produce] FINVIDEO downloading shard {int(idx):05d} ({fname}) -> {raw_dir}", flush=True)
+    path = Path(
+        hf_hub_download(
+            repo_id=FINEVIDEO_HF_REPO,
+            repo_type="dataset",
+            filename=f"data/{fname}",
+            local_dir=str(raw_dir),
+        )
+    )
+    if not path.exists() or path.stat().st_size <= 0:
+        raise RuntimeError(f"hf_hub_download returned empty/missing file for {fname}: {path}")
+    if path.resolve() != flat.resolve():
+        try:
+            os.replace(path, flat)
+        except OSError:
+            import shutil
+            shutil.move(str(path), str(flat))
+    if not flat.exists() or flat.stat().st_size <= 0:
+        raise RuntimeError(f"failed to stage FineVideo parquet at {flat}")
+    return flat
+
+
+def _iter_finevideo_parquet_tasks(
+    p: Path,
+    n_rows: int,
+    tok,
+    num_ticks: int,
+    windows_per_video: int,
+    completed_fn: Callable[[str], bool],
+    max_clips: int = 0,
+    skip_missing_fn: Optional[Callable[[str, str], None]] = None,
+):
+    try:
+        import pyarrow.parquet as pq
+    except Exception as e:
+        print(f"[produce] WARNING: pyarrow unavailable: {e}", flush=True)
+        return
+    W = max(1, int(windows_per_video))
+    dur_s = num_ticks * 0.5
+    stem = p.stem
+    try:
+        pf = pq.ParquetFile(str(p))
+        if n_rows <= 0:
+            n_rows = int(pf.metadata.num_rows)
+    except Exception as e:
+        print(f"[produce] WARNING: FineVideo shard {p.name} open error: {e}", flush=True)
+        return
+    if n_rows > 0 and W > 0:
+        if all(completed_fn(f"finevideo:{stem}:{r}:{w}") for r in range(n_rows) for w in range(W)):
+            return
+    row_idx = 0
+    emitted = 0
+    try:
+        batches = pf.iter_batches(batch_size=8, columns=["mp4", "json"])
+        for batch in batches:
+            bnames = list(batch.schema.names)
+            if "mp4" not in bnames:
+                if skip_missing_fn is not None:
+                    for r in range(int(batch.num_rows)):
+                        local_idx = row_idx + r
+                        for w in range(W):
+                            skip_missing_fn(f"finevideo:{stem}:{local_idx}:{w}", "missing_mp4_column")
+                row_idx += int(batch.num_rows)
+                continue
+            mp4_col = batch.column(bnames.index("mp4"))
+            json_col = batch.column(bnames.index("json")) if "json" in bnames else None
+            for r in range(batch.num_rows):
+                local_idx = row_idx
+                row_idx += 1
+                ids = [f"finevideo:{stem}:{local_idx}:{w}" for w in range(W)]
+                if all(completed_fn(cid) for cid in ids):
+                    continue
+                try:
+                    raw_mp4 = mp4_col[r].as_py()
+                    raw_json = json_col[r].as_py() if json_col is not None else None
+                except Exception:
+                    if skip_missing_fn is not None:
+                        for cid in ids:
+                            skip_missing_fn(cid, "row_read_error")
+                    continue
+                if not raw_mp4:
+                    if skip_missing_fn is not None:
+                        for cid in ids:
+                            skip_missing_fn(cid, "missing_mp4")
+                    continue
+                if isinstance(raw_mp4, memoryview):
+                    mp4_bytes = raw_mp4.tobytes()
+                elif isinstance(raw_mp4, (bytes, bytearray)):
+                    mp4_bytes = bytes(raw_mp4)
+                else:
+                    try:
+                        mp4_bytes = bytes(raw_mp4)
+                    except Exception:
+                        if skip_missing_fn is not None:
+                            for cid in ids:
+                                skip_missing_fn(cid, "bad_mp4_bytes")
+                        continue
+                meta = _parse_meta_dict(raw_json)
+                duration = _safe_float(meta.get("duration_seconds"), 0.0)
+                if duration <= 0.0:
+                    try:
+                        with live.av.open(io.BytesIO(mp4_bytes)) as c:
+                            duration = float(c.duration / live.av.time_base) if c.duration else float(dur_s)
+                    except Exception:
+                        duration = float(dur_s)
+                max_start = max(0.0, duration - dur_s - 0.05)
+                for w in range(W):
+                    cid = ids[w]
+                    if completed_fn(cid):
+                        continue
+                    frac = ((w + 0.5) / W) if W > 1 else 0.5
+                    start_s = (frac * max_start) if max_start > 0.0 else 0.0
+                    yield {
+                        "clip_id": cid, "source": "finevideo", "dataset": "finevideo",
+                        "kind": "finevideo", "mp4_bytes": mp4_bytes, "meta": meta,
+                        "start_s": float(start_s), "num_ticks": num_ticks,
+                    }
+                    emitted += 1
+                    if max_clips and emitted >= max_clips:
+                        return
+    except Exception as e:
+        print(f"[produce] WARNING: FineVideo shard {p.name} read error: {e}", flush=True)
+        return
+
+
 def iter_finevideo_tasks(
     raw_dir: Path,
     tok,
@@ -474,83 +755,237 @@ def iter_finevideo_tasks(
     if not shards:
         print(f"[produce] WARNING: no FineVideo parquet shards in {raw_dir}", flush=True)
         return
-    try:
-        import pyarrow.parquet as pq
-    except Exception as e:
-        print(f"[produce] WARNING: pyarrow unavailable: {e}", flush=True)
-        return
-    W = max(1, int(windows_per_video))
-    dur_s = num_ticks * 0.5
     emitted = 0
     for s in shards:
         p = Path(s["path"])
-        stem = p.stem
-        n_rows = int(s["n_rows"])
-        if n_rows > 0 and W > 0:
-            if all(completed_fn(f"finevideo:{stem}:{r}:{w}") for r in range(n_rows) for w in range(W)):
-                continue
+        rem = (max_clips - emitted) if max_clips else 0
+        if max_clips and rem <= 0:
+            return
+        for task in _iter_finevideo_parquet_tasks(
+            p, int(s["n_rows"]), tok, num_ticks, windows_per_video,
+            completed_fn, max_clips=rem,
+        ):
+            yield task
+            emitted += 1
+            if max_clips and emitted >= max_clips:
+                return
+
+
+class FineVideoRollingSource:
+    """Rolling FineVideo parquet download -> extract -> verify -> cleanup pipeline."""
+
+    def __init__(
+        self,
+        raw_dir: Path,
+        tok,
+        num_ticks: int,
+        windows_per_video: int,
+        writer: ShardWriter,
+        auto_download: bool = False,
+        shard_range: str = "",
+        prefetch_window: int = 10,
+        delete_raw: bool = False,
+        max_clips: int = 0,
+        download_fn: Optional[Callable[[Path, int], Path]] = None,
+    ):
+        self.raw_dir = Path(raw_dir)
+        self.tok = tok
+        self.num_ticks = int(num_ticks)
+        self.windows_per_video = max(1, int(windows_per_video))
+        self.writer = writer
+        self.auto_download = bool(auto_download)
+        self.selected = _parse_finevideo_shard_range(shard_range)
+        self._selected_names = {_finevideo_parquet_filename(i) for i in self.selected}
+        self.prefetch_window = max(1, int(prefetch_window))
+        self.delete_raw = bool(delete_raw)
+        self.max_clips = int(max_clips)
+        self._emitted = 0
+        self._download_fn = download_fn or _download_finevideo_parquet
+        self._skip_missing = self._make_skip_missing()
+        self._cleanup_completed_leftovers()
+        self._reconcile_existing()
+
+    def _make_skip_missing(self):
+        def _skip(cid: str, reason: str = ""):
+            self.writer.mark_skipped(cid, reason)
+        return _skip
+
+    def _cleanup_completed_leftovers(self):
+        if not self.delete_raw:
+            return
+        by_name = {p.name: p for p in _list_raw_finevideo_parquets(self.raw_dir)}
+        for name in sorted(self.writer.completed_parquets):
+            p = by_name.get(name)
+            if p is not None:
+                _delete_raw_finevideo_parquet(p, self.raw_dir)
+
+    def _reconcile_existing(self):
+        """Mark/clean raw FineVideo parquets whose clips are already fully committed."""
+        if not self.raw_dir.exists():
+            return
         try:
-            pf = pq.ParquetFile(str(p))
+            import pyarrow.parquet as pq
         except Exception:
-            continue
-        row_idx = 0
-        try:
-            batches = pf.iter_batches(batch_size=8, columns=["mp4", "json"])
-            for batch in batches:
-                bnames = list(batch.schema.names)
-                if "mp4" not in bnames:
-                    row_idx += int(batch.num_rows)
+            return
+        W = self.windows_per_video
+        for p in _list_raw_finevideo_parquets(self.raw_dir):
+            name = p.name
+            if self.writer.is_parquet_completed(name):
+                continue
+            try:
+                pf = pq.ParquetFile(str(p))
+                n_rows = int(pf.metadata.num_rows)
+                del pf
+            except Exception:
+                continue
+            if n_rows <= 0:
+                continue
+            stem = p.stem
+            expected = [f"finevideo:{stem}:{r}:{w}" for r in range(n_rows) for w in range(W)]
+            if self.writer.verify_clips_committed(expected):
+                try:
+                    self.writer.mark_parquet_completed(name)
+                except Exception as e:
+                    print(f"[produce] WARNING: failed to record completed_parquets {name}: {e}", flush=True)
                     continue
-                mp4_col = batch.column(bnames.index("mp4"))
-                json_col = batch.column(bnames.index("json")) if "json" in bnames else None
-                for r in range(batch.num_rows):
-                    local_idx = row_idx
-                    row_idx += 1
-                    ids = [f"finevideo:{stem}:{local_idx}:{w}" for w in range(W)]
-                    if all(completed_fn(cid) for cid in ids):
-                        continue
+                print(f"[produce] PARQUET already fully committed in index: {name}", flush=True)
+                if self.delete_raw:
+                    _delete_raw_finevideo_parquet(p, self.raw_dir)
+
+    def _raw_count(self) -> int:
+        # Count raw parquet shards managed by the selected rolling range; existing
+        # out-of-range Wave-1 files are handled separately by _cleanup/_reconcile.
+        return sum(
+            1 for p in _list_raw_finevideo_parquets(self.raw_dir)
+            if p.name in self._selected_names
+        )
+
+    def _maintain_prefetch(self, start_pos: int):
+        if not self.auto_download:
+            return
+        N = self.prefetch_window
+        ahead = 0
+        for pos in range(start_pos, len(self.selected)):
+            idx = self.selected[pos]
+            name = _finevideo_parquet_filename(idx)
+            if self.writer.is_parquet_completed(name):
+                continue
+            flat = self.raw_dir / name
+            nested = self.raw_dir / "data" / name
+            if (flat.exists() and flat.stat().st_size > 0) or (nested.exists() and nested.stat().st_size > 0):
+                ahead += 1
+            else:
+                if self.delete_raw:
+                    if self._raw_count() >= N:
+                        break
+                else:
+                    if ahead >= N:
+                        break
+                try:
+                    self._download_fn(self.raw_dir, idx)
+                except Exception as e:
+                    print(f"[produce] WARNING: FineVideo shard {idx:05d} download failed: {e}", flush=True)
+                    break
+                if nested.exists() and not flat.exists():
                     try:
-                        raw_mp4 = mp4_col[r].as_py()
-                        raw_json = json_col[r].as_py() if json_col is not None else None
-                    except Exception:
-                        continue
-                    if not raw_mp4:
-                        continue
-                    if isinstance(raw_mp4, memoryview):
-                        mp4_bytes = raw_mp4.tobytes()
-                    elif isinstance(raw_mp4, (bytes, bytearray)):
-                        mp4_bytes = bytes(raw_mp4)
-                    else:
-                        try:
-                            mp4_bytes = bytes(raw_mp4)
-                        except Exception:
-                            continue
-                    meta = _parse_meta_dict(raw_json)
-                    duration = _safe_float(meta.get("duration_seconds"), 0.0)
-                    if duration <= 0.0:
-                        try:
-                            with live.av.open(io.BytesIO(mp4_bytes)) as c:
-                                duration = float(c.duration / live.av.time_base) if c.duration else float(dur_s)
-                        except Exception:
-                            duration = float(dur_s)
-                    max_start = max(0.0, duration - dur_s - 0.05)
-                    for w in range(W):
-                        cid = ids[w]
-                        if completed_fn(cid):
-                            continue
-                        frac = ((w + 0.5) / W) if W > 1 else 0.5
-                        start_s = (frac * max_start) if max_start > 0.0 else 0.0
-                        yield {
-                            "clip_id": cid, "source": "finevideo", "dataset": "finevideo",
-                            "kind": "finevideo", "mp4_bytes": mp4_bytes, "meta": meta,
-                            "start_s": float(start_s), "num_ticks": num_ticks,
-                        }
-                        emitted += 1
-                        if max_clips and emitted >= max_clips:
-                            return
+                        os.replace(nested, flat)
+                    except OSError:
+                        pass
+                if not flat.exists() or flat.stat().st_size <= 0:
+                    print(f"[produce] WARNING: FineVideo shard {idx:05d} missing after download", flush=True)
+                    break
+                ahead += 1
+            if ahead >= N:
+                break
+
+    def finalize_parquet(self, event: dict) -> bool:
+        p = Path(event["path"])
+        name = p.name
+        expected = event.get("expected_ids", [])
+        if not self.writer.verify_clips_committed(expected):
+            print(
+                f"[produce] WARNING: FineVideo parquet {name} not fully committed "
+                f"(shards/index check failed); keeping raw file",
+                flush=True,
+            )
+            return False
+        try:
+            self.writer.mark_parquet_completed(name)
         except Exception as e:
-            print(f"[produce] WARNING: FineVideo shard {p.name} read error: {e}", flush=True)
-            continue
+            print(f"[produce] WARNING: failed to record completed_parquets {name}: {e}", flush=True)
+            return False
+        print(f"[produce] PARQUET completed {name} -> {self.writer.index_path}", flush=True)
+        if self.delete_raw:
+            _delete_raw_finevideo_parquet(p, self.raw_dir)
+        return True
+
+    def iter_tasks(self):
+        self._maintain_prefetch(0)
+        for pos, idx in enumerate(self.selected):
+            if self.max_clips and self._emitted >= self.max_clips:
+                return
+            name = _finevideo_parquet_filename(idx)
+            if self.writer.is_parquet_completed(name):
+                continue
+            flat = self.raw_dir / name
+            nested = self.raw_dir / "data" / name
+            p: Optional[Path] = None
+            if flat.exists() and flat.stat().st_size > 0:
+                p = flat
+            elif nested.exists() and nested.stat().st_size > 0:
+                try:
+                    os.replace(nested, flat)
+                    p = flat
+                except OSError:
+                    p = nested
+            if p is None:
+                if self.auto_download:
+                    self._maintain_prefetch(pos)
+                    if flat.exists() and flat.stat().st_size > 0:
+                        p = flat
+                    else:
+                        print(
+                            f"[produce] WARNING: cannot acquire FineVideo shard {idx:05d} "
+                            f"(prefetch budget={self.prefetch_window}, raw_on_disk={self._raw_count()}); stopping FineVideo",
+                            flush=True,
+                        )
+                        return
+                else:
+                    continue
+            if self.writer.is_parquet_completed(name):
+                if self.delete_raw:
+                    _delete_raw_finevideo_parquet(p, self.raw_dir)
+                continue
+            try:
+                import pyarrow.parquet as pq
+                pf = pq.ParquetFile(str(p))
+                n_rows = int(pf.metadata.num_rows)
+                del pf
+            except Exception as e:
+                print(f"[produce] WARNING: FineVideo shard {name} unreadable: {e}", flush=True)
+                continue
+            W = self.windows_per_video
+            stem = p.stem
+            expected = [f"finevideo:{stem}:{r}:{w}" for r in range(n_rows) for w in range(W)]
+            rem = (self.max_clips - self._emitted) if self.max_clips else 0
+            for task in _iter_finevideo_parquet_tasks(
+                p, n_rows, self.tok, self.num_ticks, W,
+                self.writer.is_done, max_clips=rem,
+                skip_missing_fn=self._skip_missing,
+            ):
+                yield task
+                self._emitted += 1
+                if self.max_clips and self._emitted >= self.max_clips:
+                    return
+            yield {
+                "_event": "finevideo_parquet_done",
+                "path": str(p),
+                "name": name,
+                "stem": stem,
+                "shard_index": idx,
+                "expected_ids": expected,
+            }
+            self._maintain_prefetch(pos + 1)
 
 
 def _decode_finevideo(task: dict, tok, num_ticks: int) -> Optional[dict]:
@@ -867,6 +1302,25 @@ def _run_turn(st: dict, n_budget: int, tok, encoder: FeatureEncoder, stats: Stat
         except StopIteration:
             st["exhausted"] = True
             break
+        if task.get("_event") == "finevideo_parquet_done":
+            # Drain pending decoded clips + flush writer so every clip from this
+            # parquet is atomically published before we verify & delete raw.
+            if buffer:
+                _encode_and_add(buffer, writer, encoder, stats, device)
+                buffer.clear()
+            entry = writer.flush()
+            if entry is not None:
+                _log_shard(writer.dataset, entry, stats, device)
+            finalizer = st.get("finalize_parquet")
+            ok = True
+            if finalizer is not None:
+                try:
+                    ok = bool(finalizer(task))
+                except Exception as e:
+                    ok = False
+                    print(f"[produce] WARNING: FineVideo finalize failed for {task.get('name')}: {e}", flush=True)
+            task["_finalized_ok"] = ok
+            continue
         if writer.is_done(task["clip_id"]):
             continue
         if args.max_clips_per_dataset and st["attempted"] >= args.max_clips_per_dataset:
@@ -990,12 +1444,34 @@ def main():
         else:
             per = int(args.clips_per_shard_va if ds in ("finevideo", "realtalk") else args.clips_per_shard_audio)
         writer = ShardWriter(cache_dir, ds, per)
+        extra_state: dict = {}
         if ds == "finevideo":
-            gen = iter_finevideo_tasks(
-                Path(args.finevideo_dir), tok, args.num_ticks,
-                args.finevideo_windows_per_video, writer.is_done,
-                max_clips=args.max_clips_per_dataset,
-            )
+            if args.finevideo_auto_download or args.delete_raw_after_extract or args.finevideo_shard_range:
+                rolling = FineVideoRollingSource(
+                    Path(args.finevideo_dir), tok, args.num_ticks,
+                    args.finevideo_windows_per_video, writer,
+                    auto_download=args.finevideo_auto_download,
+                    shard_range=args.finevideo_shard_range,
+                    prefetch_window=args.finevideo_prefetch_window,
+                    delete_raw=args.delete_raw_after_extract,
+                    max_clips=args.max_clips_per_dataset,
+                )
+                gen = rolling.iter_tasks()
+                extra_state["finalize_parquet"] = rolling.finalize_parquet
+                print(
+                    f"[produce] FineVideo rolling pipeline: auto_download={args.finevideo_auto_download} "
+                    f"shard_range={args.finevideo_shard_range or '0:1357'} "
+                    f"prefetch_window={args.finevideo_prefetch_window} "
+                    f"delete_raw_after_extract={args.delete_raw_after_extract} "
+                    f"completed_parquets={len(writer.completed_parquets)}",
+                    flush=True,
+                )
+            else:
+                gen = iter_finevideo_tasks(
+                    Path(args.finevideo_dir), tok, args.num_ticks,
+                    args.finevideo_windows_per_video, writer.is_done,
+                    max_clips=args.max_clips_per_dataset,
+                )
             encode_batch = args.encode_batch_va
         elif ds == "realtalk":
             gen = iter_realtalk_tasks(
@@ -1021,6 +1497,7 @@ def main():
         states.append({
             "name": ds, "writer": writer, "gen": gen, "exhausted": False,
             "attempted": 0, "encode_batch": max(1, int(encode_batch)), "chunk": chunk,
+            **extra_state,
         })
         print(
             f"[produce] queued dataset={ds} clips_per_shard={per} chunk={chunk} "
