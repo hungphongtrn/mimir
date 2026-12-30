@@ -264,6 +264,7 @@ def main():
     ap.add_argument("--lr", type=float, default=5e-5)
     ap.add_argument("--eval-every", type=int, default=200)
     ap.add_argument("--out-json", required=True)
+    ap.add_argument("--init-v12-ckpt", default="")
     ap.add_argument("--wandb-name", default="")
     args = ap.parse_args()
 
@@ -301,6 +302,18 @@ def main():
         print(f"[LIVE WAVLM {args.mode}] train={len(train_indices)} (0 overlap) | StressTest={len(st_eval)} | StressPresso={len(sp_eval)} | world={world_size}", flush=True)
 
     model = LiveWavLMSmolLM(args.llm, args.mode, device).to(device)
+    if args.init_v12_ckpt:
+        ck = torch.load(args.init_v12_ckpt, map_location="cpu", weights_only=False)
+        st = ck.get("state", ck)
+        remapped = {}
+        for k, v in st.items():
+            if k.startswith("llm.") or k.startswith("audio_proj."):
+                remapped[k] = v
+            elif k.startswith("audio_conv.") and args.mode == "25hz":
+                remapped[k.replace("audio_conv.", "conv.", 1)] = v
+        miss, unexp = model.load_state_dict(remapped, strict=False)
+        if is_main:
+            print(f"[INIT V12 CKPT] Loaded {len(remapped)} tensors from {args.init_v12_ckpt} (step={ck.get('step','?')}) | missing_nonfrozen={[m for m in miss if not m.startswith('wavlm.')]}", flush=True)
     if world_size > 1:
         for p in model.parameters():
             if p.requires_grad:
