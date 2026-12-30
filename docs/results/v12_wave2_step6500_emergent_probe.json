@@ -1,0 +1,912 @@
+{
+  "meta": {
+    "ckpt": "checkpoints/v12_smollm2_360m_wave2_real_cache/step_06500_best.pt",
+    "ckpt_step": 6500,
+    "shard": "data/v12_val_probe/realtalk_val_shard_0000.pt",
+    "n_shard_clips": 96,
+    "n_eval_clips": 96,
+    "n_videos": 8,
+    "batch_size": 8,
+    "precision": "fp32",
+    "max_seq_len": 768,
+    "v_cut_cos_thresh": 0.5,
+    "v_flow_huber_beta": 1.0,
+    "flow_samples": 8,
+    "flow_seed": 12345,
+    "eot_id": 0,
+    "layers": [
+      0,
+      8,
+      16,
+      24,
+      31
+    ]
+  },
+  "parity_check": {
+    "resampler_max_abs_diff": 3.859400749206543e-06,
+    "our_lm_loss": 2.2621700205701463,
+    "reference_model_forward_batch_lm_loss": 2.2621700763702393,
+    "lm_abs_diff": 5.580009299066546e-08,
+    "reference_l_v": 0.29093530774116516,
+    "reference_l_a": 0.6773489713668823
+  },
+  "probe1_causal_joint_AV_killtest": {
+    "n_clips": 96,
+    "n_videos": 8,
+    "conditions": {
+      "matched_AV": {
+        "ppl": 6.2788,
+        "lm_loss": 1.83717,
+        "total_tokens": 4942,
+        "mean_per_clip_nll": 1.80819,
+        "a_flow": 0.68841,
+        "a_flow_valid_slots": 21888,
+        "v_flow": 0.34595,
+        "v_flow_valid_slots": 29072
+      },
+      "time_shifted_vision_plus4ticks": {
+        "ppl": 6.305,
+        "lm_loss": 1.84134,
+        "total_tokens": 4942,
+        "mean_per_clip_nll": 1.81088,
+        "a_flow": 0.6884,
+        "a_flow_valid_slots": 21888,
+        "v_flow": 0.36628,
+        "v_flow_valid_slots": 29024
+      },
+      "swapped_vision": {
+        "ppl": 6.4151,
+        "lm_loss": 1.85866,
+        "total_tokens": 4942,
+        "mean_per_clip_nll": 1.82903,
+        "a_flow": 0.68847,
+        "a_flow_valid_slots": 21888,
+        "v_flow": 0.34613,
+        "v_flow_valid_slots": 29072
+      },
+      "swapped_audio": {
+        "ppl": 19.1381,
+        "lm_loss": 2.95168,
+        "total_tokens": 4942,
+        "mean_per_clip_nll": 2.91403,
+        "a_flow": 0.68885,
+        "a_flow_valid_slots": 21888,
+        "v_flow": 0.3461,
+        "v_flow_valid_slots": 29072
+      },
+      "blind_A_only": {
+        "ppl": 6.3971,
+        "lm_loss": 1.85585,
+        "total_tokens": 4942,
+        "mean_per_clip_nll": 1.82816,
+        "a_flow": 0.68809,
+        "a_flow_valid_slots": 21888,
+        "v_flow": null,
+        "v_flow_valid_slots": 0
+      },
+      "deaf_V_only": {
+        "ppl": 10.5393,
+        "lm_loss": 2.35511,
+        "total_tokens": 4942,
+        "mean_per_clip_nll": 2.31541,
+        "a_flow": null,
+        "a_flow_valid_slots": 0,
+        "v_flow": 0.34591,
+        "v_flow_valid_slots": 29072
+      }
+    }
+  },
+  "probe2_cross_modal_flow_synergy": {
+    "a_flow_question_does_matched_vision_lower_a_flow": {
+      "full_AV_a_flow": 0.688411,
+      "blind_A_only_a_flow": 0.688092,
+      "swapped_vision_a_flow": 0.688472,
+      "full_vs_blind": {
+        "mean_diff_full_minus_comparator": 0.000319,
+        "paired_se": 6.9e-05,
+        "n_clips_full_lower": 31,
+        "n_clips_full_higher": 65,
+        "n_clips_tied": 0
+      },
+      "full_vs_swapped_vision": {
+        "mean_diff_full_minus_comparator": -6.2e-05,
+        "paired_se": 6.3e-05,
+        "n_clips_full_lower": 51,
+        "n_clips_full_higher": 45,
+        "n_clips_tied": 0
+      },
+      "swapped_vision_vs_blind": {
+        "mean_diff_full_minus_comparator": 0.000381,
+        "paired_se": 7.4e-05,
+        "n_clips_full_lower": 33,
+        "n_clips_full_higher": 63,
+        "n_clips_tied": 0
+      },
+      "matched_vision_lowers_a_flow_vs_blind": false,
+      "matched_vision_lowers_a_flow_vs_swapped_vision": true,
+      "vision_synergy_on_audio_flow": false
+    },
+    "v_flow_question_does_matched_audio_lower_v_flow": {
+      "full_AV_v_flow": 0.345834,
+      "deaf_V_only_v_flow": 0.345797,
+      "swapped_audio_v_flow": 0.345986,
+      "full_vs_deaf": {
+        "mean_diff_full_minus_comparator": 3.7e-05,
+        "paired_se": 2.9e-05,
+        "n_clips_full_lower": 38,
+        "n_clips_full_higher": 58,
+        "n_clips_tied": 0
+      },
+      "full_vs_swapped_audio": {
+        "mean_diff_full_minus_comparator": -0.000151,
+        "paired_se": 3.7e-05,
+        "n_clips_full_lower": 62,
+        "n_clips_full_higher": 34,
+        "n_clips_tied": 0
+      },
+      "swapped_audio_vs_deaf": {
+        "mean_diff_full_minus_comparator": 0.000188,
+        "paired_se": 2.4e-05,
+        "n_clips_full_lower": 18,
+        "n_clips_full_higher": 78,
+        "n_clips_tied": 0
+      },
+      "matched_audio_lowers_v_flow_vs_deaf": false,
+      "matched_audio_lowers_v_flow_vs_swapped_audio": true,
+      "audio_synergy_on_vision_flow": false
+    }
+  },
+  "probe3_foveal_resampler_audit": {
+    "xattn1": {
+      "n_frames": 1920,
+      "n_queries": 16,
+      "n_patches": 256,
+      "note": "Attention weights are averaged over the 8 attention heads.",
+      "a_mean_normalized_entropy": {
+        "pooled_mean": 0.460791,
+        "pooled_std": 0.057112,
+        "per_query_mean": [
+          0.401486,
+          0.46414,
+          0.411091,
+          0.393155,
+          0.458051,
+          0.474208,
+          0.539512,
+          0.432445,
+          0.509263,
+          0.496435,
+          0.527379,
+          0.464868,
+          0.479922,
+          0.394902,
+          0.475473,
+          0.450321
+        ],
+        "per_query_std": [
+          0.036986,
+          0.036522,
+          0.027828,
+          0.033336,
+          0.039293,
+          0.032255,
+          0.040692,
+          0.029802,
+          0.040977,
+          0.042964,
+          0.041301,
+          0.037156,
+          0.036098,
+          0.027946,
+          0.040518,
+          0.035657
+        ],
+        "min_query_mean": 0.393155,
+        "max_query_mean": 0.539512,
+        "interpretation": "0=one-patch focus, 1=uniform average-pool collapse"
+      },
+      "b_top10pct_mass": {
+        "k_patches": 26,
+        "uniform_baseline": 0.101562,
+        "pooled_mean": 0.98639,
+        "pooled_std": 0.023438,
+        "per_query_mean": [
+          0.999529,
+          0.992672,
+          0.999795,
+          0.999942,
+          0.994584,
+          0.991433,
+          0.949767,
+          0.998319,
+          0.97163,
+          0.974204,
+          0.950407,
+          0.991664,
+          0.98358,
+          0.999956,
+          0.9894,
+          0.995352
+        ],
+        "per_query_std": [
+          0.00301,
+          0.013929,
+          0.000728,
+          0.0,
+          0.010732,
+          0.015073,
+          0.033297,
+          0.003486,
+          0.025752,
+          0.02469,
+          0.028276,
+          0.014182,
+          0.016964,
+          7.8e-05,
+          0.018006,
+          0.010737
+        ]
+      },
+      "c_query_diversity": {
+        "per_frame_pairwise_attn_map_cosine_mean": 0.31424,
+        "per_frame_pairwise_attn_map_cosine_std": 0.040063,
+        "time_averaged_pairwise_attn_map_cosine_mean": 0.624578,
+        "time_averaged_pairwise_attn_map_cosine_min": 0.182344,
+        "time_averaged_pairwise_attn_map_cosine_max": 0.965263,
+        "centroid_row_per_query": [
+          7.103,
+          6.854,
+          6.549,
+          7.646,
+          8.156,
+          7.672,
+          6.398,
+          7.864,
+          7.217,
+          7.631,
+          6.165,
+          6.839,
+          6.792,
+          6.59,
+          7.267,
+          6.934
+        ],
+        "centroid_col_per_query": [
+          4.736,
+          10.389,
+          8.352,
+          5.899,
+          8.695,
+          8.295,
+          10.438,
+          6.759,
+          10.202,
+          10.994,
+          10.805,
+          10.545,
+          9.954,
+          7.109,
+          10.207,
+          11.184
+        ],
+        "centroid_std_across_queries_row": 0.5493,
+        "centroid_std_across_queries_col": 1.9297,
+        "mean_pairwise_centroid_distance_grid": 2.4486,
+        "max_pairwise_centroid_distance_grid": 6.4495,
+        "mean_per_query_spatial_std_row": 4.9473,
+        "mean_per_query_spatial_std_col": 4.3984
+      },
+      "d_center_face_region": {
+        "region_rows": "3..12",
+        "region_cols": "4..11",
+        "region_patches": 80,
+        "uniform_baseline_mass": 0.3125,
+        "pooled_mean_center_mass": 0.210322,
+        "pooled_std_center_mass": 0.144376,
+        "per_query_mean_center_mass": [
+          0.289165,
+          0.177516,
+          0.26466,
+          0.329393,
+          0.188699,
+          0.213638,
+          0.198911,
+          0.236647,
+          0.166845,
+          0.144837,
+          0.196569,
+          0.163946,
+          0.183242,
+          0.271248,
+          0.183672,
+          0.156156
+        ],
+        "enrichment_vs_uniform": 0.673,
+        "mean_border_mass": 0.789678,
+        "center_to_border_ratio": 0.2663,
+        "queries_above_uniform_fraction": 0.0625
+      }
+    },
+    "xattn2": {
+      "n_frames": 1920,
+      "n_queries": 16,
+      "n_patches": 256,
+      "note": "Attention weights are averaged over the 8 attention heads.",
+      "a_mean_normalized_entropy": {
+        "pooled_mean": 0.516006,
+        "pooled_std": 0.061654,
+        "per_query_mean": [
+          0.591502,
+          0.485072,
+          0.555574,
+          0.572943,
+          0.483328,
+          0.544303,
+          0.485512,
+          0.604347,
+          0.48458,
+          0.485299,
+          0.48522,
+          0.484954,
+          0.484459,
+          0.539369,
+          0.485246,
+          0.484382
+        ],
+        "per_query_std": [
+          0.05353,
+          0.033958,
+          0.047607,
+          0.056732,
+          0.034118,
+          0.044708,
+          0.033795,
+          0.084546,
+          0.033813,
+          0.037597,
+          0.034555,
+          0.034347,
+          0.033596,
+          0.045921,
+          0.034076,
+          0.033735
+        ],
+        "min_query_mean": 0.483328,
+        "max_query_mean": 0.604347,
+        "interpretation": "0=one-patch focus, 1=uniform average-pool collapse"
+      },
+      "b_top10pct_mass": {
+        "k_patches": 26,
+        "uniform_baseline": 0.101562,
+        "pooled_mean": 0.964091,
+        "pooled_std": 0.053385,
+        "per_query_mean": [
+          0.903445,
+          0.987187,
+          0.941356,
+          0.922526,
+          0.987762,
+          0.951001,
+          0.987026,
+          0.879921,
+          0.987386,
+          0.9863,
+          0.986951,
+          0.987121,
+          0.987484,
+          0.955417,
+          0.987085,
+          0.987492
+        ],
+        "per_query_std": [
+          0.063368,
+          0.013944,
+          0.046965,
+          0.061042,
+          0.014023,
+          0.0422,
+          0.013458,
+          0.106776,
+          0.013441,
+          0.024194,
+          0.015659,
+          0.014909,
+          0.01314,
+          0.039031,
+          0.014211,
+          0.013448
+        ]
+      },
+      "c_query_diversity": {
+        "per_frame_pairwise_attn_map_cosine_mean": 0.508225,
+        "per_frame_pairwise_attn_map_cosine_std": 0.028966,
+        "time_averaged_pairwise_attn_map_cosine_mean": 0.809307,
+        "time_averaged_pairwise_attn_map_cosine_min": 0.605423,
+        "time_averaged_pairwise_attn_map_cosine_max": 0.999999,
+        "centroid_row_per_query": [
+          7.414,
+          7.046,
+          7.46,
+          7.394,
+          7.051,
+          7.454,
+          7.046,
+          7.485,
+          7.048,
+          7.046,
+          7.049,
+          7.047,
+          7.048,
+          7.461,
+          7.044,
+          7.048
+        ],
+        "centroid_col_per_query": [
+          6.466,
+          8.017,
+          6.347,
+          6.425,
+          8.016,
+          6.395,
+          8.017,
+          6.455,
+          8.016,
+          8.016,
+          8.013,
+          8.017,
+          8.017,
+          6.395,
+          8.018,
+          8.016
+        ],
+        "centroid_std_across_queries_row": 0.1933,
+        "centroid_std_across_queries_col": 0.7763,
+        "mean_pairwise_centroid_distance_grid": 0.836,
+        "max_pairwise_centroid_distance_grid": 1.722,
+        "mean_per_query_spatial_std_row": 4.6383,
+        "mean_per_query_spatial_std_col": 5.0902
+      },
+      "d_center_face_region": {
+        "region_rows": "3..12",
+        "region_cols": "4..11",
+        "region_patches": 80,
+        "uniform_baseline_mass": 0.3125,
+        "pooled_mean_center_mass": 0.232608,
+        "pooled_std_center_mass": 0.118555,
+        "per_query_mean_center_mass": [
+          0.269725,
+          0.211752,
+          0.263421,
+          0.267901,
+          0.211674,
+          0.262671,
+          0.211882,
+          0.26829,
+          0.211859,
+          0.211694,
+          0.211953,
+          0.211675,
+          0.211964,
+          0.271708,
+          0.211741,
+          0.211814
+        ],
+        "enrichment_vs_uniform": 0.7443,
+        "mean_border_mass": 0.767392,
+        "center_to_border_ratio": 0.3031,
+        "queries_above_uniform_fraction": 0.0
+      }
+    },
+    "center_face_region_definition": "16x16 patch grid, rows 3..12 inclusive and cols 4..11 inclusive (80/256=31.25% of patches)."
+  },
+  "probe4_layer_entanglement": {
+    "layers": [
+      0,
+      8,
+      16,
+      24,
+      31
+    ],
+    "n_clips": 96,
+    "layer_cosines": {
+      "0": {
+        "V_A": {
+          "matched_AV_mean": 0.644496,
+          "swapped_vision_mean": 0.643854,
+          "delta_matched_minus_swapped": 0.000642,
+          "paired_se": 0.001576,
+          "n_clips_matched_more_entangled": 48
+        },
+        "V_W": {
+          "matched_AV_mean": 0.833001,
+          "swapped_vision_mean": 0.832803,
+          "delta_matched_minus_swapped": 0.000197,
+          "paired_se": 0.002,
+          "n_clips_matched_more_entangled": 51
+        }
+      },
+      "8": {
+        "V_A": {
+          "matched_AV_mean": 0.77482,
+          "swapped_vision_mean": 0.774521,
+          "delta_matched_minus_swapped": 0.000299,
+          "paired_se": 0.000819,
+          "n_clips_matched_more_entangled": 53
+        },
+        "V_W": {
+          "matched_AV_mean": 0.785922,
+          "swapped_vision_mean": 0.785568,
+          "delta_matched_minus_swapped": 0.000354,
+          "paired_se": 0.001047,
+          "n_clips_matched_more_entangled": 52
+        }
+      },
+      "16": {
+        "V_A": {
+          "matched_AV_mean": 0.780283,
+          "swapped_vision_mean": 0.77997,
+          "delta_matched_minus_swapped": 0.000314,
+          "paired_se": 0.000792,
+          "n_clips_matched_more_entangled": 54
+        },
+        "V_W": {
+          "matched_AV_mean": 0.724757,
+          "swapped_vision_mean": 0.724626,
+          "delta_matched_minus_swapped": 0.00013,
+          "paired_se": 0.00141,
+          "n_clips_matched_more_entangled": 43
+        }
+      },
+      "24": {
+        "V_A": {
+          "matched_AV_mean": 0.730012,
+          "swapped_vision_mean": 0.72915,
+          "delta_matched_minus_swapped": 0.000861,
+          "paired_se": 0.000917,
+          "n_clips_matched_more_entangled": 61
+        },
+        "V_W": {
+          "matched_AV_mean": 0.724472,
+          "swapped_vision_mean": 0.723727,
+          "delta_matched_minus_swapped": 0.000745,
+          "paired_se": 0.001106,
+          "n_clips_matched_more_entangled": 51
+        }
+      },
+      "31": {
+        "V_A": {
+          "matched_AV_mean": 0.894774,
+          "swapped_vision_mean": 0.895312,
+          "delta_matched_minus_swapped": -0.000539,
+          "paired_se": 0.000874,
+          "n_clips_matched_more_entangled": 43
+        },
+        "V_W": {
+          "matched_AV_mean": 0.731608,
+          "swapped_vision_mean": 0.73236,
+          "delta_matched_minus_swapped": -0.000753,
+          "paired_se": 0.00254,
+          "n_clips_matched_more_entangled": 44
+        }
+      }
+    }
+  },
+  "probe5_word_level_wins": {
+    "n_words": 2409,
+    "n_words_full_better": 1213,
+    "n_words_full_worse": 1196,
+    "mean_word_delta_full_minus_blind": 0.02748,
+    "sum_word_delta_full_minus_blind": 66.19611,
+    "eot": {
+      "n": 1920,
+      "mean_delta_full_minus_blind": 0.0136,
+      "sum_delta_full_minus_blind": 26.10856
+    },
+    "top15_full_beats_blind": [
+      {
+        "clip_idx": 78,
+        "clip_id": "realtalk_val:bk8P0oWAX8E:w06",
+        "video_id": "bk8P0oWAX8E",
+        "tick": 1,
+        "word": "question.",
+        "context_snippet": "question. And",
+        "n_tokens": 2,
+        "matched_logprob": -4.3534,
+        "blind_logprob": -8.02946,
+        "delta_full_minus_blind": 3.67606
+      },
+      {
+        "clip_idx": 90,
+        "clip_id": "realtalk_val:ffrAC4YpcEo:w06",
+        "video_id": "ffrAC4YpcEo",
+        "tick": 5,
+        "word": "it.",
+        "context_snippet": "it. Some",
+        "n_tokens": 2,
+        "matched_logprob": -3.85471,
+        "blind_logprob": -7.12609,
+        "delta_full_minus_blind": 3.27139
+      },
+      {
+        "clip_idx": 6,
+        "clip_id": "realtalk_val:2bDX4Uzy8Wc:w06",
+        "video_id": "2bDX4Uzy8Wc",
+        "tick": 16,
+        "word": "advice",
+        "context_snippet": "advice",
+        "n_tokens": 1,
+        "matched_logprob": -7.63996,
+        "blind_logprob": -10.79753,
+        "delta_full_minus_blind": 3.15757
+      },
+      {
+        "clip_idx": 32,
+        "clip_id": "realtalk_val:3t8JGblR__0:w08",
+        "video_id": "3t8JGblR__0",
+        "tick": 18,
+        "word": "know,",
+        "context_snippet": "know, and",
+        "n_tokens": 2,
+        "matched_logprob": -6.95619,
+        "blind_logprob": -9.99402,
+        "delta_full_minus_blind": 3.03783
+      },
+      {
+        "clip_idx": 93,
+        "clip_id": "realtalk_val:ffrAC4YpcEo:w09",
+        "video_id": "ffrAC4YpcEo",
+        "tick": 19,
+        "word": "Hate",
+        "context_snippet": "Hate is",
+        "n_tokens": 2,
+        "matched_logprob": -7.28922,
+        "blind_logprob": -10.09011,
+        "delta_full_minus_blind": 2.80088
+      },
+      {
+        "clip_idx": 76,
+        "clip_id": "realtalk_val:bk8P0oWAX8E:w04",
+        "video_id": "bk8P0oWAX8E",
+        "tick": 6,
+        "word": "and",
+        "context_snippet": "and",
+        "n_tokens": 1,
+        "matched_logprob": -6.26034,
+        "blind_logprob": -9.05318,
+        "delta_full_minus_blind": 2.79284
+      },
+      {
+        "clip_idx": 16,
+        "clip_id": "realtalk_val:2voGGZvKOZ8:w04",
+        "video_id": "2voGGZvKOZ8",
+        "tick": 15,
+        "word": "ex,",
+        "context_snippet": "ex, would",
+        "n_tokens": 2,
+        "matched_logprob": -7.27338,
+        "blind_logprob": -9.94613,
+        "delta_full_minus_blind": 2.67275
+      },
+      {
+        "clip_idx": 26,
+        "clip_id": "realtalk_val:3t8JGblR__0:w02",
+        "video_id": "3t8JGblR__0",
+        "tick": 0,
+        "word": "pandemic?",
+        "context_snippet": "of this pandemic?",
+        "n_tokens": 2,
+        "matched_logprob": -10.12468,
+        "blind_logprob": -12.75013,
+        "delta_full_minus_blind": 2.62544
+      },
+      {
+        "clip_idx": 94,
+        "clip_id": "realtalk_val:ffrAC4YpcEo:w10",
+        "video_id": "ffrAC4YpcEo",
+        "tick": 0,
+        "word": "whatever",
+        "context_snippet": "family or whatever it",
+        "n_tokens": 1,
+        "matched_logprob": -5.90927,
+        "blind_logprob": -8.46239,
+        "delta_full_minus_blind": 2.55312
+      },
+      {
+        "clip_idx": 6,
+        "clip_id": "realtalk_val:2bDX4Uzy8Wc:w06",
+        "video_id": "2bDX4Uzy8Wc",
+        "tick": 15,
+        "word": "what",
+        "context_snippet": "what",
+        "n_tokens": 1,
+        "matched_logprob": -0.16632,
+        "blind_logprob": -2.60195,
+        "delta_full_minus_blind": 2.43563
+      },
+      {
+        "clip_idx": 9,
+        "clip_id": "realtalk_val:2bDX4Uzy8Wc:w09",
+        "video_id": "2bDX4Uzy8Wc",
+        "tick": 0,
+        "word": "That's",
+        "context_snippet": "That's very inspirational,",
+        "n_tokens": 2,
+        "matched_logprob": -9.49504,
+        "blind_logprob": -11.91315,
+        "delta_full_minus_blind": 2.41811
+      },
+      {
+        "clip_idx": 40,
+        "clip_id": "realtalk_val:5M9kx6mrXrA:w04",
+        "video_id": "5M9kx6mrXrA",
+        "tick": 6,
+        "word": "because",
+        "context_snippet": "because",
+        "n_tokens": 1,
+        "matched_logprob": -4.39583,
+        "blind_logprob": -6.80668,
+        "delta_full_minus_blind": 2.41085
+      },
+      {
+        "clip_idx": 24,
+        "clip_id": "realtalk_val:3t8JGblR__0:w00",
+        "video_id": "3t8JGblR__0",
+        "tick": 7,
+        "word": "2020",
+        "context_snippet": "of 2020",
+        "n_tokens": 5,
+        "matched_logprob": -2.56073,
+        "blind_logprob": -4.95403,
+        "delta_full_minus_blind": 2.3933
+      },
+      {
+        "clip_idx": 91,
+        "clip_id": "realtalk_val:ffrAC4YpcEo:w07",
+        "video_id": "ffrAC4YpcEo",
+        "tick": 9,
+        "word": "be...",
+        "context_snippet": "shouldn't be...",
+        "n_tokens": 2,
+        "matched_logprob": -5.46806,
+        "blind_logprob": -7.85725,
+        "delta_full_minus_blind": 2.38919
+      },
+      {
+        "clip_idx": 30,
+        "clip_id": "realtalk_val:3t8JGblR__0:w06",
+        "video_id": "3t8JGblR__0",
+        "tick": 8,
+        "word": "I've",
+        "context_snippet": "I've",
+        "n_tokens": 2,
+        "matched_logprob": -6.31985,
+        "blind_logprob": -8.62419,
+        "delta_full_minus_blind": 2.30434
+      }
+    ],
+    "top10_full_hurts_blind": [
+      {
+        "clip_idx": 6,
+        "clip_id": "realtalk_val:2bDX4Uzy8Wc:w06",
+        "video_id": "2bDX4Uzy8Wc",
+        "tick": 11,
+        "word": "round",
+        "context_snippet": "round",
+        "n_tokens": 1,
+        "matched_logprob": -13.9321,
+        "blind_logprob": -10.51274,
+        "delta_full_minus_blind": -3.41936
+      },
+      {
+        "clip_idx": 33,
+        "clip_id": "realtalk_val:3t8JGblR__0:w09",
+        "video_id": "3t8JGblR__0",
+        "tick": 4,
+        "word": "game.",
+        "context_snippet": "game. Like",
+        "n_tokens": 2,
+        "matched_logprob": -8.01485,
+        "blind_logprob": -4.81639,
+        "delta_full_minus_blind": -3.19846
+      },
+      {
+        "clip_idx": 30,
+        "clip_id": "realtalk_val:3t8JGblR__0:w06",
+        "video_id": "3t8JGblR__0",
+        "tick": 6,
+        "word": "healthcare",
+        "context_snippet": "providers, healthcare",
+        "n_tokens": 1,
+        "matched_logprob": -16.49447,
+        "blind_logprob": -13.31471,
+        "delta_full_minus_blind": -3.17976
+      },
+      {
+        "clip_idx": 6,
+        "clip_id": "realtalk_val:2bDX4Uzy8Wc:w06",
+        "video_id": "2bDX4Uzy8Wc",
+        "tick": 14,
+        "word": "proposals,",
+        "context_snippet": "proposals,",
+        "n_tokens": 2,
+        "matched_logprob": -14.33905,
+        "blind_logprob": -11.2581,
+        "delta_full_minus_blind": -3.08094
+      },
+      {
+        "clip_idx": 1,
+        "clip_id": "realtalk_val:2bDX4Uzy8Wc:w01",
+        "video_id": "2bDX4Uzy8Wc",
+        "tick": 18,
+        "word": "Demlus",
+        "context_snippet": "well, Demlus",
+        "n_tokens": 3,
+        "matched_logprob": -28.12306,
+        "blind_logprob": -25.11583,
+        "delta_full_minus_blind": -3.00723
+      },
+      {
+        "clip_idx": 24,
+        "clip_id": "realtalk_val:3t8JGblR__0:w00",
+        "video_id": "3t8JGblR__0",
+        "tick": 14,
+        "word": "environments",
+        "context_snippet": "environments for",
+        "n_tokens": 1,
+        "matched_logprob": -5.37912,
+        "blind_logprob": -2.38704,
+        "delta_full_minus_blind": -2.99208
+      },
+      {
+        "clip_idx": 7,
+        "clip_id": "realtalk_val:2bDX4Uzy8Wc:w07",
+        "video_id": "2bDX4Uzy8Wc",
+        "tick": 16,
+        "word": "safety",
+        "context_snippet": "safety",
+        "n_tokens": 1,
+        "matched_logprob": -4.9534,
+        "blind_logprob": -1.98153,
+        "delta_full_minus_blind": -2.97187
+      },
+      {
+        "clip_idx": 34,
+        "clip_id": "realtalk_val:3t8JGblR__0:w10",
+        "video_id": "3t8JGblR__0",
+        "tick": 4,
+        "word": "wants",
+        "context_snippet": "wants to like,",
+        "n_tokens": 1,
+        "matched_logprob": -6.2595,
+        "blind_logprob": -3.73217,
+        "delta_full_minus_blind": -2.52733
+      },
+      {
+        "clip_idx": 20,
+        "clip_id": "realtalk_val:2voGGZvKOZ8:w08",
+        "video_id": "2voGGZvKOZ8",
+        "tick": 3,
+        "word": "memes.",
+        "context_snippet": "you memes.",
+        "n_tokens": 2,
+        "matched_logprob": -12.177,
+        "blind_logprob": -9.73453,
+        "delta_full_minus_blind": -2.44247
+      },
+      {
+        "clip_idx": 48,
+        "clip_id": "realtalk_val:GL4-_sVTlxU:w00",
+        "video_id": "GL4-_sVTlxU",
+        "tick": 0,
+        "word": "easy.",
+        "context_snippet": "easy.",
+        "n_tokens": 2,
+        "matched_logprob": -11.05913,
+        "blind_logprob": -8.80403,
+        "delta_full_minus_blind": -2.2551
+      }
+    ]
+  },
+  "elapsed_s": 70.7,
+  "peak_vram_gib": 3.29
+}
