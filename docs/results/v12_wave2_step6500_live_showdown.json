@@ -1,0 +1,92 @@
+{
+  "ckpt": "checkpoints/v12_smollm2_360m_wave2_real_cache/step_06500_best.pt",
+  "step": 6500,
+  "val_realtalk": {
+    "full_VA": {
+      "ppl": 6.21,
+      "lm_loss": 1.8261,
+      "v_flow": 0.3457,
+      "a_flow": 0.686
+    },
+    "blind_A": {
+      "ppl": 6.328,
+      "lm_loss": 1.8451,
+      "v_flow": 0.0,
+      "a_flow": 0.6873
+    },
+    "deaf_V": {
+      "ppl": 10.426,
+      "lm_loss": 2.3443,
+      "v_flow": 0.3458,
+      "a_flow": 0.0
+    },
+    "text_only": {
+      "ppl": 11.616,
+      "lm_loss": 2.4523,
+      "v_flow": 0.0,
+      "a_flow": 0.0
+    }
+  },
+  "batch_size": 16,
+  "precision": "fp32",
+  "iemocap_loso": {
+    "n": 700,
+    "BOT": {
+      "acc": 46.86,
+      "macro_f1": 39.88
+    },
+    "AUD": {
+      "acc": 53.29,
+      "macro_f1": 47.51
+    }
+  },
+  "esd_unseen_speaker": {
+    "n": 800,
+    "BOT": {
+      "acc": 47.0,
+      "macro_f1": 46.36
+    },
+    "AUD": {
+      "acc": 54.25,
+      "macro_f1": 53.38
+    }
+  },
+  "StressTest": {
+    "full": {
+      "n": 218,
+      "word_f1": 20.25,
+      "top1_acc": 22.48,
+      "pair_acc": 1.98
+    },
+    "deaf": {
+      "n": 218,
+      "word_f1": 21.07,
+      "top1_acc": 23.39,
+      "pair_acc": 0.0
+    },
+    "gain": -0.82
+  },
+  "StressPresso": {
+    "full": {
+      "n": 202,
+      "word_f1": 16.5,
+      "top1_acc": 16.83,
+      "pair_acc": 3.12
+    },
+    "deaf": {
+      "n": 202,
+      "word_f1": 16.02,
+      "top1_acc": 16.34,
+      "pair_acc": 0.0
+    },
+    "gain": 0.48
+  },
+  "timings_s": {
+    "iemocap_loso": 68.17,
+    "esd_unseen_speaker": 73.77,
+    "StressTest": 127.8,
+    "StressPresso": 100.63
+  },
+  "elapsed_s": 370.4,
+  "peak_vram_gib": 4.15
+}
