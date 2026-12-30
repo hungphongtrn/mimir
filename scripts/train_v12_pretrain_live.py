@@ -2,10 +2,11 @@
 """Mimir v12 Live-Encoder Continuous-Flow Pretraining (Zero .pt Extraction!).
 
 Streams raw 10-second clips (20 ticks @ 2 Hz) directly from:
-  - 60% RealTalk raw videos (.avi + .mp3 + Whisper ASR .json) — strictly excluding 8 held-out eval videos!
-  - 25% MultiDialog train split (.wav + metadata.jsonl) — strictly train/ audpaths only (no val/test leak)!
+  - 35% FineVideo parquet shards (mp4 bytes -> PyAV 2 Hz RGB + 16 kHz mono audio + timecoded speech)
+  - 30% RealTalk raw videos (.avi + .mp3 + Whisper ASR .json) — strictly excluding 8 held-out eval videos!
+  - 20% MultiDialog train split (.wav + metadata.jsonl) — strictly train/ audpaths only (no val/test leak)!
   - 15% Stress-17K-raw (audio + prosodic stress) — strictly excluding StressTest & StressPresso sentences!
-( FineVideo gated 403 and Easy-Turn nested Chinese tars are intentionally skipped. )
+( Easy-Turn nested Chinese tars are intentionally skipped. )
 
 Runs frozen DINOv2 L12 (256 patches -> 16-query Foveal Resampler) + frozen WavLM L12 (48->24 Hz Conv1D)
 LIVE on GPU in bf16, inside a single unified SmolLM2-360M Continuous-Flow Transformer.
@@ -24,6 +25,7 @@ import random
 import re
 import sys
 import time
+from collections import OrderedDict
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
@@ -124,6 +126,269 @@ def decode_video_frames_cv2(avi_path: str, start_s: float, num_ticks: int) -> to
     return torch.from_numpy(frames).permute(0, 3, 1, 2).float() / 255.0
 
 
+def _parse_hms_seconds(ts) -> float:
+    """Parse FineVideo timestamp strings ('HH:MM:SS.mmm', 'MM:SS', numeric) -> seconds."""
+    if ts is None:
+        return 0.0
+    if isinstance(ts, (int, float)):
+        return float(ts)
+    s = str(ts).strip()
+    if not s:
+        return 0.0
+    try:
+        parts = s.split(":")
+        val = 0.0
+        for p in parts:
+            val = val * 60.0 + float(p)
+        return val
+    except Exception:
+        return 0.0
+
+
+def decode_mp4_window_pyav(
+    mp4_bytes: bytes,
+    start_s: float,
+    num_ticks: int = 20,
+    target_sr: int = 16000,
+) -> Tuple[Optional[torch.Tensor], np.ndarray, bool]:
+    """Decode a window from in-memory MP4 bytes with PyAV.
+
+    Returns:
+      frames: [T, 3, 224, 224] float in [0, 1] at 2 Hz (None if no video stream),
+      wav:    [T * sr/2] float32 mono @ 16 kHz (zero-padded / zeros if no audio stream),
+      has_audio: False when the file has no decodable audio stream (caller drops audio modality).
+    """
+    T = num_ticks
+    dur_s = T * 0.5
+    n_target = int(round(dur_s * target_sr))
+    wav = np.zeros(n_target, dtype=np.float32)
+    frames_u8 = np.zeros((T, 224, 224, 3), dtype=np.uint8)
+    has_video = False
+    has_audio = False
+
+    # 1) Video: one seek + sequential decode, snap nearest frame >= each 0.5s tick.
+    if mp4_bytes:
+        try:
+            with av.open(io.BytesIO(mp4_bytes)) as container:
+                if container.streams.video:
+                    vstream = container.streams.video[0]
+                    try:
+                        vstream.thread_type = "AUTO"
+                    except Exception:
+                        pass
+                    targets = [start_s + i * 0.5 for i in range(T)]
+                    seek_s = max(0.0, start_s - 0.5)
+                    container.seek(max(0, int(seek_s / float(vstream.time_base))), stream=vstream, backward=True)
+                    ti = 0
+                    for frame in container.decode(vstream):
+                        if frame.time is None:
+                            continue
+                        ft = float(frame.time)
+                        if ti >= T:
+                            break
+                        if ft + 1e-6 < targets[ti]:
+                            continue
+                        img = frame.to_ndarray(format="rgb24")
+                        img = cv2.resize(img, (224, 224), interpolation=cv2.INTER_AREA)
+                        while ti < T and ft + 1e-6 >= targets[ti]:
+                            frames_u8[ti] = img
+                            ti += 1
+                    if ti > 0:
+                        has_video = True
+        except Exception:
+            pass
+
+        # 2) Audio: seek + resample to 16 kHz mono float32.
+        try:
+            with av.open(io.BytesIO(mp4_bytes)) as container:
+                if container.streams.audio:
+                    astream = container.streams.audio[0]
+                    resampler = av.audio.resampler.AudioResampler(format="flt", layout="mono", rate=target_sr)
+                    seek_s = max(0.0, start_s - 0.1)
+                    container.seek(max(0, int(seek_s / float(astream.time_base))), stream=astream, backward=True)
+                    chunks = []
+                    got = 0
+                    for frame in container.decode(astream):
+                        t_f = float(frame.pts * astream.time_base) if frame.pts is not None else start_s
+                        if t_f + (frame.samples / float(frame.sample_rate or target_sr)) < start_s:
+                            continue
+                        for rf in resampler.resample(frame):
+                            arr = rf.to_ndarray().reshape(-1)
+                            if t_f < start_s:
+                                skip = int(round((start_s - t_f) * target_sr))
+                                if skip > 0:
+                                    arr = arr[skip:]
+                                t_f = start_s
+                            if arr.size > 0:
+                                chunks.append(arr)
+                                got += int(arr.size)
+                        if got >= n_target:
+                            break
+                    if got < n_target:
+                        try:
+                            for rf in resampler.resample(None):
+                                arr = rf.to_ndarray().reshape(-1)
+                                if arr.size > 0 and got < n_target:
+                                    arr = arr[: n_target - got]
+                                    chunks.append(arr)
+                                    got += int(arr.size)
+                        except Exception:
+                            pass
+                    if chunks and got > 0:
+                        w = np.concatenate(chunks)[:n_target].astype(np.float32, copy=False)
+                        if w.size > 0:
+                            wav[: w.size] = w
+                            has_audio = True
+        except Exception:
+            pass
+
+    frames = (
+        torch.from_numpy(frames_u8).permute(0, 3, 1, 2).float() / 255.0
+        if has_video
+        else None
+    )
+    return frames, wav, has_audio
+
+
+def build_finevideo_index(raw_dir: Path) -> List[dict]:
+    """Index FineVideo parquet shards from footer metadata only (no row data loaded)."""
+    if not raw_dir or not raw_dir.exists():
+        return []
+    shard_paths = sorted(raw_dir.glob("train-*.parquet"))
+    if not shard_paths:
+        shard_paths = sorted(raw_dir.glob("*.parquet"))
+    if not shard_paths:
+        return []
+    try:
+        import pyarrow.parquet as pq
+    except Exception:
+        return []
+    shards: List[dict] = []
+    for p in shard_paths:
+        try:
+            pf = pq.ParquetFile(str(p))
+            n_rows = int(pf.metadata.num_rows)
+            cols = set(pf.schema_arrow.names)
+            del pf
+            if n_rows > 0 and {"mp4", "json"}.issubset(cols):
+                shards.append({"path": str(p), "n_rows": n_rows})
+        except Exception:
+            continue
+    return shards
+
+
+def align_finevideo_text(meta: dict, start_s: float, end_s: float, num_ticks: int, tok) -> List[List[int]]:
+    """Assign FineVideo timecoded speech (or fallback full transcript) into 0.5s tick token lists."""
+    T = num_ticks
+    tick_text: List[List[int]] = [[] for _ in range(T)]
+    segs = meta.get("timecoded_text_to_speech") or []
+    if segs:
+        for seg in segs:
+            if not isinstance(seg, dict):
+                continue
+            s0 = _parse_hms_seconds(seg.get("start", 0.0))
+            s1 = _parse_hms_seconds(seg.get("end", 0.0))
+            if s1 <= start_s or s0 >= end_s or s1 <= s0:
+                continue
+            words = str(seg.get("text", "") or "").strip().split()
+            if not words:
+                continue
+            seg_dur = max(0.05, s1 - s0)
+            for wi, w in enumerate(words):
+                wt = s0 + (wi + 0.5) * (seg_dur / len(words))
+                if wt < start_s or wt >= end_s:
+                    continue
+                t_idx = int((wt - start_s) * 2.0)
+                if 0 <= t_idx < T:
+                    tick_text[t_idx].extend(tok.encode(" " + w, add_special_tokens=False))
+        return tick_text
+
+    # Fallback: untimed full transcript, distributed uniformly across full video duration.
+    words = str(meta.get("text_to_speech", "") or "").strip().split()
+    if not words:
+        return tick_text
+    duration = float(meta.get("duration_seconds") or 0.0)
+    if duration <= 0.0:
+        duration = end_s
+    if duration <= 0.0:
+        return tick_text
+    word_dur = duration / len(words)
+    for wi, w in enumerate(words):
+        wt = (wi + 0.5) * word_dur
+        if wt < start_s or wt >= end_s:
+            continue
+        t_idx = int((wt - start_s) * 2.0)
+        if 0 <= t_idx < T:
+            tick_text[t_idx].extend(tok.encode(" " + w, add_special_tokens=False))
+    return tick_text
+
+
+class FineVideoShardCache:
+    """Worker-local lazy LRU cache of at most 2 open FineVideo parquet tables.
+
+    Shards rotate every `rotate_every` samples so only 1-2 tables (~0.5-1 GB each)
+    stay in a worker's RAM; open tables are never pickled across DataLoader workers.
+    """
+
+    def __init__(self, shards: List[dict], max_open_shards: int = 2, rotate_every: int = 64):
+        self.shards = shards
+        self.max_open_shards = max(1, int(max_open_shards))
+        self.rotate_every = max(1, int(rotate_every))
+        self._cache: "OrderedDict[str, object]" = OrderedDict()
+        self._active: Optional[str] = None
+        self._active_samples = 0
+        self._pid = os.getpid()
+
+    def __getstate__(self):
+        return {
+            "shards": self.shards,
+            "max_open_shards": self.max_open_shards,
+            "rotate_every": self.rotate_every,
+        }
+
+    def __setstate__(self, state):
+        self.shards = state["shards"]
+        self.max_open_shards = state["max_open_shards"]
+        self.rotate_every = state["rotate_every"]
+        self._cache = OrderedDict()
+        self._active = None
+        self._active_samples = 0
+        self._pid = os.getpid()
+
+    def _reset_after_fork(self):
+        if self._pid != os.getpid():
+            self._cache = OrderedDict()
+            self._active = None
+            self._active_samples = 0
+            self._pid = os.getpid()
+
+    def _load(self, path: str):
+        if path in self._cache:
+            self._cache.move_to_end(path)
+            return self._cache[path]
+        import pyarrow.parquet as pq
+        while len(self._cache) >= self.max_open_shards:
+            self._cache.popitem(last=False)
+        table = pq.read_table(path, columns=["mp4", "json"])
+        self._cache[path] = table
+        return table
+
+    def sample_table(self, rng: random.Random):
+        self._reset_after_fork()
+        if not self.shards:
+            return None
+        if self._active is None or self._active_samples >= self.rotate_every:
+            candidates = [s for s in self.shards if s["path"] != self._active] or self.shards
+            chosen = candidates[rng.randrange(len(candidates))]
+            self._active = chosen["path"]
+            self._active_samples = 0
+            table = self._load(self._active)
+        else:
+            table = self._load(self._active)
+        self._active_samples += 1
+        return table
+
+
 def build_realtalk_index(raw_dir: Path, heldout_only: bool = False) -> List[dict]:
     vid_dir = raw_dir / "videos_extracted"
     aud_dir = raw_dir / "audio_extracted" / "audio"
@@ -214,7 +479,7 @@ def build_stress17k_pool(eval_keys: set) -> List[dict]:
 
 
 class LiveMultimodalDataset(Dataset):
-    """Streams live raw RealTalk (60%) + MultiDialog (25%) + Stress-17K-raw (15%) clips."""
+    """Streams live raw FineVideo (35%) + RealTalk (30%) + MultiDialog (20%) + Stress-17K-raw (15%)."""
 
     def __init__(
         self,
@@ -225,7 +490,9 @@ class LiveMultimodalDataset(Dataset):
         num_ticks: int = 20,
         stress_prob: float = 0.15,
         multidialog_convs: Optional[List[List[dict]]] = None,
-        multidialog_prob: float = 0.25,
+        multidialog_prob: float = 0.20,
+        finevideo_shards: Optional[List[dict]] = None,
+        finevideo_prob: float = 0.35,
         length: int = 100000,
         deterministic_eval: bool = False,
     ):
@@ -233,10 +500,13 @@ class LiveMultimodalDataset(Dataset):
         self.st_ds = stress_ds
         self.st_pool = stress_pool
         self.md_convs = multidialog_convs or []
+        self.fv_shards = finevideo_shards or []
         self.tok = tok
         self.num_ticks = num_ticks
         self.stress_prob = stress_prob
         self.multidialog_prob = multidialog_prob
+        self.finevideo_prob = finevideo_prob
+        self._fv_cache = FineVideoShardCache(self.fv_shards) if self.fv_shards else None
         self.length = length
         self.det = deterministic_eval
         self._md_dur_cache: Dict[str, float] = {}
@@ -275,7 +545,7 @@ class LiveMultimodalDataset(Dataset):
                 if 0 <= t_idx < T:
                     ids = self.tok.encode(" " + w, add_special_tokens=False)
                     tick_text[t_idx].extend(ids)
-        return {"frames": frames, "wav": torch.from_numpy(wav), "num_ticks": T, "tick_text": tick_text, "is_rt": True}
+        return {"frames": frames, "wav": torch.from_numpy(wav), "num_ticks": T, "tick_text": tick_text, "is_rt": True, "drop_a": False}
 
     def _md_duration(self, wav_path: str) -> float:
         d = self._md_dur_cache.get(wav_path)
@@ -318,7 +588,7 @@ class LiveMultimodalDataset(Dataset):
         wav_buf = np.zeros(n_target, dtype=np.float32)
         tick_text: List[List[int]] = [[] for _ in range(T)]
         if not chosen:
-            return {"frames": None, "wav": torch.from_numpy(wav_buf), "num_ticks": T, "tick_text": tick_text, "is_rt": False}
+            return {"frames": None, "wav": torch.from_numpy(wav_buf), "num_ticks": T, "tick_text": tick_text, "is_rt": False, "drop_a": False}
 
         t_cur = 0.0
         pos = 0
@@ -348,7 +618,68 @@ class LiveMultimodalDataset(Dataset):
                         tick_text[t_idx].extend(ids)
             pos += take.shape[0]
             t_cur += seg_dur
-        return {"frames": None, "wav": torch.from_numpy(wav_buf), "num_ticks": T, "tick_text": tick_text, "is_rt": False}
+        return {"frames": None, "wav": torch.from_numpy(wav_buf), "num_ticks": T, "tick_text": tick_text, "is_rt": False, "drop_a": False}
+
+    def _sample_finevideo(self, rng: random.Random) -> dict:
+        T = self.num_ticks
+        dur_s = T * 0.5
+        n_target = T * 8000
+        tick_text: List[List[int]] = [[] for _ in range(T)]
+        fallback = {
+            "frames": None,
+            "wav": torch.zeros(n_target, dtype=torch.float32),
+            "num_ticks": T,
+            "tick_text": tick_text,
+            "is_rt": False,
+            "drop_a": True,
+        }
+        table = self._fv_cache.sample_table(rng) if self._fv_cache is not None else None
+        n_rows = int(table.num_rows) if table is not None else 0
+
+        mp4_bytes = None
+        meta = None
+        for _ in range(3):
+            if n_rows <= 0:
+                break
+            row_idx = rng.randrange(n_rows)
+            try:
+                cand_mp4 = table.column("mp4")[row_idx].as_py()
+                cand_meta = table.column("json")[row_idx].as_py()
+            except Exception:
+                continue
+            if not cand_mp4:
+                continue
+            mp4_bytes = cand_mp4
+            meta = cand_meta or {}
+            break
+        if mp4_bytes is None:
+            return fallback
+        if isinstance(mp4_bytes, memoryview):
+            mp4_bytes = mp4_bytes.tobytes()
+        elif not isinstance(mp4_bytes, (bytes, bytearray)):
+            mp4_bytes = bytes(mp4_bytes)
+        meta = meta or {}
+
+        duration = float(meta.get("duration_seconds") or 0.0)
+        if duration <= 0.0:
+            try:
+                with av.open(io.BytesIO(mp4_bytes)) as c:
+                    duration = float(c.duration / av.time_base) if c.duration else float(dur_s)
+            except Exception:
+                duration = float(dur_s)
+        max_start = max(0.0, duration - dur_s - 0.05)
+        start_s = rng.uniform(0.0, max_start) if max_start > 0.0 else 0.0
+
+        frames, wav, has_audio = decode_mp4_window_pyav(mp4_bytes, start_s, T, 16000)
+        tick_text = align_finevideo_text(meta, start_s, start_s + dur_s, T, self.tok)
+        return {
+            "frames": frames,
+            "wav": torch.from_numpy(wav),
+            "num_ticks": T,
+            "tick_text": tick_text,
+            "is_rt": frames is not None,
+            "drop_a": not has_audio,
+        }
 
     def _sample_stress(self, rng: random.Random) -> dict:
         item = self.st_pool[rng.randrange(len(self.st_pool))]
@@ -385,7 +716,7 @@ class LiveMultimodalDataset(Dataset):
         # Pad wav to T_tot * 8000
         wav_full = np.zeros(T_tot * 8000, dtype=np.float32)
         wav_full[: min(len(arr), len(wav_full))] = arr[: min(len(arr), len(wav_full))]
-        return {"frames": None, "wav": torch.from_numpy(wav_full), "num_ticks": T_tot, "tick_text": tick_text, "is_rt": False}
+        return {"frames": None, "wav": torch.from_numpy(wav_full), "num_ticks": T_tot, "tick_text": tick_text, "is_rt": False, "drop_a": False}
 
     def __getitem__(self, idx: int) -> dict:
         if self.det:
@@ -393,10 +724,19 @@ class LiveMultimodalDataset(Dataset):
             return self._sample_realtalk(it, start_s)
         rng = random.Random(idx * 1000003 + os.getpid() + int(time.time() * 1000) % 100000)
         u = rng.random()
-        if self.st_pool and u < self.stress_prob:
-            return self._sample_stress(rng)
-        if self.md_convs and u < self.stress_prob + self.multidialog_prob:
-            return self._sample_multidialog(rng)
+        p = 0.0
+        if self._fv_cache is not None:
+            p += self.finevideo_prob
+            if u < p:
+                return self._sample_finevideo(rng)
+        if self.md_convs:
+            p += self.multidialog_prob
+            if u < p:
+                return self._sample_multidialog(rng)
+        if self.st_pool:
+            p += self.stress_prob
+            if u < p:
+                return self._sample_stress(rng)
         it = self.rt[rng.randrange(len(self.rt))]
         max_s = max(0.5, it["dur"] - (self.num_ticks * 0.5 + 1.0))
         start_s = rng.uniform(0.0, max_s)
@@ -416,6 +756,7 @@ def collate_live(batch: List[dict]) -> dict:
         "ticks_per_clip": [b["num_ticks"] for b in batch],
         "tick_text_ids": [b["tick_text"] for b in batch],
         "is_rt": torch.tensor([b["is_rt"] for b in batch], dtype=torch.bool),
+        "drop_a": torch.tensor([bool(b.get("drop_a", False)) for b in batch], dtype=torch.bool),
     }
 
 
@@ -449,7 +790,9 @@ def main():
     ap.add_argument("--llm", default="HuggingFaceTB/SmolLM2-360M")
     ap.add_argument("--realtalk-dir", default="data/raw_realtalk")
     ap.add_argument("--multidialog-dir", default="data/raw_multidialog")
-    ap.add_argument("--multidialog-prob", type=float, default=0.25)
+    ap.add_argument("--multidialog-prob", type=float, default=0.20)
+    ap.add_argument("--finevideo-dir", default="data/raw_finevideo")
+    ap.add_argument("--finevideo-prob", type=float, default=0.35)
     ap.add_argument("--stress-prob", type=float, default=0.15)
     ap.add_argument("--resume", default=None, help="Path to checkpoint .pt to resume trainable weights + step counter")
     ap.add_argument("--steps", type=int, default=6000)
@@ -493,12 +836,17 @@ def main():
             ev_keys.add(r["intonation"].replace("*", "").strip().lower())
     st_ds, st_pool = build_stress17k_pool(ev_keys)
     md_convs = build_multidialog_index(Path(args.multidialog_dir)) if args.multidialog_dir else []
+    fv_shards = build_finevideo_index(Path(args.finevideo_dir)) if args.finevideo_dir else []
 
+    rt_prob = max(0.0, 1.0 - args.stress_prob - args.multidialog_prob - args.finevideo_prob)
     if is_main:
         n_md_utts = sum(len(c) for c in md_convs)
-        print(f"[MIMIR v12 LIVE] RealTalk train_vids={len(rt_train)}, val_vids={len(rt_val)} (0 overlap) | MultiDialog train_convs={len(md_convs)} utts={n_md_utts} (train/ only) | Stress-17K={len(st_pool)} (0 overlap) | mix=RT {1.0-args.stress_prob-args.multidialog_prob:.2f}/MD {args.multidialog_prob:.2f}/ST {args.stress_prob:.2f} | world={world_size}", flush=True)
+        n_fv_rows = sum(int(s["n_rows"]) for s in fv_shards)
+        print(f"[MIMIR v12 LIVE] FineVideo shards={len(fv_shards)} rows={n_fv_rows} | RealTalk train_vids={len(rt_train)}, val_vids={len(rt_val)} (0 overlap) | MultiDialog train_convs={len(md_convs)} utts={n_md_utts} (train/ only) | Stress-17K={len(st_pool)} (0 overlap) | mix=FV {args.finevideo_prob:.2f}/RT {rt_prob:.2f}/MD {args.multidialog_prob:.2f}/ST {args.stress_prob:.2f} | world={world_size}", flush=True)
+        if args.finevideo_dir and not fv_shards:
+            print(f"[MIMIR v12 LIVE] WARNING: no FineVideo parquet shards found in {args.finevideo_dir}; FineVideo share falls back to RealTalk", flush=True)
 
-    train_ds = LiveMultimodalDataset(rt_train, st_ds, st_pool, tok, num_ticks=args.num_ticks, stress_prob=args.stress_prob, multidialog_convs=md_convs, multidialog_prob=args.multidialog_prob, length=args.steps * args.micro_bs * args.grad_accum + 1024)
+    train_ds = LiveMultimodalDataset(rt_train, st_ds, st_pool, tok, num_ticks=args.num_ticks, stress_prob=args.stress_prob, multidialog_convs=md_convs, multidialog_prob=args.multidialog_prob, finevideo_shards=fv_shards, finevideo_prob=args.finevideo_prob, length=args.steps * args.micro_bs * args.grad_accum + 1024)
     val_ds = LiveMultimodalDataset(rt_val, None, [], tok, num_ticks=args.num_ticks, deterministic_eval=True)
 
     train_loader = DataLoader(train_ds, batch_size=args.micro_bs, shuffle=True, num_workers=args.num_workers, pin_memory=True, collate_fn=collate_live, persistent_workers=(args.num_workers > 0), prefetch_factor=(4 if args.num_workers > 0 else None))
@@ -560,10 +908,10 @@ def main():
                 b = next(it)
             B = len(b["ticks_per_clip"])
             is_rt = b["is_rt"].to(device)
-            # 15% Blind + 15% Deaf modality dropout on RealTalk to force true multimodal usage
+            # 15% Blind + 15% Deaf modality dropout on A/V clips (RealTalk + FineVideo) to force true multimodal usage
             u = torch.rand(B, device=device)
             drop_v = is_rt & (u < 0.15)
-            drop_a = is_rt & (u >= 0.15) & (u < 0.30)
+            drop_a = b["drop_a"].to(device) | (is_rt & (u >= 0.15) & (u < 0.30))
 
             with torch.amp.autocast("cuda", dtype=torch.bfloat16):
                 out = model.forward_batch(
