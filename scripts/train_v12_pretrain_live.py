@@ -2,8 +2,10 @@
 """Mimir v12 Live-Encoder Continuous-Flow Pretraining (Zero .pt Extraction!).
 
 Streams raw 10-second clips (20 ticks @ 2 Hz) directly from:
-  - 85% RealTalk raw videos (.avi + .mp3 + Whisper ASR .json) — strictly excluding 8 held-out eval videos!
+  - 60% RealTalk raw videos (.avi + .mp3 + Whisper ASR .json) — strictly excluding 8 held-out eval videos!
+  - 25% MultiDialog train split (.wav + metadata.jsonl) — strictly train/ audpaths only (no val/test leak)!
   - 15% Stress-17K-raw (audio + prosodic stress) — strictly excluding StressTest & StressPresso sentences!
+( FineVideo gated 403 and Easy-Turn nested Chinese tars are intentionally skipped. )
 
 Runs frozen DINOv2 L12 (256 patches -> 16-query Foveal Resampler) + frozen WavLM L12 (48->24 Hz Conv1D)
 LIVE on GPU in bf16, inside a single unified SmolLM2-360M Continuous-Flow Transformer.
@@ -152,6 +154,49 @@ def build_realtalk_index(raw_dir: Path, heldout_only: bool = False) -> List[dict
     return items
 
 
+def build_multidialog_index(raw_dir: Path) -> List[List[dict]]:
+    """Index MultiDialog train split grouped by conv_id, sorted by utterance_id.
+
+    Strictly only rows where audpath starts with 'train/' (zero val/test leakage).
+    Audio resolves to raw_dir/data/<audpath> (16 kHz mono PCM_16 wav).
+    """
+    meta_path = raw_dir / "metadata.jsonl"
+    data_root = raw_dir / "data"
+    convs: Dict[str, List[dict]] = {}
+    if not meta_path.exists():
+        return []
+    with meta_path.open("r", encoding="utf-8") as f:
+        for line in f:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                r = json.loads(line)
+            except Exception:
+                continue
+            audpath = str(r.get("audpath", ""))
+            if not audpath.startswith("train/"):
+                continue
+            conv_id = str(r.get("conv_id", ""))
+            if not conv_id:
+                continue
+            try:
+                utt_id = int(r.get("utterance_id", 0))
+            except Exception:
+                utt_id = 0
+            convs.setdefault(conv_id, []).append({
+                "utt_id": utt_id,
+                "wav": str(data_root / audpath),
+                "text": str(r.get("value", "") or ""),
+            })
+    out: List[List[dict]] = []
+    for cid in sorted(convs):
+        utts = sorted(convs[cid], key=lambda x: x["utt_id"])
+        if utts:
+            out.append(utts)
+    return out
+
+
 def build_stress17k_pool(eval_keys: set) -> List[dict]:
     ds = load_dataset("slprl/Stress-17K-raw", split="train_full")
     for col, feat in ds.features.items():
@@ -169,7 +214,7 @@ def build_stress17k_pool(eval_keys: set) -> List[dict]:
 
 
 class LiveMultimodalDataset(Dataset):
-    """Streams live raw RealTalk video+audio+ASR clips (85%) + Stress-17K-raw prosody clips (15%)."""
+    """Streams live raw RealTalk (60%) + MultiDialog (25%) + Stress-17K-raw (15%) clips."""
 
     def __init__(
         self,
@@ -179,17 +224,22 @@ class LiveMultimodalDataset(Dataset):
         tok,
         num_ticks: int = 20,
         stress_prob: float = 0.15,
+        multidialog_convs: Optional[List[List[dict]]] = None,
+        multidialog_prob: float = 0.25,
         length: int = 100000,
         deterministic_eval: bool = False,
     ):
         self.rt = realtalk_items
         self.st_ds = stress_ds
         self.st_pool = stress_pool
+        self.md_convs = multidialog_convs or []
         self.tok = tok
         self.num_ticks = num_ticks
         self.stress_prob = stress_prob
+        self.multidialog_prob = multidialog_prob
         self.length = length
         self.det = deterministic_eval
+        self._md_dur_cache: Dict[str, float] = {}
         if deterministic_eval:
             self.eval_windows = []
             for it in self.rt:
@@ -226,6 +276,79 @@ class LiveMultimodalDataset(Dataset):
                     ids = self.tok.encode(" " + w, add_special_tokens=False)
                     tick_text[t_idx].extend(ids)
         return {"frames": frames, "wav": torch.from_numpy(wav), "num_ticks": T, "tick_text": tick_text, "is_rt": True}
+
+    def _md_duration(self, wav_path: str) -> float:
+        d = self._md_dur_cache.get(wav_path)
+        if d is None:
+            try:
+                d = float(sf.info(wav_path).duration)
+            except Exception:
+                d = 0.0
+            self._md_dur_cache[wav_path] = d
+        return d
+
+    def _sample_multidialog(self, rng: random.Random) -> dict:
+        conv = self.md_convs[rng.randrange(len(self.md_convs))]
+        T = self.num_ticks
+        dur_s = T * 0.5
+        n_target = T * 8000
+        start_i = rng.randrange(len(conv))
+        chosen = []
+        total = 0.0
+        # Gather consecutive utterances forward to fill the ~10s window.
+        for i in range(start_i, len(conv)):
+            d = self._md_duration(conv[i]["wav"])
+            if d <= 0.0:
+                continue
+            chosen.append((conv[i], d))
+            total += d
+            if total >= dur_s or len(chosen) >= T:
+                break
+        # Near the end of a conversation, prepend earlier utterances to reach ~10s.
+        if total < 4.0:
+            for i in range(start_i - 1, -1, -1):
+                d = self._md_duration(conv[i]["wav"])
+                if d <= 0.0:
+                    continue
+                chosen.insert(0, (conv[i], d))
+                total += d
+                if total >= dur_s or len(chosen) >= T:
+                    break
+
+        wav_buf = np.zeros(n_target, dtype=np.float32)
+        tick_text: List[List[int]] = [[] for _ in range(T)]
+        if not chosen:
+            return {"frames": None, "wav": torch.from_numpy(wav_buf), "num_ticks": T, "tick_text": tick_text, "is_rt": False}
+
+        t_cur = 0.0
+        pos = 0
+        for utt, _ in chosen:
+            if pos >= n_target:
+                break
+            try:
+                arr, sr = sf.read(utt["wav"], dtype="float32", always_2d=False)
+            except Exception:
+                continue
+            if arr.ndim > 1:
+                arr = arr.mean(axis=-1)
+            if sr != 16000:
+                t = torch.from_numpy(arr).unsqueeze(0).unsqueeze(0)
+                arr = F.interpolate(t, size=max(1, int(round(len(arr) * 16000.0 / sr))), mode="linear", align_corners=False).squeeze(0).numpy()
+            take = arr[: n_target - pos]
+            seg_dur = take.shape[0] / 16000.0
+            wav_buf[pos : pos + take.shape[0]] = take
+            # Align transcript words evenly across this utterance's 0.5s ticks.
+            words = utt["text"].strip().split()
+            if words and seg_dur > 0.0:
+                for wi, w in enumerate(words):
+                    wt = t_cur + (wi + 0.5) * (seg_dur / len(words))
+                    t_idx = int(wt * 2.0)
+                    if 0 <= t_idx < T:
+                        ids = self.tok.encode(" " + w, add_special_tokens=False)
+                        tick_text[t_idx].extend(ids)
+            pos += take.shape[0]
+            t_cur += seg_dur
+        return {"frames": None, "wav": torch.from_numpy(wav_buf), "num_ticks": T, "tick_text": tick_text, "is_rt": False}
 
     def _sample_stress(self, rng: random.Random) -> dict:
         item = self.st_pool[rng.randrange(len(self.st_pool))]
@@ -269,8 +392,11 @@ class LiveMultimodalDataset(Dataset):
             it, start_s = self.eval_windows[idx]
             return self._sample_realtalk(it, start_s)
         rng = random.Random(idx * 1000003 + os.getpid() + int(time.time() * 1000) % 100000)
-        if self.st_pool and rng.random() < self.stress_prob:
+        u = rng.random()
+        if self.st_pool and u < self.stress_prob:
             return self._sample_stress(rng)
+        if self.md_convs and u < self.stress_prob + self.multidialog_prob:
+            return self._sample_multidialog(rng)
         it = self.rt[rng.randrange(len(self.rt))]
         max_s = max(0.5, it["dur"] - (self.num_ticks * 0.5 + 1.0))
         start_s = rng.uniform(0.0, max_s)
@@ -322,6 +448,10 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--llm", default="HuggingFaceTB/SmolLM2-360M")
     ap.add_argument("--realtalk-dir", default="data/raw_realtalk")
+    ap.add_argument("--multidialog-dir", default="data/raw_multidialog")
+    ap.add_argument("--multidialog-prob", type=float, default=0.25)
+    ap.add_argument("--stress-prob", type=float, default=0.15)
+    ap.add_argument("--resume", default=None, help="Path to checkpoint .pt to resume trainable weights + step counter")
     ap.add_argument("--steps", type=int, default=6000)
     ap.add_argument("--micro-bs", type=int, default=4)
     ap.add_argument("--grad-accum", type=int, default=8)
@@ -362,11 +492,13 @@ def main():
         for r in ds_e:
             ev_keys.add(r["intonation"].replace("*", "").strip().lower())
     st_ds, st_pool = build_stress17k_pool(ev_keys)
+    md_convs = build_multidialog_index(Path(args.multidialog_dir)) if args.multidialog_dir else []
 
     if is_main:
-        print(f"[MIMIR v12 LIVE] RealTalk train_vids={len(rt_train)}, val_vids={len(rt_val)} (0 overlap) | Stress-17K={len(st_pool)} (0 overlap) | world={world_size}", flush=True)
+        n_md_utts = sum(len(c) for c in md_convs)
+        print(f"[MIMIR v12 LIVE] RealTalk train_vids={len(rt_train)}, val_vids={len(rt_val)} (0 overlap) | MultiDialog train_convs={len(md_convs)} utts={n_md_utts} (train/ only) | Stress-17K={len(st_pool)} (0 overlap) | mix=RT {1.0-args.stress_prob-args.multidialog_prob:.2f}/MD {args.multidialog_prob:.2f}/ST {args.stress_prob:.2f} | world={world_size}", flush=True)
 
-    train_ds = LiveMultimodalDataset(rt_train, st_ds, st_pool, tok, num_ticks=args.num_ticks, stress_prob=0.15, length=args.steps * args.micro_bs * args.grad_accum + 1024)
+    train_ds = LiveMultimodalDataset(rt_train, st_ds, st_pool, tok, num_ticks=args.num_ticks, stress_prob=args.stress_prob, multidialog_convs=md_convs, multidialog_prob=args.multidialog_prob, length=args.steps * args.micro_bs * args.grad_accum + 1024)
     val_ds = LiveMultimodalDataset(rt_val, None, [], tok, num_ticks=args.num_ticks, deterministic_eval=True)
 
     train_loader = DataLoader(train_ds, batch_size=args.micro_bs, shuffle=True, num_workers=args.num_workers, pin_memory=True, collate_fn=collate_live, persistent_workers=(args.num_workers > 0), prefetch_factor=(4 if args.num_workers > 0 else None))
@@ -377,6 +509,20 @@ def main():
         for p in model.parameters():
             if p.requires_grad:
                 dist.broadcast(p.data, src=0)
+
+    # Optional resume: restore trainable weights + global step counter cleanly.
+    start_step = 0
+    best_val_ppl = 1e9
+    if args.resume:
+        ckpt = torch.load(args.resume, map_location="cpu", weights_only=False)
+        state = ckpt.get("state", ckpt)
+        missing, unexpected = model.load_state_dict(state, strict=False)
+        start_step = int(ckpt.get("step", 0))
+        prev_val = ckpt.get("val") or {}
+        if isinstance(prev_val, dict) and isinstance(prev_val.get("full_VA"), dict):
+            best_val_ppl = float(prev_val["full_VA"].get("ppl", 1e9))
+        if is_main:
+            print(f"[MIMIR v12 LIVE] resumed from {args.resume} at step={start_step} (missing={len(missing)} frozen/other, unexpected={len(unexpected)}) | freeze_warmup={'SKIP' if start_step > args.freeze_backbone_steps else 'ACTIVE'}", flush=True)
 
     # Separate adapter/flow params (1.0x LR) vs LLM backbone (0.3x LR)
     llm_p = [p for n, p in model.named_parameters() if p.requires_grad and n.startswith("llm.")]
@@ -390,10 +536,10 @@ def main():
 
     it = iter(train_loader)
     t0 = time.time()
-    best_val_ppl = 1e9
+    steps_at_start = start_step
     out_dir = Path(args.out_dir)
 
-    for step in range(1, args.steps + 1):
+    for step in range(start_step + 1, args.steps + 1):
         model.train(); model.dino.eval(); model.wavlm.eval()
         # Backbone freeze warmup
         bb_active = step > args.freeze_backbone_steps
@@ -446,7 +592,7 @@ def main():
 
         if is_main and (step % 25 == 0 or step == 1):
             el = time.time() - t0
-            print(f"[v12] step={step:4d}/{args.steps} | lm={acc['lm']:.4f} | v_flow={acc['v']:.4f} | a_flow={acc['a']:.4f} | bb={'ON' if bb_active else 'FRZ'} | {el:.1f}s ({el/step:.2f}s/st)", flush=True)
+            print(f"[v12] step={step:4d}/{args.steps} | lm={acc['lm']:.4f} | v_flow={acc['v']:.4f} | a_flow={acc['a']:.4f} | bb={'ON' if bb_active else 'FRZ'} | {el:.1f}s ({el/max(1, step - steps_at_start):.2f}s/st)", flush=True)
             if wb is not None:
                 wb.log({"train/lm_loss": acc["lm"], "train/v_flow": acc["v"], "train/a_flow": acc["a"], "train/lr": args.lr * scale}, step=step)
 
