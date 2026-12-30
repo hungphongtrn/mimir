@@ -229,7 +229,9 @@ def eval_ssd_v12(model: MimirV12Live, tok, hf_name: str, device: torch.device, d
                 valid_tok[bi, pos : pos + model.N_V] = True
                 pos += model.N_V
 
-                x[bi, pos : pos + model.N_A] = m_aud if (deaf or t >= T_aud) else a_in_1[0, t]
+                # Match training (_sample_stress): padded prompt/target ticks carry silence audio
+                # embeddings from the zero-padded waveform, not the audio mask token.
+                x[bi, pos : pos + model.N_A] = m_aud if deaf else a_in_1[0, t]
                 mod_type[bi, pos : pos + model.N_A] = CH_AUDIO
                 slot_ids[bi, pos : pos + model.N_A] = torch.arange(model.N_V, model.N_SENSORY, device=device)
                 tick_ids[bi, pos : pos + model.N_A] = t

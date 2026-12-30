@@ -1,0 +1,72 @@
+{
+  "ckpt": "checkpoints/v12_smollm2_360m_diverse_cache/step_03500_best.pt",
+  "step": 3500,
+  "val_realtalk": {
+    "full_VA": {
+      "ppl": 7.406,
+      "lm_loss": 2.0023,
+      "v_flow": 0.8624,
+      "a_flow": 0.7056
+    },
+    "blind_A": {
+      "ppl": 6.994,
+      "lm_loss": 1.9451,
+      "v_flow": 0.0,
+      "a_flow": 0.7038
+    },
+    "deaf_V": {
+      "ppl": 11.352,
+      "lm_loss": 2.4294,
+      "v_flow": 0.8641,
+      "a_flow": 0.0
+    },
+    "text_only": {
+      "ppl": 12.616,
+      "lm_loss": 2.5349,
+      "v_flow": 0.0,
+      "a_flow": 0.0
+    }
+  },
+  "iemocap_loso": {
+    "n": 700,
+    "BOT": {
+      "acc": 49.86,
+      "macro_f1": 41.74
+    },
+    "AUD": {
+      "acc": 53.14,
+      "macro_f1": 46.98
+    }
+  },
+  "StressTest": {
+    "full": {
+      "n": 218,
+      "word_f1": 24.79,
+      "top1_acc": 27.52,
+      "pair_acc": 1.98
+    },
+    "deaf": {
+      "n": 218,
+      "word_f1": 19.83,
+      "top1_acc": 22.02,
+      "pair_acc": 0.0
+    },
+    "gain": 4.96
+  },
+  "StressPresso": {
+    "full": {
+      "n": 202,
+      "word_f1": 20.87,
+      "top1_acc": 21.29,
+      "pair_acc": 3.12
+    },
+    "deaf": {
+      "n": 202,
+      "word_f1": 17.48,
+      "top1_acc": 17.82,
+      "pair_acc": 1.04
+    },
+    "gain": 3.39
+  },
+  "elapsed_s": 153.1
+}
