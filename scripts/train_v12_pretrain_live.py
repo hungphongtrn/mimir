@@ -761,6 +761,51 @@ def collate_live(batch: List[dict]) -> dict:
     }
 
 
+def sample_modality_dropout(
+    is_rt: torch.Tensor,
+    base_drop_a: torch.Tensor,
+    p_drop_audio: float = 0.0,
+    p_drop_vision: float = 0.0,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Per-sample training-only modality dropout masks (drop_v, drop_a).
+
+    Baseline behavior (unchanged at p_drop_audio=p_drop_vision=0.0):
+      15% Blind + 15% Deaf mutually-exclusive dropout on A/V clips (is_rt),
+      preserved alongside the dataset's intrinsic missing-audio mask
+      (base_drop_a, e.g. silent FineVideo clips).
+
+    When either probability is positive, parameterized independent dropout
+    replaces the fixed legacy schedule: each A+V sample draws independent
+    audio/vision drops, with a symmetric conflict tie-break so a single sample
+    never loses both modalities simultaneously. Samples missing one modality
+    are never stripped of the other (e.g. audio-only Stress-17K clips keep
+    audio even at p_drop_audio=1.0).
+    """
+    n = is_rt.shape[0]
+    device = is_rt.device
+    avail_v = is_rt.bool()
+    avail_a = ~base_drop_a.bool()
+
+    if p_drop_audio <= 0.0 and p_drop_vision <= 0.0:
+        # Legacy 15% Blind + 15% Deaf (kept byte-for-byte in RNG usage at p=0).
+        u = torch.rand(n, device=device)
+        drop_v = avail_v & (u < 0.15)
+        drop_a = base_drop_a.bool() | (avail_v & (u >= 0.15) & (u < 0.30))
+        return drop_v, drop_a
+
+    # Parameterized dropout replaces the fixed legacy 15/15 schedule.
+    both_avail = avail_a & avail_v
+    ra = (torch.rand(n, device=device) < p_drop_audio) & both_avail
+    rv = (torch.rand(n, device=device) < p_drop_vision) & both_avail
+    conflict = ra & rv
+    tie = torch.rand(n, device=device) < 0.5
+    new_drop_a = (ra & ~rv) | (conflict & tie)
+    new_drop_v = (rv & ~ra) | (conflict & ~tie)
+    drop_a = base_drop_a.bool() | new_drop_a
+    drop_v = new_drop_v
+    return drop_v, drop_a
+
+
 def parse_mix(mix_str: str) -> "OrderedDict[str, float]":
     """Parse --mix 'finevideo:0.35,realtalk:0.30,...' into ordered {dataset: weight}."""
     mix: "OrderedDict[str, float]" = OrderedDict()
@@ -1106,6 +1151,8 @@ def main():
     ap.add_argument("--cache-wait-timeout", type=float, default=0.0, help="Startup wait timeout (s) for first shard; 0 = wait indefinitely")
     ap.add_argument("--v-cut-cos-thresh", type=float, default=0.50, help="Mask vision flow t->t+1 target on hard scene cuts (frame-level DINOv2 cosine sim < thresh); -1.0 disables")
     ap.add_argument("--v-flow-huber-beta", type=float, default=1.0, help="Smooth-L1/Huber beta for vision flow loss; 0.0 uses raw MSE")
+    ap.add_argument("--p-drop-audio", type=float, default=0.0, help="Training-only per-sample probability to drop audio on A+V clips (keeps vision; mutually exclusive with vision drop)")
+    ap.add_argument("--p-drop-vision", type=float, default=0.0, help="Training-only per-sample probability to drop vision on A+V clips (keeps audio; mutually exclusive with audio drop)")
     args = ap.parse_args()
 
     rank, world_size, _, device = setup_ddp()
@@ -1216,6 +1263,8 @@ def main():
     win_v = deque(maxlen=25)
     win_a = deque(maxlen=25)
     win_v_cut = deque(maxlen=25)
+    win_drop_a = deque(maxlen=25)
+    win_drop_v = deque(maxlen=25)
 
     for step in range(start_step + 1, args.steps + 1):
         model.train()
@@ -1235,6 +1284,7 @@ def main():
         opt.zero_grad(set_to_none=True)
         acc = {"lm": 0.0, "v": 0.0, "a": 0.0, "v_cut": 0.0}
         n_lm = 0; n_v = 0; n_a = 0; n_v_cut = 0
+        n_drop_a = 0; n_drop_v = 0; n_samples = 0
         for _ in range(args.grad_accum):
             try:
                 b = next(it)
@@ -1243,10 +1293,14 @@ def main():
                 b = next(it)
             B = len(b["ticks_per_clip"])
             is_rt = b["is_rt"].to(device)
-            # 15% Blind + 15% Deaf modality dropout on A/V clips (RealTalk + FineVideo) to force true multimodal usage
-            u = torch.rand(B, device=device)
-            drop_v = is_rt & (u < 0.15)
-            drop_a = b["drop_a"].to(device) | (is_rt & (u >= 0.15) & (u < 0.30))
+            # 15% Blind + 15% Deaf baseline + optional --p-drop-audio/--p-drop-vision
+            # training-only modality dropout (never applied in eval_heldout_realtalk).
+            drop_v, drop_a = sample_modality_dropout(
+                is_rt, b["drop_a"].to(device), args.p_drop_audio, args.p_drop_vision
+            )
+            n_drop_a += int(drop_a.sum().item())
+            n_drop_v += int(drop_v.sum().item())
+            n_samples += B
 
             with torch.amp.autocast("cuda", dtype=torch.bfloat16):
                 if cache_mode:
@@ -1295,15 +1349,19 @@ def main():
         if n_a:
             win_a.append(acc["a"] / n_a)
         win_v_cut.append(acc["v_cut"] / max(1, n_v_cut))
+        win_drop_a.append(n_drop_a / max(1, n_samples))
+        win_drop_v.append(n_drop_v / max(1, n_samples))
         if is_main and step % 25 == 0:
             el = time.time() - t0
             log_lm = sum(win_lm) / max(1, len(win_lm))
             log_v = sum(win_v) / max(1, len(win_v))
             log_a = sum(win_a) / max(1, len(win_a))
             log_v_cut = sum(win_v_cut) / max(1, len(win_v_cut))
-            print(f"[v12] step={step:4d}/{args.steps} | lm={log_lm:.4f} | v_flow={log_v:.4f} | a_flow={log_a:.4f} | v_cut={log_v_cut:.4f} | bb={'ON' if bb_active else 'FRZ'} | {el:.1f}s ({el/max(1, step - steps_at_start):.2f}s/st)", flush=True)
+            log_drop_a = sum(win_drop_a) / max(1, len(win_drop_a))
+            log_drop_v = sum(win_drop_v) / max(1, len(win_drop_v))
+            print(f"[v12] step={step:4d}/{args.steps} | lm={log_lm:.4f} | v_flow={log_v:.4f} | a_flow={log_a:.4f} | v_cut={log_v_cut:.4f} | drop_a={log_drop_a:.3f} | drop_v={log_drop_v:.3f} | bb={'ON' if bb_active else 'FRZ'} | {el:.1f}s ({el/max(1, step - steps_at_start):.2f}s/st)", flush=True)
             if wb is not None:
-                wb.log({"train/lm_loss": log_lm, "train/v_flow": log_v, "train/a_flow": log_a, "train/v_cut_frac": log_v_cut, "train/lr": args.lr * scale}, step=step)
+                wb.log({"train/lm_loss": log_lm, "train/v_flow": log_v, "train/a_flow": log_a, "train/v_cut_frac": log_v_cut, "train/drop_audio_frac": log_drop_a, "train/drop_vision_frac": log_drop_v, "train/lr": args.lr * scale}, step=step)
 
         if (step % args.eval_every == 0 or step == args.steps):
             ev = None
