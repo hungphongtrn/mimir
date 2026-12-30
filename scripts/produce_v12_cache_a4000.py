@@ -33,8 +33,10 @@ import os
 import random
 import re
 import sys
+import threading
 import time
-from collections import OrderedDict
+from collections import OrderedDict, deque
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from pathlib import Path
 from typing import Callable, Dict, Iterable, List, Optional, Tuple
@@ -86,12 +88,44 @@ def parse_args():
     ap.add_argument("--realtalk-windows-per-video", type=int, default=0, help="0=all non-overlapping windows")
     ap.add_argument("--max-clips-per-dataset", type=int, default=0, help="Debug/testing cap (0=unlimited)")
 
-    ap.add_argument("--encode-batch-va", type=int, default=4, help="Clips per encode batch for V+A datasets")
-    ap.add_argument("--encode-batch-audio", type=int, default=16, help="Clips per encode batch for A-only datasets")
-    ap.add_argument("--frame-batch", type=int, default=16, help="DINOv2 frames per forward (A4000 VRAM-safe <12GB)")
-    ap.add_argument("--audio-batch", type=int, default=4, help="WavLM clips per forward")
+    ap.add_argument("--encode-batch-va", type=int, default=None,
+                    help="Clips per encode batch for V+A datasets (default 4; 16 with --fast-a4000)")
+    ap.add_argument("--encode-batch-audio", type=int, default=None,
+                    help="Clips per encode batch for A-only datasets (default 16; 32 with --fast-a4000)")
+    ap.add_argument("--frame-batch", type=int, default=None,
+                    help="DINOv2 frames per forward (default 16; 128 with --fast-a4000)")
+    ap.add_argument("--audio-batch", type=int, default=None,
+                    help="WavLM clips per forward (default 4; 32 with --fast-a4000)")
+    ap.add_argument("--fast-a4000", action="store_true",
+                    help="Hardware-saturation preset for RTX A4000 (batched encode + threaded CPU decode prefetch)")
+    ap.add_argument("--decode-workers", type=int, default=None,
+                    help="Threaded CPU decode prefetch workers (default 0; 4 with --fast-a4000; 0=disabled)")
+    ap.add_argument("--decode-prefetch", type=int, default=None,
+                    help="Max in-flight prefetched decodes (default 0; 8 with --fast-a4000; 0=disabled)")
     ap.add_argument("--log-every-s", type=float, default=15.0)
-    return ap.parse_args()
+    args = ap.parse_args()
+    if args.fast_a4000:
+        defaults = {
+            "frame_batch": 128,
+            "encode_batch_va": 16,
+            "encode_batch_audio": 32,
+            "audio_batch": 32,
+            "decode_workers": 4,
+            "decode_prefetch": 8,
+        }
+    else:
+        defaults = {
+            "frame_batch": 16,
+            "encode_batch_va": 4,
+            "encode_batch_audio": 16,
+            "audio_batch": 4,
+            "decode_workers": 0,
+            "decode_prefetch": 0,
+        }
+    for key, val in defaults.items():
+        if getattr(args, key) is None:
+            setattr(args, key, val)
+    return args
 
 
 # ---------------------------------------------------------------------------
@@ -1286,8 +1320,107 @@ def _decode_task(task: dict, tok, num_ticks: int, ctx: dict) -> Optional[dict]:
     if kind == "multidialog":
         return _decode_multidialog(task, tok, num_ticks)
     if kind == "stress":
-        return _decode_stress(task, ctx["st_ds"], tok, num_ticks)
+        lock = ctx.get("st_ds_lock")
+        if lock is None:
+            return _decode_stress(task, ctx["st_ds"], tok, num_ticks)
+        with lock:
+            return _decode_stress(task, ctx["st_ds"], tok, num_ticks)
     raise ValueError(f"Unknown task kind: {kind}")
+
+
+class OrderedDecodePrefetcher:
+    """Bounded ordered CPU decode prefetch with FineVideo event barriers."""
+
+    def __init__(self, gen, decode_fn, max_workers: int = 0, max_prefetch: int = 0):
+        self.gen = iter(gen)
+        self.decode_fn = decode_fn
+        self.max_workers = max(0, int(max_workers))
+        self.max_prefetch = max(0, int(max_prefetch))
+        self.enabled = self.max_workers > 1 and self.max_prefetch > 0
+        self.can_fetch: Optional[Callable[[], bool]] = None
+        self._executor: Optional[ThreadPoolExecutor] = None
+        if self.enabled:
+            self._executor = ThreadPoolExecutor(
+                max_workers=self.max_workers, thread_name_prefix="v12-decode"
+            )
+        self._pending: deque = deque()
+        self._gen_done = False
+        self._event_barrier = False
+        self._returned_event = False
+        self._closed = False
+
+    def pending_clip_count(self) -> int:
+        return sum(1 for _task, _fut, is_event in self._pending if not is_event)
+
+    def has_pending_event(self) -> bool:
+        return any(is_event for _task, _fut, is_event in self._pending)
+
+    def _fill(self):
+        if self._closed:
+            return
+        limit = self.max_prefetch if self.enabled else 1
+        while not self._gen_done and not self._event_barrier and len(self._pending) < limit:
+            if self.can_fetch is not None and not self.can_fetch():
+                break
+            try:
+                task = next(self.gen)
+            except StopIteration:
+                self._gen_done = True
+                break
+            if isinstance(task, dict) and task.get("_event"):
+                self._pending.append((task, None, True))
+                self._event_barrier = True
+                break
+            if self.enabled:
+                fut = self._executor.submit(self.decode_fn, task)
+                self._pending.append((task, fut, False))
+            else:
+                self._pending.append((task, None, False))
+                break
+
+    def next_item(self):
+        if self._returned_event:
+            self._returned_event = False
+            self._event_barrier = False
+        self._fill()
+        if not self._pending:
+            raise StopIteration
+        task, fut, is_event = self._pending.popleft()
+        if is_event:
+            # Keep the barrier armed until the next call so the consumer can
+            # process (finalize/delete) the event before later tasks decode.
+            self._returned_event = True
+            return ("event", task, None)
+        if fut is None:
+            try:
+                decoded = self.decode_fn(task)
+            except Exception as e:
+                return ("error", task, e)
+            return ("clip", task, decoded)
+        try:
+            decoded = fut.result()
+        except Exception as e:
+            return ("error", task, e)
+        return ("clip", task, decoded)
+
+    def close(self, cancel: bool = False):
+        if self._closed:
+            return
+        self._closed = True
+        self._pending.clear()
+        ex = self._executor
+        self._executor = None
+        if ex is not None:
+            try:
+                ex.shutdown(wait=True, cancel_futures=bool(cancel))
+            except TypeError:
+                ex.shutdown(wait=True)
+
+
+def _close_prefetcher(st: dict, cancel: bool = False):
+    prefetcher = st.pop("prefetcher", None)
+    if prefetcher is not None:
+        prefetcher.close(cancel=cancel)
 
 
 def _run_turn(st: dict, n_budget: int, tok, encoder: FeatureEncoder, stats: Stats,
@@ -1296,61 +1429,85 @@ def _run_turn(st: dict, n_budget: int, tok, encoder: FeatureEncoder, stats: Stat
     gen = st["gen"]
     buffer: List[dict] = []
     attempted = 0
-    while attempted < n_budget and not st["exhausted"]:
-        try:
-            task = next(gen)
-        except StopIteration:
-            st["exhausted"] = True
-            break
-        if task.get("_event") == "finevideo_parquet_done":
-            # Drain pending decoded clips + flush writer so every clip from this
-            # parquet is atomically published before we verify & delete raw.
-            if buffer:
+    prefetcher = st.get("prefetcher")
+    if prefetcher is None:
+        def _decode(task):
+            return _decode_task(task, tok, args.num_ticks, ctx)
+        prefetcher = OrderedDecodePrefetcher(
+            gen, _decode,
+            max_workers=getattr(args, "decode_workers", 0),
+            max_prefetch=getattr(args, "decode_prefetch", 0),
+        )
+        if args.max_clips_per_dataset:
+            prefetcher.can_fetch = (
+                lambda: st["attempted"] + prefetcher.pending_clip_count() < args.max_clips_per_dataset
+            )
+        st["prefetcher"] = prefetcher
+    try:
+        while attempted < n_budget and not st["exhausted"]:
+            if (args.max_clips_per_dataset
+                    and st["attempted"] >= args.max_clips_per_dataset
+                    and not prefetcher.has_pending_event()):
+                st["exhausted"] = True
+                break
+            try:
+                kind, task, payload = prefetcher.next_item()
+            except StopIteration:
+                st["exhausted"] = True
+                break
+            if kind == "event":
+                # Drain pending decoded clips + flush writer so every clip from this
+                # parquet is atomically published before we verify & delete raw.
+                if buffer:
+                    _encode_and_add(buffer, writer, encoder, stats, device)
+                    buffer.clear()
+                entry = writer.flush()
+                if entry is not None:
+                    _log_shard(writer.dataset, entry, stats, device)
+                finalizer = st.get("finalize_parquet")
+                ok = True
+                if finalizer is not None:
+                    try:
+                        ok = bool(finalizer(task))
+                    except Exception as e:
+                        ok = False
+                        print(f"[produce] WARNING: FineVideo finalize failed for {task.get('name')}: {e}", flush=True)
+                task["_finalized_ok"] = ok
+                continue
+            if writer.is_done(task["clip_id"]):
+                continue
+            if args.max_clips_per_dataset and st["attempted"] >= args.max_clips_per_dataset:
+                st["exhausted"] = True
+                break
+            attempted += 1
+            st["attempted"] += 1
+            if kind == "error":
+                print(f"[produce] WARNING: decode failed for {task['clip_id']}: {payload}", flush=True)
+                decoded = None
+            else:
+                decoded = payload
+            if decoded is None:
+                writer.mark_skipped(task["clip_id"], "decode_failed")
+                stats.skipped[writer.dataset] += 1
+                continue
+            buffer.append(decoded)
+            if len(buffer) >= st["encode_batch"]:
                 _encode_and_add(buffer, writer, encoder, stats, device)
                 buffer.clear()
+        if buffer:
+            _encode_and_add(buffer, writer, encoder, stats, device)
+            buffer.clear()
+        if writer.skipped_dirty:
+            writer.persist_index()
+        if st["exhausted"]:
+            _close_prefetcher(st, cancel=True)
             entry = writer.flush()
             if entry is not None:
                 _log_shard(writer.dataset, entry, stats, device)
-            finalizer = st.get("finalize_parquet")
-            ok = True
-            if finalizer is not None:
-                try:
-                    ok = bool(finalizer(task))
-                except Exception as e:
-                    ok = False
-                    print(f"[produce] WARNING: FineVideo finalize failed for {task.get('name')}: {e}", flush=True)
-            task["_finalized_ok"] = ok
-            continue
-        if writer.is_done(task["clip_id"]):
-            continue
-        if args.max_clips_per_dataset and st["attempted"] >= args.max_clips_per_dataset:
-            st["exhausted"] = True
-            break
-        attempted += 1
-        st["attempted"] += 1
-        try:
-            decoded = _decode_task(task, tok, args.num_ticks, ctx)
-        except Exception as e:
-            print(f"[produce] WARNING: decode failed for {task['clip_id']}: {e}", flush=True)
-            decoded = None
-        if decoded is None:
-            writer.mark_skipped(task["clip_id"], "decode_failed")
-            stats.skipped[writer.dataset] += 1
-            continue
-        buffer.append(decoded)
-        if len(buffer) >= st["encode_batch"]:
-            _encode_and_add(buffer, writer, encoder, stats, device)
-            buffer.clear()
-    if buffer:
-        _encode_and_add(buffer, writer, encoder, stats, device)
-        buffer.clear()
-    if writer.skipped_dirty:
-        writer.persist_index()
-    if st["exhausted"]:
-        entry = writer.flush()
-        if entry is not None:
-            _log_shard(writer.dataset, entry, stats, device)
-        print(f"[produce] dataset={writer.dataset} EXHAUSTED | {stats.format_rate()}", flush=True)
+            print(f"[produce] dataset={writer.dataset} EXHAUSTED | {stats.format_rate()}", flush=True)
+    except BaseException:
+        _close_prefetcher(st, cancel=True)
+        raise
 
 
 def process_val_priority(cache_dir: Path, tok, encoder: FeatureEncoder, stats: Stats,
@@ -1416,7 +1573,11 @@ def main():
     print(
         f"[produce] Mimir v12 cache producer | cache={cache_dir} device={device} "
         f"llm_tok={args.llm} datasets={args.datasets} | clips/shard va={args.clips_per_shard_va} "
-        f"a-only={args.clips_per_shard_audio} (override={args.clips_per_shard})",
+        f"a-only={args.clips_per_shard_audio} (override={args.clips_per_shard}) | "
+        f"fast_a4000={args.fast_a4000} frame_batch={args.frame_batch} "
+        f"audio_batch={args.audio_batch} encode_batch_va={args.encode_batch_va} "
+        f"encode_batch_audio={args.encode_batch_audio} decode_workers={args.decode_workers} "
+        f"decode_prefetch={args.decode_prefetch}",
         flush=True,
     )
 
@@ -1430,7 +1591,7 @@ def main():
             raise ValueError(f"Unknown dataset in --datasets: {d} (valid: {sorted(valid_known)})")
 
     stats = Stats(["realtalk_val"] + selected)
-    ctx: dict = {}
+    ctx: dict = {"st_ds_lock": threading.Lock()}
 
     # -------- Priority 0: held-out RealTalk validation shard --------
     if not args.no_val:
@@ -1507,22 +1668,26 @@ def main():
 
     active = [st for st in states]
     round_idx = 0
-    while active:
-        round_idx += 1
-        for st in list(active):
-            if st["exhausted"]:
-                continue
-            _run_turn(st, st["chunk"], tok, encoder, stats, device, args, ctx)
-            now = time.time()
-            if now - stats.last_log >= args.log_every_s:
-                gpu_peak = torch.cuda.max_memory_allocated() / 1e9 if device.type == "cuda" else 0.0
-                print(
-                    f"[produce] round={round_idx} {stats.format_rate()} | pending="
-                    f"{ {s['name']: len(s['writer'].pending) for s in active} } | gpu_peak={gpu_peak:.2f}GB",
-                    flush=True,
-                )
-                stats.last_log = now
-        active = [st for st in active if not st["exhausted"]]
+    try:
+        while active:
+            round_idx += 1
+            for st in list(active):
+                if st["exhausted"]:
+                    continue
+                _run_turn(st, st["chunk"], tok, encoder, stats, device, args, ctx)
+                now = time.time()
+                if now - stats.last_log >= args.log_every_s:
+                    gpu_peak = torch.cuda.max_memory_allocated() / 1e9 if device.type == "cuda" else 0.0
+                    print(
+                        f"[produce] round={round_idx} {stats.format_rate()} | pending="
+                        f"{ {s['name']: len(s['writer'].pending) for s in active} } | gpu_peak={gpu_peak:.2f}GB",
+                        flush=True,
+                    )
+                    stats.last_log = now
+            active = [st for st in active if not st["exhausted"]]
+    finally:
+        for st in states:
+            _close_prefetcher(st, cancel=True)
 
     # Final flush safety (should already be flushed on exhaustion)
     for st in states:
