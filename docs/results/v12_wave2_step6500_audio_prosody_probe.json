@@ -1,0 +1,943 @@
+{
+  "probe": "v12_audio_prosody_emergent_probe",
+  "ckpt": "checkpoints/v12_smollm2_360m_wave2_real_cache/step_06500_best.pt",
+  "step": 6500,
+  "device": "cuda",
+  "seed": 42,
+  "batch_size": 16,
+  "elapsed_s": 128.9,
+  "same_transcript_esd": {
+    "n_utterances": 800,
+    "n_transcript_groups": 16,
+    "n_speakers": 10,
+    "speakers": [
+      "0011",
+      "0012",
+      "0013",
+      "0014",
+      "0015",
+      "0016",
+      "0017",
+      "0018",
+      "0019",
+      "0020"
+    ],
+    "emotions": [
+      "anger",
+      "happiness",
+      "neutral",
+      "sadness",
+      "surprise"
+    ],
+    "per_class_counts": {
+      "anger": 160,
+      "happiness": 160,
+      "neutral": 160,
+      "sadness": 160,
+      "surprise": 160
+    },
+    "all_groups_span_all_5_emotions": true,
+    "text_prior_chance_acc": 20.0,
+    "missing_f0_filled": 0
+  },
+  "killtest_same_words": {
+    "protocol": "ESD English unseen speakers 0011..0020; exact same transcript across all 5 emotions per speaker; speaker-grouped 5-fold GroupKFold; StandardScaler + LogisticRegression(C=0.1); text prior is exactly chance (20%).",
+    "n": 800,
+    "n_transcript_groups": 16,
+    "n_speakers": 10,
+    "classes": [
+      "anger",
+      "happiness",
+      "neutral",
+      "sadness",
+      "surprise"
+    ],
+    "chance_acc": 20.0,
+    "text_prior_redundant": true,
+    "WavLM_L12_meanpool": {
+      "n": 800,
+      "n_speakers": 10,
+      "folds": 5,
+      "acc": 68.62,
+      "acc_std": 4.86,
+      "macro_f1": 67.9,
+      "macro_f1_std": 4.6,
+      "oof_acc": 68.62,
+      "oof_macro_f1": 68.46,
+      "per_fold_acc": [
+        73.12,
+        63.12,
+        65.0,
+        75.62,
+        66.25
+      ],
+      "per_fold_macro_f1": [
+        71.64,
+        62.32,
+        64.42,
+        74.71,
+        66.42
+      ]
+    },
+    "Mimir_v12_AUD_hidden_last": {
+      "n": 800,
+      "n_speakers": 10,
+      "folds": 5,
+      "acc": 52.37,
+      "acc_std": 2.99,
+      "macro_f1": 51.94,
+      "macro_f1_std": 3.64,
+      "oof_acc": 52.38,
+      "oof_macro_f1": 52.17,
+      "per_fold_acc": [
+        55.62,
+        46.88,
+        52.5,
+        52.5,
+        54.37
+      ],
+      "per_fold_macro_f1": [
+        54.48,
+        45.25,
+        52.17,
+        52.03,
+        55.79
+      ]
+    },
+    "Mimir_v12_BOT_hidden_last": {
+      "n": 800,
+      "n_speakers": 10,
+      "folds": 5,
+      "acc": 46.0,
+      "acc_std": 1.56,
+      "macro_f1": 45.4,
+      "macro_f1_std": 1.81,
+      "oof_acc": 46.0,
+      "oof_macro_f1": 45.82,
+      "per_fold_acc": [
+        45.62,
+        46.88,
+        43.12,
+        47.5,
+        46.88
+      ],
+      "per_fold_macro_f1": [
+        43.87,
+        46.52,
+        42.67,
+        46.5,
+        47.41
+      ]
+    }
+  },
+  "layer_prosody_retention_r2": {
+    "protocol": "GroupKFold by speaker (5 folds); StandardScaler + Ridge(alpha=100.0); R^2 computed on pooled OOF predictions. LLM layer L = output of transformer layer L (hidden_states[L+1]).",
+    "targets": [
+      "rms_mean_db",
+      "rms_std_db",
+      "f0_median_hz",
+      "voiced_fraction",
+      "speaking_rate_syl_per_s"
+    ],
+    "sources": {
+      "raw_wavlm_L12": {
+        "rms_mean_db": {
+          "oof_r2": 0.334,
+          "per_fold_r2": [
+            -0.0055,
+            0.6653,
+            0.5012,
+            0.0874,
+            0.3111
+          ],
+          "fold_r2_mean": 0.3119,
+          "fold_r2_std": 0.2497
+        },
+        "rms_std_db": {
+          "oof_r2": 0.0646,
+          "per_fold_r2": [
+            0.1891,
+            -0.4944,
+            0.0145,
+            0.2326,
+            0.2085
+          ],
+          "fold_r2_mean": 0.03,
+          "fold_r2_std": 0.2733
+        },
+        "f0_median_hz": {
+          "oof_r2": 0.6841,
+          "per_fold_r2": [
+            0.7403,
+            0.5319,
+            0.757,
+            0.4562,
+            0.5994
+          ],
+          "fold_r2_mean": 0.617,
+          "fold_r2_std": 0.1168
+        },
+        "voiced_fraction": {
+          "oof_r2": 0.4791,
+          "per_fold_r2": [
+            -0.2127,
+            0.7688,
+            0.689,
+            0.4974,
+            0.7778
+          ],
+          "fold_r2_mean": 0.504,
+          "fold_r2_std": 0.3723
+        },
+        "speaking_rate_syl_per_s": {
+          "oof_r2": 0.2784,
+          "per_fold_r2": [
+            0.187,
+            0.3805,
+            0.3576,
+            0.0278,
+            0.3524
+          ],
+          "fold_r2_mean": 0.2611,
+          "fold_r2_std": 0.1355
+        }
+      },
+      "llm_layer_00_AUD": {
+        "rms_mean_db": {
+          "oof_r2": 0.3241,
+          "per_fold_r2": [
+            -0.1038,
+            0.7052,
+            0.4816,
+            0.0656,
+            0.3796
+          ],
+          "fold_r2_mean": 0.3056,
+          "fold_r2_std": 0.2903
+        },
+        "rms_std_db": {
+          "oof_r2": 0.0299,
+          "per_fold_r2": [
+            0.147,
+            -0.5392,
+            0.0022,
+            0.1574,
+            0.2129
+          ],
+          "fold_r2_mean": -0.0039,
+          "fold_r2_std": 0.2765
+        },
+        "f0_median_hz": {
+          "oof_r2": 0.6714,
+          "per_fold_r2": [
+            0.7877,
+            0.4788,
+            0.7193,
+            0.406,
+            0.552
+          ],
+          "fold_r2_mean": 0.5888,
+          "fold_r2_std": 0.1438
+        },
+        "voiced_fraction": {
+          "oof_r2": 0.4723,
+          "per_fold_r2": [
+            -0.2381,
+            0.7682,
+            0.6338,
+            0.5371,
+            0.7965
+          ],
+          "fold_r2_mean": 0.4995,
+          "fold_r2_std": 0.3805
+        },
+        "speaking_rate_syl_per_s": {
+          "oof_r2": 0.2977,
+          "per_fold_r2": [
+            0.1427,
+            0.3441,
+            0.4357,
+            0.1551,
+            0.3367
+          ],
+          "fold_r2_mean": 0.2829,
+          "fold_r2_std": 0.1149
+        }
+      },
+      "llm_layer_08_AUD": {
+        "rms_mean_db": {
+          "oof_r2": 0.2797,
+          "per_fold_r2": [
+            -0.0903,
+            0.6299,
+            0.491,
+            -0.0014,
+            0.2546
+          ],
+          "fold_r2_mean": 0.2568,
+          "fold_r2_std": 0.2761
+        },
+        "rms_std_db": {
+          "oof_r2": 0.0228,
+          "per_fold_r2": [
+            0.1233,
+            -0.3828,
+            -0.0345,
+            0.114,
+            0.1275
+          ],
+          "fold_r2_mean": -0.0105,
+          "fold_r2_std": 0.1958
+        },
+        "f0_median_hz": {
+          "oof_r2": 0.6256,
+          "per_fold_r2": [
+            0.7632,
+            0.4287,
+            0.6818,
+            0.2835,
+            0.4819
+          ],
+          "fold_r2_mean": 0.5278,
+          "fold_r2_std": 0.1736
+        },
+        "voiced_fraction": {
+          "oof_r2": 0.4943,
+          "per_fold_r2": [
+            -0.147,
+            0.7399,
+            0.6921,
+            0.5593,
+            0.7253
+          ],
+          "fold_r2_mean": 0.5139,
+          "fold_r2_std": 0.3366
+        },
+        "speaking_rate_syl_per_s": {
+          "oof_r2": 0.2313,
+          "per_fold_r2": [
+            0.131,
+            0.2669,
+            0.3696,
+            0.0209,
+            0.2608
+          ],
+          "fold_r2_mean": 0.2098,
+          "fold_r2_std": 0.1211
+        }
+      },
+      "llm_layer_16_AUD": {
+        "rms_mean_db": {
+          "oof_r2": 0.2449,
+          "per_fold_r2": [
+            -0.1029,
+            0.5682,
+            0.4665,
+            -0.0707,
+            0.2348
+          ],
+          "fold_r2_mean": 0.2192,
+          "fold_r2_std": 0.2724
+        },
+        "rms_std_db": {
+          "oof_r2": 0.0958,
+          "per_fold_r2": [
+            0.2031,
+            -0.1724,
+            0.0689,
+            0.0492,
+            0.0676
+          ],
+          "fold_r2_mean": 0.0433,
+          "fold_r2_std": 0.1211
+        },
+        "f0_median_hz": {
+          "oof_r2": 0.5671,
+          "per_fold_r2": [
+            0.7094,
+            0.2747,
+            0.6322,
+            0.2026,
+            0.4673
+          ],
+          "fold_r2_mean": 0.4572,
+          "fold_r2_std": 0.1962
+        },
+        "voiced_fraction": {
+          "oof_r2": 0.4476,
+          "per_fold_r2": [
+            -0.2298,
+            0.6516,
+            0.6575,
+            0.5695,
+            0.6801
+          ],
+          "fold_r2_mean": 0.4658,
+          "fold_r2_std": 0.3498
+        },
+        "speaking_rate_syl_per_s": {
+          "oof_r2": 0.1498,
+          "per_fold_r2": [
+            -0.0046,
+            0.2656,
+            0.2497,
+            -0.0342,
+            0.1886
+          ],
+          "fold_r2_mean": 0.133,
+          "fold_r2_std": 0.1274
+        }
+      },
+      "llm_layer_24_AUD": {
+        "rms_mean_db": {
+          "oof_r2": 0.2433,
+          "per_fold_r2": [
+            -0.1873,
+            0.5564,
+            0.3718,
+            0.053,
+            0.2874
+          ],
+          "fold_r2_mean": 0.2162,
+          "fold_r2_std": 0.2586
+        },
+        "rms_std_db": {
+          "oof_r2": 0.0344,
+          "per_fold_r2": [
+            0.1887,
+            -0.4651,
+            0.0568,
+            0.0867,
+            -0.0231
+          ],
+          "fold_r2_mean": -0.0312,
+          "fold_r2_std": 0.2273
+        },
+        "f0_median_hz": {
+          "oof_r2": 0.523,
+          "per_fold_r2": [
+            0.6721,
+            0.2205,
+            0.6177,
+            0.1434,
+            0.3596
+          ],
+          "fold_r2_mean": 0.4027,
+          "fold_r2_std": 0.2103
+        },
+        "voiced_fraction": {
+          "oof_r2": 0.4413,
+          "per_fold_r2": [
+            -0.2562,
+            0.6416,
+            0.63,
+            0.5894,
+            0.7049
+          ],
+          "fold_r2_mean": 0.4619,
+          "fold_r2_std": 0.361
+        },
+        "speaking_rate_syl_per_s": {
+          "oof_r2": 0.212,
+          "per_fold_r2": [
+            0.0662,
+            0.2586,
+            0.3253,
+            0.0397,
+            0.281
+          ],
+          "fold_r2_mean": 0.1942,
+          "fold_r2_std": 0.1176
+        }
+      },
+      "llm_layer_31_AUD": {
+        "rms_mean_db": {
+          "oof_r2": 0.2569,
+          "per_fold_r2": [
+            -0.2125,
+            0.6453,
+            0.4402,
+            0.0196,
+            0.2841
+          ],
+          "fold_r2_mean": 0.2354,
+          "fold_r2_std": 0.3032
+        },
+        "rms_std_db": {
+          "oof_r2": 0.1097,
+          "per_fold_r2": [
+            0.2542,
+            -0.0666,
+            -0.0043,
+            0.0189,
+            -0.0215
+          ],
+          "fold_r2_mean": 0.0361,
+          "fold_r2_std": 0.1126
+        },
+        "f0_median_hz": {
+          "oof_r2": 0.5049,
+          "per_fold_r2": [
+            0.5946,
+            0.2138,
+            0.6173,
+            0.1587,
+            0.4048
+          ],
+          "fold_r2_mean": 0.3978,
+          "fold_r2_std": 0.1887
+        },
+        "voiced_fraction": {
+          "oof_r2": 0.3679,
+          "per_fold_r2": [
+            -0.4344,
+            0.5759,
+            0.6154,
+            0.572,
+            0.6357
+          ],
+          "fold_r2_mean": 0.3929,
+          "fold_r2_std": 0.4144
+        },
+        "speaking_rate_syl_per_s": {
+          "oof_r2": 0.2129,
+          "per_fold_r2": [
+            0.1524,
+            0.2973,
+            0.2219,
+            0.0811,
+            0.2147
+          ],
+          "fold_r2_mean": 0.1935,
+          "fold_r2_std": 0.0726
+        }
+      },
+      "llm_layer_00_BOT": {
+        "rms_mean_db": {
+          "oof_r2": 0.3481,
+          "per_fold_r2": [
+            -0.0172,
+            0.643,
+            0.454,
+            0.1071,
+            0.4463
+          ],
+          "fold_r2_mean": 0.3266,
+          "fold_r2_std": 0.2438
+        },
+        "rms_std_db": {
+          "oof_r2": 0.1586,
+          "per_fold_r2": [
+            0.2313,
+            -0.0566,
+            0.0681,
+            0.187,
+            0.2259
+          ],
+          "fold_r2_mean": 0.1311,
+          "fold_r2_std": 0.1108
+        },
+        "f0_median_hz": {
+          "oof_r2": 0.5623,
+          "per_fold_r2": [
+            0.6517,
+            0.3495,
+            0.6111,
+            0.3014,
+            0.4846
+          ],
+          "fold_r2_mean": 0.4796,
+          "fold_r2_std": 0.1383
+        },
+        "voiced_fraction": {
+          "oof_r2": 0.4915,
+          "per_fold_r2": [
+            -0.1862,
+            0.6799,
+            0.6711,
+            0.6702,
+            0.7491
+          ],
+          "fold_r2_mean": 0.5168,
+          "fold_r2_std": 0.3527
+        },
+        "speaking_rate_syl_per_s": {
+          "oof_r2": 0.3108,
+          "per_fold_r2": [
+            0.2477,
+            0.3868,
+            0.442,
+            0.0878,
+            0.2902
+          ],
+          "fold_r2_mean": 0.2909,
+          "fold_r2_std": 0.1226
+        }
+      },
+      "llm_layer_08_BOT": {
+        "rms_mean_db": {
+          "oof_r2": 0.1755,
+          "per_fold_r2": [
+            -0.3379,
+            0.5437,
+            0.3567,
+            0.0027,
+            0.1746
+          ],
+          "fold_r2_mean": 0.148,
+          "fold_r2_std": 0.3027
+        },
+        "rms_std_db": {
+          "oof_r2": 0.0214,
+          "per_fold_r2": [
+            0.1353,
+            -0.213,
+            -0.0647,
+            -0.045,
+            0.0189
+          ],
+          "fold_r2_mean": -0.0337,
+          "fold_r2_std": 0.1136
+        },
+        "f0_median_hz": {
+          "oof_r2": 0.597,
+          "per_fold_r2": [
+            0.6916,
+            0.35,
+            0.6722,
+            0.3902,
+            0.4621
+          ],
+          "fold_r2_mean": 0.5132,
+          "fold_r2_std": 0.1425
+        },
+        "voiced_fraction": {
+          "oof_r2": 0.4089,
+          "per_fold_r2": [
+            -0.3318,
+            0.6715,
+            0.5888,
+            0.6272,
+            0.5975
+          ],
+          "fold_r2_mean": 0.4307,
+          "fold_r2_std": 0.3823
+        },
+        "speaking_rate_syl_per_s": {
+          "oof_r2": 0.1661,
+          "per_fold_r2": [
+            0.0029,
+            0.2891,
+            0.3149,
+            -0.0312,
+            0.1721
+          ],
+          "fold_r2_mean": 0.1496,
+          "fold_r2_std": 0.1425
+        }
+      },
+      "llm_layer_16_BOT": {
+        "rms_mean_db": {
+          "oof_r2": 0.2156,
+          "per_fold_r2": [
+            -0.2045,
+            0.5672,
+            0.3031,
+            -0.0649,
+            0.3387
+          ],
+          "fold_r2_mean": 0.1879,
+          "fold_r2_std": 0.2821
+        },
+        "rms_std_db": {
+          "oof_r2": 0.0039,
+          "per_fold_r2": [
+            0.0545,
+            -0.1205,
+            0.0134,
+            0.0159,
+            -0.0944
+          ],
+          "fold_r2_mean": -0.0262,
+          "fold_r2_std": 0.0684
+        },
+        "f0_median_hz": {
+          "oof_r2": 0.5226,
+          "per_fold_r2": [
+            0.6684,
+            0.3146,
+            0.5998,
+            0.113,
+            0.3457
+          ],
+          "fold_r2_mean": 0.4083,
+          "fold_r2_std": 0.2021
+        },
+        "voiced_fraction": {
+          "oof_r2": 0.4017,
+          "per_fold_r2": [
+            -0.326,
+            0.6231,
+            0.5893,
+            0.5355,
+            0.6821
+          ],
+          "fold_r2_mean": 0.4208,
+          "fold_r2_std": 0.3764
+        },
+        "speaking_rate_syl_per_s": {
+          "oof_r2": 0.1456,
+          "per_fold_r2": [
+            0.0245,
+            0.2343,
+            0.1492,
+            0.0438,
+            0.1906
+          ],
+          "fold_r2_mean": 0.1285,
+          "fold_r2_std": 0.0818
+        }
+      },
+      "llm_layer_24_BOT": {
+        "rms_mean_db": {
+          "oof_r2": 0.2095,
+          "per_fold_r2": [
+            -0.1108,
+            0.534,
+            0.3224,
+            -0.0494,
+            0.187
+          ],
+          "fold_r2_mean": 0.1766,
+          "fold_r2_std": 0.2378
+        },
+        "rms_std_db": {
+          "oof_r2": 0.0431,
+          "per_fold_r2": [
+            0.1272,
+            -0.0742,
+            0.0156,
+            -0.0886,
+            -0.027
+          ],
+          "fold_r2_mean": -0.0094,
+          "fold_r2_std": 0.0775
+        },
+        "f0_median_hz": {
+          "oof_r2": 0.4653,
+          "per_fold_r2": [
+            0.6754,
+            0.0554,
+            0.5542,
+            0.0006,
+            0.2969
+          ],
+          "fold_r2_mean": 0.3165,
+          "fold_r2_std": 0.266
+        },
+        "voiced_fraction": {
+          "oof_r2": 0.3796,
+          "per_fold_r2": [
+            -0.3379,
+            0.575,
+            0.5729,
+            0.5777,
+            0.5809
+          ],
+          "fold_r2_mean": 0.3937,
+          "fold_r2_std": 0.3658
+        },
+        "speaking_rate_syl_per_s": {
+          "oof_r2": 0.2408,
+          "per_fold_r2": [
+            0.1547,
+            0.2356,
+            0.3056,
+            0.1308,
+            0.272
+          ],
+          "fold_r2_mean": 0.2197,
+          "fold_r2_std": 0.0671
+        }
+      },
+      "llm_layer_31_BOT": {
+        "rms_mean_db": {
+          "oof_r2": 0.2333,
+          "per_fold_r2": [
+            -0.1471,
+            0.5516,
+            0.3988,
+            -0.0495,
+            0.2781
+          ],
+          "fold_r2_mean": 0.2064,
+          "fold_r2_std": 0.2652
+        },
+        "rms_std_db": {
+          "oof_r2": 0.1062,
+          "per_fold_r2": [
+            0.1832,
+            0.0047,
+            0.0058,
+            -0.1076,
+            0.2102
+          ],
+          "fold_r2_mean": 0.0592,
+          "fold_r2_std": 0.1198
+        },
+        "f0_median_hz": {
+          "oof_r2": 0.3987,
+          "per_fold_r2": [
+            0.538,
+            -0.0427,
+            0.4953,
+            -0.0477,
+            0.3648
+          ],
+          "fold_r2_mean": 0.2616,
+          "fold_r2_std": 0.2569
+        },
+        "voiced_fraction": {
+          "oof_r2": 0.3527,
+          "per_fold_r2": [
+            -0.4234,
+            0.5095,
+            0.6164,
+            0.5267,
+            0.6287
+          ],
+          "fold_r2_mean": 0.3716,
+          "fold_r2_std": 0.4003
+        },
+        "speaking_rate_syl_per_s": {
+          "oof_r2": 0.1583,
+          "per_fold_r2": [
+            -0.0487,
+            0.2835,
+            0.2889,
+            0.0454,
+            0.1584
+          ],
+          "fold_r2_mean": 0.1455,
+          "fold_r2_std": 0.1323
+        }
+      }
+    }
+  },
+  "layer_prosody_retention_summary_oof_r2": {
+    "raw_wavlm_L12": {
+      "rms_mean_db": 0.334,
+      "rms_std_db": 0.0646,
+      "f0_median_hz": 0.6841,
+      "voiced_fraction": 0.4791,
+      "speaking_rate_syl_per_s": 0.2784
+    },
+    "llm_layer_00_AUD": {
+      "rms_mean_db": 0.3241,
+      "rms_std_db": 0.0299,
+      "f0_median_hz": 0.6714,
+      "voiced_fraction": 0.4723,
+      "speaking_rate_syl_per_s": 0.2977
+    },
+    "llm_layer_08_AUD": {
+      "rms_mean_db": 0.2797,
+      "rms_std_db": 0.0228,
+      "f0_median_hz": 0.6256,
+      "voiced_fraction": 0.4943,
+      "speaking_rate_syl_per_s": 0.2313
+    },
+    "llm_layer_16_AUD": {
+      "rms_mean_db": 0.2449,
+      "rms_std_db": 0.0958,
+      "f0_median_hz": 0.5671,
+      "voiced_fraction": 0.4476,
+      "speaking_rate_syl_per_s": 0.1498
+    },
+    "llm_layer_24_AUD": {
+      "rms_mean_db": 0.2433,
+      "rms_std_db": 0.0344,
+      "f0_median_hz": 0.523,
+      "voiced_fraction": 0.4413,
+      "speaking_rate_syl_per_s": 0.212
+    },
+    "llm_layer_31_AUD": {
+      "rms_mean_db": 0.2569,
+      "rms_std_db": 0.1097,
+      "f0_median_hz": 0.5049,
+      "voiced_fraction": 0.3679,
+      "speaking_rate_syl_per_s": 0.2129
+    },
+    "llm_layer_00_BOT": {
+      "rms_mean_db": 0.3481,
+      "rms_std_db": 0.1586,
+      "f0_median_hz": 0.5623,
+      "voiced_fraction": 0.4915,
+      "speaking_rate_syl_per_s": 0.3108
+    },
+    "llm_layer_08_BOT": {
+      "rms_mean_db": 0.1755,
+      "rms_std_db": 0.0214,
+      "f0_median_hz": 0.597,
+      "voiced_fraction": 0.4089,
+      "speaking_rate_syl_per_s": 0.1661
+    },
+    "llm_layer_16_BOT": {
+      "rms_mean_db": 0.2156,
+      "rms_std_db": 0.0039,
+      "f0_median_hz": 0.5226,
+      "voiced_fraction": 0.4017,
+      "speaking_rate_syl_per_s": 0.1456
+    },
+    "llm_layer_24_BOT": {
+      "rms_mean_db": 0.2095,
+      "rms_std_db": 0.0431,
+      "f0_median_hz": 0.4653,
+      "voiced_fraction": 0.3796,
+      "speaking_rate_syl_per_s": 0.2408
+    },
+    "llm_layer_31_BOT": {
+      "rms_mean_db": 0.2333,
+      "rms_std_db": 0.1062,
+      "f0_median_hz": 0.3987,
+      "voiced_fraction": 0.3527,
+      "speaking_rate_syl_per_s": 0.1583
+    }
+  },
+  "prosody_target_stats": {
+    "rms_mean_db": {
+      "mean": -44.3328,
+      "std": 4.9005,
+      "min": -62.0758,
+      "max": -32.2665
+    },
+    "rms_std_db": {
+      "mean": 17.6226,
+      "std": 2.1293,
+      "min": 8.0808,
+      "max": 24.1068
+    },
+    "f0_median_hz": {
+      "mean": 215.6262,
+      "std": 59.27,
+      "min": 98.7654,
+      "max": 400.0
+    },
+    "voiced_fraction": {
+      "mean": 0.4918,
+      "std": 0.1183,
+      "min": 0.0935,
+      "max": 0.8591
+    },
+    "speaking_rate_syl_per_s": {
+      "mean": 2.8574,
+      "std": 0.5929,
+      "min": 0.9044,
+      "max": 4.911
+    }
+  },
+  "timings_s": {
+    "encode": 117.4,
+    "total": 128.9
+  },
+  "peak_vram_gib": 3.29
+}
