@@ -62,6 +62,192 @@ class FovealAttentionResampler(nn.Module):
         return self.out_ln(q)
 
 
+class FovealAttentionResamplerV2(nn.Module):
+    """Anti-collapse Foveal Resampler v2: 256 DINOv2 patches -> 16 anchored tokens.
+
+    Adds three anti-collapse mechanisms on top of v1:
+      1. Direct 4x4 spatial cell anchor skip: each patch grid is avg-pooled into
+         16 spatial cells [N, 16, 768] -> anchor_proj -> added to the 16 queries
+         through a learnable per-query residual gate, so query k is anchored to
+         spatial cell k and cannot collapse onto the same region.
+      2. One query self-attention + FFN block between xattn1 and xattn2 so the 16
+         queries coordinate while remaining distinct.
+      3. Optional diversity regularizer: mean squared off-diagonal cosine similarity
+         of the 16 xattn2 attention distributions (computed by
+         query_diversity_loss() when return_attn=True).
+    """
+
+    def __init__(self, n_queries: int = 16, in_dim: int = 768, d_model: int = 960, n_heads: int = 8):
+        super().__init__()
+        self.n_queries = n_queries
+        self.in_dim = in_dim
+        self.d_model = d_model
+        self.in_proj = nn.Sequential(nn.LayerNorm(in_dim), nn.Linear(in_dim, d_model))
+        self.patch_pos = nn.Parameter(torch.randn(1, 256, d_model) * 0.02)
+        self.queries = nn.Parameter(torch.randn(1, n_queries, d_model) * 0.02)
+
+        # 1. Direct 4x4 spatial cell anchor skip + learnable residual gate.
+        self.anchor_proj = nn.Sequential(nn.LayerNorm(in_dim), nn.Linear(in_dim, d_model))
+        self.anchor_gate = nn.Parameter(torch.ones(1, n_queries, 1))
+
+        # xattn1 + FFN
+        self.xattn1 = nn.MultiheadAttention(d_model, n_heads, batch_first=True)
+        self.ln_q1 = nn.LayerNorm(d_model)
+        self.ln_kv1 = nn.LayerNorm(d_model)
+        self.ffn1 = nn.Sequential(nn.LayerNorm(d_model), nn.Linear(d_model, d_model * 2), nn.SiLU(), nn.Linear(d_model * 2, d_model))
+
+        # 2. Query self-attention block between xattn1 and xattn2.
+        self.q_sa_ln = nn.LayerNorm(d_model)
+        self.q_self_attn = nn.MultiheadAttention(d_model, n_heads, batch_first=True)
+        self.q_sa_ffn = nn.Sequential(nn.LayerNorm(d_model), nn.Linear(d_model, d_model * 2), nn.SiLU(), nn.Linear(d_model * 2, d_model))
+
+        # xattn2 + FFN
+        self.xattn2 = nn.MultiheadAttention(d_model, n_heads, batch_first=True)
+        self.ln_q2 = nn.LayerNorm(d_model)
+        self.ln_kv2 = nn.LayerNorm(d_model)
+        self.ffn2 = nn.Sequential(nn.LayerNorm(d_model), nn.Linear(d_model, d_model * 2), nn.SiLU(), nn.Linear(d_model * 2, d_model))
+        self.out_ln = nn.LayerNorm(d_model)
+
+    def forward(self, patches: torch.Tensor, return_attn: bool = False):
+        """patches: [N, 256, 768] -> [N, 16, d_model] (or (out, xattn2_weights))."""
+        N = patches.shape[0]
+        kv = self.in_proj(patches) + self.patch_pos[:, : patches.shape[1], :]
+
+        # 16 spatial cells from [N, 16 rows, 16 cols, 768] -> 4x4 avg pool -> [N, 16, 768].
+        p = patches.shape[-1]
+        anchors = patches.reshape(N, 4, 4, 4, 4, p).mean(dim=(2, 4)).reshape(N, self.n_queries, p)
+        q = self.queries.expand(N, -1, -1) + self.anchor_gate * self.anchor_proj(anchors)
+
+        kv1 = self.ln_kv1(kv)
+        q = q + self.xattn1(self.ln_q1(q), kv1, kv1, need_weights=False)[0]
+        q = q + self.ffn1(q)
+
+        # 1 Query Self-Attention block between xattn1 and xattn2.
+        q_sa_in = self.q_sa_ln(q)
+        q = q + self.q_self_attn(q_sa_in, q_sa_in, q_sa_in, need_weights=False)[0]
+        q = q + self.q_sa_ffn(q)
+
+        kv2 = self.ln_kv2(kv)
+        w2 = None
+        if return_attn:
+            attn_out2, w2 = self.xattn2(
+                self.ln_q2(q), kv2, kv2, need_weights=True, average_attn_weights=True
+            )
+        else:
+            attn_out2 = self.xattn2(self.ln_q2(q), kv2, kv2, need_weights=False)[0]
+        q = q + attn_out2
+        q = q + self.ffn2(q)
+        out = self.out_ln(q)
+        if return_attn:
+            return out, w2
+        return out
+
+
+def query_diversity_loss(attn_weights: torch.Tensor) -> torch.Tensor:
+    """Mean squared off-diagonal cosine similarity of query attention distributions.
+
+    attn_weights: [N, Q, S] (e.g. xattn2 attention averaged over heads).
+    Returns scalar in [0, 1]; lower is more diverse/anti-collapsed.
+    """
+    if attn_weights is None or attn_weights.numel() == 0:
+        return attn_weights.new_zeros(()) if attn_weights is not None else torch.zeros(())
+    w = attn_weights.float()
+    w = w / w.sum(dim=-1, keepdim=True).clamp_min(1e-12)
+    n, q, _ = w.shape
+    if q < 2:
+        return w.new_zeros(())
+    wn = F.normalize(w, dim=-1, eps=1e-12)
+    sim = torch.bmm(wn, wn.transpose(1, 2))  # [N, Q, Q]
+    eye = torch.eye(q, device=w.device, dtype=torch.bool).unsqueeze(0)
+    off = sim.masked_select(~eye)
+    return (off * off).mean()
+
+
+def resolve_resampler_version(ckpt: dict) -> str:
+    """Read resampler version metadata from a checkpoint dict, defaulting to v1."""
+    v = None
+    if isinstance(ckpt, dict):
+        v = ckpt.get("resampler_version")
+        if not v and isinstance(ckpt.get("args"), dict):
+            v = ckpt["args"].get("vision_resampler")
+    return str(v or "v1").lower()
+
+
+def load_checkpoint_state_safe(
+    model: "MimirV12Live",
+    state: dict,
+    ckpt_resampler_version: Optional[str] = None,
+) -> dict:
+    """Load state_dict, cleanly skipping mismatched vision_resampler.* keys.
+
+    Used for v1 -> v2 warm swap: all LLM/audio/flow weights load, while the
+    incompatible vision_resampler.* keys are skipped and logged. Never raises on
+    shape-mismatched resampler keys; non-resampler shape mismatches are reported.
+    """
+    target = str(getattr(model, "vision_resampler_version", "v1")).lower()
+    src = str(ckpt_resampler_version or target).lower()
+    model_sd = model.state_dict()
+    filtered = {}
+    skipped_resampler = []
+    skipped_shape = []
+    skipped_unexpected = []
+    for k, v in state.items():
+        if k not in model_sd:
+            skipped_unexpected.append(k)
+            continue
+        if k.startswith("vision_resampler.") and src != target:
+            skipped_resampler.append(k)
+            continue
+        if tuple(v.shape) != tuple(model_sd[k].shape):
+            if k.startswith("vision_resampler."):
+                skipped_resampler.append(k)
+            else:
+                skipped_shape.append(k)
+            continue
+        filtered[k] = v
+
+    missing, unexpected = model.load_state_dict(filtered, strict=False)
+    frozen_prefixes = ("vision_resampler.", "dino.", "wavlm.")
+    missing_resampler = [k for k in missing if k.startswith("vision_resampler.")]
+    missing_frozen = [k for k in missing if k.startswith(("dino.", "wavlm."))]
+    missing_required = [k for k in missing if not k.startswith(frozen_prefixes)]
+    loaded_non_resampler = sum(1 for k in filtered if not k.startswith("vision_resampler."))
+    info = {
+        "src_resampler_version": src,
+        "target_resampler_version": target,
+        "resampler_changed": src != target,
+        "loaded": len(filtered),
+        "loaded_non_resampler": loaded_non_resampler,
+        "skipped_resampler_count": len(skipped_resampler),
+        "skipped_resampler_keys": sorted(skipped_resampler),
+        "skipped_shape_count": len(skipped_shape),
+        "skipped_shape_keys": sorted(skipped_shape),
+        "skipped_unexpected_count": len(skipped_unexpected),
+        "skipped_unexpected_keys": sorted(skipped_unexpected),
+        "missing_count": len(missing),
+        "missing_resampler_count": len(missing_resampler),
+        "missing_frozen_encoder_count": len(missing_frozen),
+        "missing_required_count": len(missing_required),
+        "missing_required_keys": sorted(missing_required),
+        "unexpected_count": len(unexpected),
+    }
+    return info
+
+
+def is_backbone_active(
+    step: int,
+    start_step: int = 0,
+    freeze_backbone_steps: int = 0,
+    warmup_adapter_steps: int = 0,
+) -> bool:
+    """Backbone active schedule: freeze first N global steps + relative adapter warmup."""
+    if step <= freeze_backbone_steps:
+        return False
+    if warmup_adapter_steps > 0 and step <= start_step + warmup_adapter_steps:
+        return False
+    return True
+
+
 class MimirV12Live(nn.Module):
     N_V = 16
     N_A = 12
@@ -75,11 +261,15 @@ class MimirV12Live(nn.Module):
         grad_checkpoint: bool = True,
         max_w_per_tick: int = 16,
         load_frozen_encoders: bool = True,
+        vision_resampler: str = "v1",
     ):
         super().__init__()
         self.hf_model_name = hf_model_name
         self.max_w_per_tick = max_w_per_tick
         self.load_frozen_encoders = bool(load_frozen_encoders)
+        self.vision_resampler_version = str(vision_resampler).lower()
+        if self.vision_resampler_version not in ("v1", "v2"):
+            raise ValueError(f"Unsupported vision_resampler version: {vision_resampler!r} (expected 'v1' or 'v2')")
 
         # 1. Frozen live self-supervised encoders (bf16, no_grad).
         # Consumer mode (load_frozen_encoders=False) skips both encoders completely
@@ -106,7 +296,10 @@ class MimirV12Live(nn.Module):
         self.vocab_size = int(self.llm.config.vocab_size)
 
         # 3. Learned sensory front-ends (replace dumb pooling!)
-        self.vision_resampler = FovealAttentionResampler(n_queries=self.N_V, in_dim=768, d_model=self.d_model, n_heads=8)
+        if self.vision_resampler_version == "v2":
+            self.vision_resampler = FovealAttentionResamplerV2(n_queries=self.N_V, in_dim=768, d_model=self.d_model, n_heads=8)
+        else:
+            self.vision_resampler = FovealAttentionResampler(n_queries=self.N_V, in_dim=768, d_model=self.d_model, n_heads=8)
         self.audio_conv = nn.Conv1d(768, 768, kernel_size=3, stride=2, padding=1)
         self.audio_proj = nn.Sequential(nn.LayerNorm(768), nn.SiLU(), nn.Linear(768, self.d_model))
 
@@ -192,6 +385,7 @@ class MimirV12Live(nn.Module):
         a_feats: Optional[torch.Tensor] = None,
         v_cut_cos_thresh: float = 0.50,
         v_flow_huber_beta: float = 1.0,
+        v_query_div_weight: float = 0.0,
     ) -> Dict[str, torch.Tensor]:
         """Apply Foveal Resampler + 24Hz Conv1D, pack [S x D], run Transformer & Flow.
 
@@ -212,6 +406,8 @@ class MimirV12Live(nn.Module):
         B = len(ticks_per_clip)
         D = self.d_model
         T_max = max(ticks_per_clip)
+        want_v_div = (self.vision_resampler_version == "v2") and (v_query_div_weight > 0.0)
+        l_v_div = torch.zeros((), device=device, dtype=torch.float32)
 
         # 1. Audio encoding: live WavLM (all clips in 1 batched forward) OR pre-extracted h48.
         if a_feats is not None:
@@ -243,7 +439,11 @@ class MimirV12Live(nn.Module):
             if flat_patches:
                 all_p = torch.cat(flat_patches, dim=0).float()  # [N_tot, 256, 768]
                 v_tgt_flat = self.patches_to_flow_target(all_p)  # [N_tot, 16, 768]
-                v_in_flat = self.vision_resampler(all_p)  # [N_tot, 16, D]
+                if want_v_div:
+                    v_in_flat, v_attn2 = self.vision_resampler(all_p, return_attn=True)
+                    l_v_div = query_diversity_loss(v_attn2).to(device)
+                else:
+                    v_in_flat = self.vision_resampler(all_p)  # [N_tot, 16, D]
             else:
                 v_in_flat = a_in_all.new_zeros((0, self.N_V, D))
                 v_tgt_flat = a_tgt_all.new_zeros((0, self.N_V, 768))
@@ -261,7 +461,11 @@ class MimirV12Live(nn.Module):
             if flat_frames:
                 all_fr = torch.cat(flat_frames, dim=0).to(device, non_blocking=True)
                 v_patches, v_tgt_flat = self.extract_live_vision(all_fr)
-                v_in_flat = self.vision_resampler(v_patches.float())  # [N_tot, 16, D]
+                if want_v_div:
+                    v_in_flat, v_attn2 = self.vision_resampler(v_patches.float(), return_attn=True)
+                    l_v_div = query_diversity_loss(v_attn2).to(device)
+                else:
+                    v_in_flat = self.vision_resampler(v_patches.float())  # [N_tot, 16, D]
             else:
                 v_in_flat = a_in_all.new_zeros((0, self.N_V, D))
                 v_tgt_flat = a_tgt_all.new_zeros((0, self.N_V, 768))
@@ -393,7 +597,7 @@ class MimirV12Live(nn.Module):
         l_v = self.flow_loss(self.vision_flow_head, h[has_tgt_v], tgt_v[has_tgt_v], huber_beta=v_flow_huber_beta) if has_tgt_v.any() else h.sum() * 0.0
         l_a = self.flow_loss(self.audio_flow_head, h[has_tgt_a], tgt_a[has_tgt_a], huber_beta=0.0) if has_tgt_a.any() else h.sum() * 0.0
         v_cut_frac = torch.tensor(n_v_cuts / n_v_pairs if n_v_pairs > 0 else 0.0, device=device, dtype=torch.float32)
-        return {"h": h, "l_lm": l_lm, "l_v": l_v, "l_a": l_a, "has_v": has_tgt_v.any(), "has_a": has_tgt_a.any(), "v_cut_frac": v_cut_frac}
+        return {"h": h, "l_lm": l_lm, "l_v": l_v, "l_a": l_a, "l_v_div": l_v_div, "has_v": has_tgt_v.any(), "has_a": has_tgt_a.any(), "v_cut_frac": v_cut_frac}
 
     def forward(self, *args, **kwargs) -> Dict[str, torch.Tensor]:
         """Alias for forward_batch so pre-extracted v_patches / a_feats work via model(...)."""

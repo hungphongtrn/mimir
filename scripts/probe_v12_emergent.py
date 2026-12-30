@@ -45,7 +45,7 @@ sys.path.insert(0, str(ROOT / "src"))
 
 from mimir.model import CH_AUDIO, CH_TEXT, CH_VISION
 from mimir.model_v9 import build_overclock_attn_mask
-from mimir.model_v12_live import MimirV12Live
+from mimir.model_v12_live import MimirV12Live, load_checkpoint_state_safe, resolve_resampler_version
 
 CONDITIONS = [
     ("matched_AV", False, False),
@@ -696,12 +696,20 @@ def main():
     print(f"[probe] device={device} ckpt={args.ckpt} shard={args.shard}", flush=True)
     ck = torch.load(args.ckpt, map_location="cpu", weights_only=False)
     llm_name = ck.get("args", {}).get("llm", "HuggingFaceTB/SmolLM2-360M")
+    resampler_version = resolve_resampler_version(ck)
+    if resampler_version != "v1":
+        raise RuntimeError(
+            f"probe_v12_emergent attention-capture math currently supports resampler v1 only (ckpt has {resampler_version})"
+        )
     model = MimirV12Live(
         hf_model_name=llm_name,
         grad_checkpoint=False,
         load_frozen_encoders=False,
+        vision_resampler=resampler_version,
     ).to(device)
-    missing, unexpected = model.load_state_dict(ck.get("state", ck), strict=False)
+    load_info = load_checkpoint_state_safe(model, ck.get("state", ck), ckpt_resampler_version=resampler_version)
+    missing_count = load_info["missing_count"]
+    unexpected_count = load_info["skipped_unexpected_count"]
     model.float()
     torch.backends.cudnn.enabled = False
     torch.backends.cuda.matmul.allow_tf32 = False
@@ -711,7 +719,7 @@ def main():
     eot_id = int(tok.eos_token_id)
     print(
         f"[probe] ckpt step={ck.get('step')} llm={llm_name} eot_id={eot_id} "
-        f"missing={len(missing)} unexpected={len(unexpected)}",
+        f"missing={missing_count} unexpected={unexpected_count}",
         flush=True,
     )
 

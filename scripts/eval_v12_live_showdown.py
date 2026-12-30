@@ -39,7 +39,11 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from mimir.model import CH_AUDIO, CH_TEXT, CH_VISION
 from mimir.model_v9 import build_overclock_attn_mask
-from mimir.model_v12_live import MimirV12Live
+from mimir.model_v12_live import (
+    MimirV12Live,
+    load_checkpoint_state_safe,
+    resolve_resampler_version,
+)
 from eval_v10_ssd_benchmark import build_candidate_sentence, parse_intonation
 
 # Numerical precision mode. fp32 (default) + cuDNN disabled + TF32 disabled gives
@@ -606,10 +610,21 @@ def main():
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     ck = torch.load(args.ckpt, map_location="cpu", weights_only=False)
     llm_name = ck.get("args", {}).get("llm", "HuggingFaceTB/SmolLM2-360M")
+    resampler_version = resolve_resampler_version(ck)
     global _PRECISION
     _PRECISION = args.precision
-    model = MimirV12Live(hf_model_name=llm_name, grad_checkpoint=False).to(device)
-    model.load_state_dict(ck["state"], strict=False)
+    model = MimirV12Live(
+        hf_model_name=llm_name,
+        grad_checkpoint=False,
+        vision_resampler=resampler_version,
+    ).to(device)
+    load_info = load_checkpoint_state_safe(model, ck["state"], ckpt_resampler_version=resampler_version)
+    print(
+        f"[v12 eval] resampler_version={resampler_version} loaded={load_info['loaded']} "
+        f"skipped_resampler={load_info['skipped_resampler_count']} "
+        f"missing_required={load_info['missing_required_count']}",
+        flush=True,
+    )
     if args.precision == "fp32":
         model.float()
         torch.backends.cudnn.enabled = False
@@ -620,7 +635,7 @@ def main():
 
     t0 = time.time()
     timings: Dict[str, float] = {}
-    res = {"ckpt": args.ckpt, "step": ck.get("step", -1), "val_realtalk": ck.get("val", {}), "batch_size": args.batch_size, "precision": args.precision}
+    res = {"ckpt": args.ckpt, "step": ck.get("step", -1), "resampler_version": resampler_version, "val_realtalk": ck.get("val", {}), "batch_size": args.batch_size, "precision": args.precision}
     if not args.skip_iemocap:
         t = time.time()
         res["iemocap_loso"] = eval_iemocap_loso(model, device, max_n=args.max_n_iemocap, batch_size=args.batch_size)

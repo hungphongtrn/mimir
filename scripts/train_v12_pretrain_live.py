@@ -40,7 +40,12 @@ from torch.utils.data import DataLoader, Dataset
 from transformers import AutoTokenizer
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
-from mimir.model_v12_live import MimirV12Live
+from mimir.model_v12_live import (
+    MimirV12Live,
+    is_backbone_active,
+    load_checkpoint_state_safe,
+    resolve_resampler_version,
+)
 
 HELDOUT_REALTALK_VIDS = {
     "2bDX4Uzy8Wc", "2voGGZvKOZ8", "3t8JGblR__0", "5M9kx6mrXrA",
@@ -1153,7 +1158,12 @@ def main():
     ap.add_argument("--v-flow-huber-beta", type=float, default=1.0, help="Smooth-L1/Huber beta for vision flow loss; 0.0 uses raw MSE")
     ap.add_argument("--p-drop-audio", type=float, default=0.0, help="Training-only per-sample probability to drop audio on A+V clips (keeps vision; mutually exclusive with vision drop)")
     ap.add_argument("--p-drop-vision", type=float, default=0.0, help="Training-only per-sample probability to drop vision on A+V clips (keeps audio; mutually exclusive with audio drop)")
+    ap.add_argument("--vision-resampler", choices=["v1", "v2"], default="v1", help="Vision resampler architecture: v1 (legacy default) or v2 (anchored anti-collapse)")
+    ap.add_argument("--v-query-div-weight", type=float, default=None, help="Weight for v2 xattn2 query diversity regularizer (default 0.02 when --vision-resampler v2, else 0.0)")
+    ap.add_argument("--warmup-adapter-steps", type=int, default=0, help="On resume, freeze llm.* for this many steps after start_step while new adapters warm up")
     args = ap.parse_args()
+    if args.v_query_div_weight is None:
+        args.v_query_div_weight = 0.02 if args.vision_resampler == "v2" else 0.0
 
     rank, world_size, _, device = setup_ddp()
     is_main = rank == 0
@@ -1225,7 +1235,12 @@ def main():
         train_loader = DataLoader(train_ds, batch_size=args.micro_bs, shuffle=True, num_workers=args.num_workers, pin_memory=True, collate_fn=collate_live, persistent_workers=(args.num_workers > 0), prefetch_factor=(4 if args.num_workers > 0 else None))
         val_loader = DataLoader(val_ds, batch_size=args.micro_bs, shuffle=False, num_workers=2, pin_memory=True, collate_fn=collate_live)
 
-    model = MimirV12Live(hf_model_name=args.llm, grad_checkpoint=args.grad_checkpoint, load_frozen_encoders=not cache_mode).to(device)
+    model = MimirV12Live(
+        hf_model_name=args.llm,
+        grad_checkpoint=args.grad_checkpoint,
+        load_frozen_encoders=not cache_mode,
+        vision_resampler=args.vision_resampler,
+    ).to(device)
     if world_size > 1:
         for p in model.parameters():
             if p.requires_grad:
@@ -1237,13 +1252,37 @@ def main():
     if args.resume:
         ckpt = torch.load(args.resume, map_location="cpu", weights_only=False)
         state = ckpt.get("state", ckpt)
-        missing, unexpected = model.load_state_dict(state, strict=False)
+        ckpt_resampler_version = resolve_resampler_version(ckpt)
+        load_info = load_checkpoint_state_safe(model, state, ckpt_resampler_version=ckpt_resampler_version)
         start_step = int(ckpt.get("step", 0))
         prev_val = ckpt.get("val") or {}
         if isinstance(prev_val, dict) and isinstance(prev_val.get("full_VA"), dict):
             best_val_ppl = float(prev_val["full_VA"].get("ppl", 1e9))
         if is_main:
-            print(f"[MIMIR v12 LIVE] resumed from {args.resume} at step={start_step} (missing={len(missing)} frozen/other, unexpected={len(unexpected)}) | freeze_warmup={'SKIP' if start_step > args.freeze_backbone_steps else 'ACTIVE'}", flush=True)
+            warm_label = (
+                f"{args.warmup_adapter_steps} steps after step {start_step}"
+                if args.warmup_adapter_steps > 0 else "OFF"
+            )
+            print(
+                f"[MIMIR v12 LIVE] resumed from {args.resume} at step={start_step} | "
+                f"resampler {load_info['src_resampler_version']}->{load_info['target_resampler_version']} | "
+                f"loaded={load_info['loaded']} (non_resampler={load_info['loaded_non_resampler']}) | "
+                f"skipped_resampler={load_info['skipped_resampler_count']} "
+                f"skipped_shape={load_info['skipped_shape_count']} "
+                f"skipped_unexpected={load_info['skipped_unexpected_count']} | "
+                f"missing_required={load_info['missing_required_count']} "
+                f"missing_resampler={load_info['missing_resampler_count']} "
+                f"missing_frozen={load_info['missing_frozen_encoder_count']} | "
+                f"freeze_warmup={'SKIP' if start_step > args.freeze_backbone_steps else 'ACTIVE'} | "
+                f"adapter_warmup={warm_label}",
+                flush=True,
+            )
+            if load_info["skipped_resampler_keys"]:
+                print(
+                    f"[MIMIR v12 LIVE] skipped vision_resampler keys ({load_info['skipped_resampler_count']}): "
+                    f"{load_info['skipped_resampler_keys']}",
+                    flush=True,
+                )
 
     # Separate adapter/flow params (1.0x LR) vs LLM backbone (0.3x LR)
     llm_p = [p for n, p in model.named_parameters() if p.requires_grad and n.startswith("llm.")]
@@ -1263,6 +1302,7 @@ def main():
     win_v = deque(maxlen=25)
     win_a = deque(maxlen=25)
     win_v_cut = deque(maxlen=25)
+    win_v_div = deque(maxlen=25)
     win_drop_a = deque(maxlen=25)
     win_drop_v = deque(maxlen=25)
 
@@ -1272,8 +1312,18 @@ def main():
             model.dino.eval()
         if model.wavlm is not None:
             model.wavlm.eval()
-        # Backbone freeze warmup
-        bb_active = step > args.freeze_backbone_steps
+        # Backbone freeze warmup (absolute freeze-backbone-steps + relative adapter warmup after resume)
+        adapter_warmup_active = (
+            args.warmup_adapter_steps > 0 and step <= start_step + args.warmup_adapter_steps
+        )
+        bb_active = is_backbone_active(
+            step, start_step=start_step,
+            freeze_backbone_steps=args.freeze_backbone_steps,
+            warmup_adapter_steps=args.warmup_adapter_steps,
+        )
+        bb_status = "ON" if bb_active else (
+            "WRM" if (adapter_warmup_active and step > args.freeze_backbone_steps) else "FRZ"
+        )
         for p in llm_p:
             p.requires_grad = bb_active
 
@@ -1282,7 +1332,7 @@ def main():
         opt.param_groups[1]["lr"] = args.lr * scale
 
         opt.zero_grad(set_to_none=True)
-        acc = {"lm": 0.0, "v": 0.0, "a": 0.0, "v_cut": 0.0}
+        acc = {"lm": 0.0, "v": 0.0, "a": 0.0, "v_cut": 0.0, "v_div": 0.0}
         n_lm = 0; n_v = 0; n_a = 0; n_v_cut = 0
         n_drop_a = 0; n_drop_v = 0; n_samples = 0
         for _ in range(args.grad_accum):
@@ -1311,6 +1361,7 @@ def main():
                         a_feats=b["a_feats"].to(device, non_blocking=True),
                         v_cut_cos_thresh=args.v_cut_cos_thresh,
                         v_flow_huber_beta=args.v_flow_huber_beta,
+                        v_query_div_weight=args.v_query_div_weight,
                     )
                 else:
                     out = model.forward_batch(
@@ -1319,8 +1370,9 @@ def main():
                         drop_v_mask=drop_v, drop_a_mask=drop_a, max_seq_len=args.max_seq_len,
                         v_cut_cos_thresh=args.v_cut_cos_thresh,
                         v_flow_huber_beta=args.v_flow_huber_beta,
+                        v_query_div_weight=args.v_query_div_weight,
                     )
-                loss = 1.0 * out["l_lm"] + 0.5 * out["l_v"] + 0.5 * out["l_a"]
+                loss = 1.0 * out["l_lm"] + 0.5 * out["l_v"] + 0.5 * out["l_a"] + args.v_query_div_weight * out["l_v_div"]
                 # DDP unused-param safety guard
                 if world_size > 1:
                     loss = loss + 0.0 * sum(p.sum() for p in model.parameters() if p.requires_grad)
@@ -1331,6 +1383,8 @@ def main():
             if bool(out["has_a"].item()):
                 acc["a"] += float(out["l_a"].item()); n_a += 1
             acc["v_cut"] += float(out["v_cut_frac"].item()) if torch.is_tensor(out["v_cut_frac"]) else float(out["v_cut_frac"]); n_v_cut += 1
+            if "l_v_div" in out:
+                acc["v_div"] += float(out["l_v_div"].item())
 
         if world_size > 1:
             for p in model.parameters():
@@ -1349,6 +1403,7 @@ def main():
         if n_a:
             win_a.append(acc["a"] / n_a)
         win_v_cut.append(acc["v_cut"] / max(1, n_v_cut))
+        win_v_div.append(acc["v_div"] / max(1, n_lm))
         win_drop_a.append(n_drop_a / max(1, n_samples))
         win_drop_v.append(n_drop_v / max(1, n_samples))
         if is_main and step % 25 == 0:
@@ -1357,11 +1412,12 @@ def main():
             log_v = sum(win_v) / max(1, len(win_v))
             log_a = sum(win_a) / max(1, len(win_a))
             log_v_cut = sum(win_v_cut) / max(1, len(win_v_cut))
+            log_v_div = sum(win_v_div) / max(1, len(win_v_div))
             log_drop_a = sum(win_drop_a) / max(1, len(win_drop_a))
             log_drop_v = sum(win_drop_v) / max(1, len(win_drop_v))
-            print(f"[v12] step={step:4d}/{args.steps} | lm={log_lm:.4f} | v_flow={log_v:.4f} | a_flow={log_a:.4f} | v_cut={log_v_cut:.4f} | drop_a={log_drop_a:.3f} | drop_v={log_drop_v:.3f} | bb={'ON' if bb_active else 'FRZ'} | {el:.1f}s ({el/max(1, step - steps_at_start):.2f}s/st)", flush=True)
+            print(f"[v12] step={step:4d}/{args.steps} | lm={log_lm:.4f} | v_flow={log_v:.4f} | a_flow={log_a:.4f} | v_cut={log_v_cut:.4f} | v_div={log_v_div:.4f} | drop_a={log_drop_a:.3f} | drop_v={log_drop_v:.3f} | bb={bb_status} | {el:.1f}s ({el/max(1, step - steps_at_start):.2f}s/st)", flush=True)
             if wb is not None:
-                wb.log({"train/lm_loss": log_lm, "train/v_flow": log_v, "train/a_flow": log_a, "train/v_cut_frac": log_v_cut, "train/drop_audio_frac": log_drop_a, "train/drop_vision_frac": log_drop_v, "train/lr": args.lr * scale}, step=step)
+                wb.log({"train/lm_loss": log_lm, "train/v_flow": log_v, "train/a_flow": log_a, "train/v_cut_frac": log_v_cut, "train/v_query_div": log_v_div, "train/drop_audio_frac": log_drop_a, "train/drop_vision_frac": log_drop_v, "train/lr": args.lr * scale}, step=step)
 
         if (step % args.eval_every == 0 or step == args.steps):
             ev = None
@@ -1390,7 +1446,13 @@ def main():
                 out_dir.mkdir(parents=True, exist_ok=True)
                 # Save trainable weights only (skip frozen DINOv2 + WavLM to keep ckpt compact ~800 MB!)
                 trainable_state = {k: v.cpu() for k, v in model.state_dict().items() if not k.startswith(("dino.", "wavlm."))}
-                ckpt_obj = {"step": step, "args": vars(args), "val": ev, "state": trainable_state}
+                ckpt_obj = {
+                    "step": step,
+                    "args": vars(args),
+                    "val": ev,
+                    "resampler_version": args.vision_resampler,
+                    "state": trainable_state,
+                }
                 torch.save(ckpt_obj, out_dir / f"step_{step:05d}.pt")
                 if ev["full_VA"]["ppl"] < best_val_ppl:
                     best_val_ppl = ev["full_VA"]["ppl"]
