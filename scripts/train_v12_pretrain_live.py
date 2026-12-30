@@ -30,7 +30,6 @@ from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
 import av
-import cv2
 import numpy as np
 import soundfile as sf
 import torch
@@ -99,6 +98,7 @@ def decode_audio_window_pyav(mp3_path: str, start_s: float, dur_s: float, target
 
 def decode_video_frames_cv2(avi_path: str, start_s: float, num_ticks: int) -> torch.Tensor:
     """Decode `num_ticks` RGB frames at 2 Hz starting at `start_s` with ONE seek + fast sequential grab()."""
+    import cv2  # lazy import: consumer cache mode does not need OpenCV
     frames = np.zeros((num_ticks, 224, 224, 3), dtype=np.uint8)
     cap = cv2.VideoCapture(avi_path)
     if cap.isOpened():
@@ -158,6 +158,7 @@ def decode_mp4_window_pyav(
       wav:    [T * sr/2] float32 mono @ 16 kHz (zero-padded / zeros if no audio stream),
       has_audio: False when the file has no decodable audio stream (caller drops audio modality).
     """
+    import cv2  # lazy import: consumer cache mode does not need OpenCV
     T = num_ticks
     dur_s = T * 0.5
     n_target = int(round(dur_s * target_sr))
@@ -760,6 +761,287 @@ def collate_live(batch: List[dict]) -> dict:
     }
 
 
+def parse_mix(mix_str: str) -> "OrderedDict[str, float]":
+    """Parse --mix 'finevideo:0.35,realtalk:0.30,...' into ordered {dataset: weight}."""
+    mix: "OrderedDict[str, float]" = OrderedDict()
+    for part in (mix_str or "").split(","):
+        part = part.strip()
+        if not part:
+            continue
+        if ":" not in part:
+            raise ValueError(f"Invalid --mix entry (expected name:weight): {part!r}")
+        name, w = part.rsplit(":", 1)
+        name = name.strip()
+        weight = float(w)
+        if not name or weight < 0.0:
+            raise ValueError(f"Invalid --mix entry: {part!r}")
+        mix[name] = weight
+    if not mix or sum(v for v in mix.values() if v > 0.0) <= 0.0:
+        raise ValueError(f"--mix must contain at least one positive weight: {mix_str!r}")
+    return mix
+
+
+def _cache_clip_to_sample(clip: dict) -> dict:
+    """Convert one full-res cached clip record into the collate_cache sample format."""
+    vp = clip.get("v_patches")
+    if vp is not None and (not torch.is_tensor(vp) or vp.numel() == 0):
+        vp = None
+    af = clip.get("a_feats")
+    if af is not None and (not torch.is_tensor(af) or af.numel() == 0):
+        af = None
+    tick_text = clip.get("tick_text") or []
+    T = int(clip.get("num_ticks", len(tick_text)) or 1)
+    if len(tick_text) < T:
+        tick_text = list(tick_text) + [[] for _ in range(T - len(tick_text))]
+    has_vision = bool(clip.get("has_vision", vp is not None))
+    has_audio = bool(clip.get("has_audio", af is not None)) and af is not None
+    drop_a = bool(clip.get("drop_a", not has_audio)) or (af is None)
+    return {
+        "v_patches": vp,
+        "a_feats": af,
+        "num_ticks": T,
+        "tick_text": tick_text,
+        "is_rt": has_vision,
+        "drop_a": drop_a,
+        "clip_id": clip.get("clip_id", ""),
+    }
+
+
+class DynamicShardDataset(Dataset):
+    """Live-discovering disk-shard consumer dataset.
+
+    Scans <cache-dir>/<dataset>/shard_*.pt every refresh_interval_s (default 30s),
+    samples datasets according to --mix renormalized over currently available
+    datasets (warm-up safe), and keeps worker-local shard affinity + an mmap-backed
+    LRU cache so 1 GB shards are never reloaded per sample.
+    """
+
+    def __init__(
+        self,
+        cache_dir,
+        mix: "OrderedDict[str, float]",
+        num_ticks: int = 20,
+        refresh_interval_s: float = 30.0,
+        rotate_every: int = 128,
+        max_open_shards: int = 8,
+        length: int = 1000000,
+    ):
+        self.cache_dir = Path(cache_dir)
+        self.mix = OrderedDict(mix)
+        self.num_ticks = int(num_ticks)
+        self.refresh_interval_s = float(refresh_interval_s)
+        self.rotate_every = max(1, int(rotate_every))
+        self.max_open_shards = max(1, int(max_open_shards))
+        self.length = int(length)
+        self._shards: Dict[str, List[str]] = {k: [] for k in self.mix}
+        self._last_scan = 0.0
+        self._cache: "OrderedDict[str, dict]" = OrderedDict()
+        self._active_shard: Dict[str, str] = {}
+        self._active_count: Dict[str, int] = {}
+        self._pid = os.getpid()
+
+    def __getstate__(self):
+        return {
+            "cache_dir": str(self.cache_dir),
+            "mix": self.mix,
+            "num_ticks": self.num_ticks,
+            "refresh_interval_s": self.refresh_interval_s,
+            "rotate_every": self.rotate_every,
+            "max_open_shards": self.max_open_shards,
+            "length": self.length,
+        }
+
+    def __setstate__(self, state):
+        self.__dict__.update(state)
+        self.cache_dir = Path(self.cache_dir)
+        self.mix = OrderedDict(self.mix)
+        self._shards = {k: [] for k in self.mix}
+        self._last_scan = 0.0
+        self._cache = OrderedDict()
+        self._active_shard = {}
+        self._active_count = {}
+        self._pid = os.getpid()
+
+    def _reset_after_fork(self):
+        if self._pid != os.getpid():
+            self._cache = OrderedDict()
+            self._active_shard = {}
+            self._active_count = {}
+            self._shards = {k: [] for k in self.mix}
+            self._last_scan = 0.0
+            self._pid = os.getpid()
+
+    def refresh(self, force: bool = False):
+        now = time.time()
+        if not force and (now - self._last_scan) < self.refresh_interval_s:
+            return
+        for ds in self.mix.keys():
+            d = self.cache_dir / ds
+            self._shards[ds] = sorted(str(p) for p in d.glob("shard_*.pt")) if d.is_dir() else []
+        self._last_scan = now
+
+    def available_datasets(self) -> List[str]:
+        return [ds for ds in self.mix.keys() if self.mix[ds] > 0.0 and self._shards.get(ds)]
+
+    def wait_for_shards(self, timeout: Optional[float] = None, poll_s: float = 5.0, verbose: bool = True) -> bool:
+        t0 = time.time()
+        last_log = -1e9
+        self.refresh(force=True)
+        while not self.available_datasets():
+            now = time.time()
+            if timeout is not None and timeout > 0 and (now - t0) >= timeout:
+                if verbose:
+                    print(f"[cache] timed out after {timeout:.0f}s waiting for first shard in {self.cache_dir}", flush=True)
+                return False
+            if verbose and (now - last_log) >= 30.0:
+                print(f"[cache] waiting for first training shard under {self.cache_dir}/ ({'/'.join(self.mix.keys())}) ... elapsed={now - t0:.0f}s", flush=True)
+                last_log = now
+            time.sleep(poll_s)
+            self.refresh(force=True)
+        if verbose:
+            counts = {ds: len(self._shards[ds]) for ds in self.mix}
+            print(f"[cache] found training shards after {time.time() - t0:.0f}s: {counts}", flush=True)
+        return True
+
+    def __len__(self) -> int:
+        return self.length
+
+    def _load_shard(self, path: str) -> dict:
+        if path in self._cache:
+            self._cache.move_to_end(path)
+            return self._cache[path]
+        while len(self._cache) >= self.max_open_shards:
+            self._cache.popitem(last=False)
+        try:
+            obj = torch.load(path, map_location="cpu", weights_only=False, mmap=True)
+        except Exception:
+            obj = torch.load(path, map_location="cpu", weights_only=False)
+        self._cache[path] = obj
+        return obj
+
+    def _pick_shard(self, ds: str, rng: random.Random) -> str:
+        shard_list = self._shards[ds]
+        active = self._active_shard.get(ds)
+        count = self._active_count.get(ds, 0)
+        if active is not None and active in shard_list and count < self.rotate_every:
+            self._active_count[ds] = count + 1
+            return active
+        candidates = [p for p in shard_list if p != active] or shard_list
+        chosen = candidates[rng.randrange(len(candidates))]
+        self._active_shard[ds] = chosen
+        self._active_count[ds] = 1
+        return chosen
+
+    def __getitem__(self, idx: int) -> dict:
+        self._reset_after_fork()
+        self.refresh()
+        avail = self.available_datasets()
+        while not avail:
+            time.sleep(1.0)
+            self.refresh(force=True)
+            avail = self.available_datasets()
+        weighted = [(ds, self.mix[ds]) for ds in avail if self.mix.get(ds, 0.0) > 0.0]
+        if not weighted:
+            weighted = [(ds, 1.0) for ds in avail]
+        total_w = sum(w for _, w in weighted)
+        rng = random.Random((int(idx) * 1000003) ^ (os.getpid() * 9176) ^ (int(time.time() * 1000000) & 0xFFFFFFFF))
+        u = rng.random() * total_w
+        acc = 0.0
+        chosen_ds = weighted[-1][0]
+        for ds, w in weighted:
+            acc += w
+            if u <= acc:
+                chosen_ds = ds
+                break
+        last_err = None
+        for _ in range(8):
+            try:
+                path = self._pick_shard(chosen_ds, rng)
+                shard = self._load_shard(path)
+                clips = shard.get("clips") or []
+                if not clips:
+                    self._shards[chosen_ds] = [p for p in self._shards[chosen_ds] if p != path]
+                    if not self._shards[chosen_ds]:
+                        break
+                    continue
+                clip = clips[rng.randrange(len(clips))]
+                return _cache_clip_to_sample(clip)
+            except Exception as e:
+                last_err = e
+                self._shards[chosen_ds] = [p for p in self._shards[chosen_ds] if p != path]
+                if not self._shards[chosen_ds]:
+                    break
+        # Fall back to any other available dataset if chosen one failed/emptied.
+        for ds in self.available_datasets():
+            try:
+                path = self._shards[ds][rng.randrange(len(self._shards[ds]))]
+                clips = self._load_shard(path).get("clips") or []
+                if clips:
+                    return _cache_clip_to_sample(clips[rng.randrange(len(clips))])
+            except Exception as e:
+                last_err = e
+        raise RuntimeError(f"No readable cached clip in {self.cache_dir} (mix={dict(self.mix)}): {last_err}")
+
+
+class CacheValDataset(Dataset):
+    """Held-out validation dataset reading <cache-dir>/realtalk_val/shard_*.pt (mmap)."""
+
+    def __init__(self, dataset_dir, num_ticks: int = 20):
+        self.dataset_dir = Path(dataset_dir)
+        self.num_ticks = int(num_ticks)
+        self._shards: List[dict] = []
+        self._index: List[Tuple[int, int]] = []
+        self._paths: List[str] = []
+        shard_paths = sorted(str(p) for p in self.dataset_dir.glob("shard_*.pt")) if self.dataset_dir.is_dir() else []
+        for p in shard_paths:
+            try:
+                try:
+                    shard = torch.load(p, map_location="cpu", weights_only=False, mmap=True)
+                except Exception:
+                    shard = torch.load(p, map_location="cpu", weights_only=False)
+            except Exception:
+                continue
+            clips = shard.get("clips") or []
+            if not clips:
+                continue
+            si = len(self._shards)
+            self._shards.append(shard)
+            self._paths.append(p)
+            for ci in range(len(clips)):
+                self._index.append((si, ci))
+
+    def __len__(self) -> int:
+        return len(self._index)
+
+    def __getitem__(self, idx: int) -> dict:
+        si, ci = self._index[idx]
+        clip = self._shards[si]["clips"][ci]
+        return _cache_clip_to_sample(clip)
+
+
+def collate_cache(batch: List[dict]) -> dict:
+    max_t = max(b["num_ticks"] for b in batch)
+    max_wav = max_t * 24
+    a_feats = torch.zeros(len(batch), max_wav, 768, dtype=torch.float16)
+    for i, b in enumerate(batch):
+        af = b.get("a_feats")
+        if af is not None and af.numel() > 0:
+            n = min(int(af.shape[0]), max_wav)
+            a_feats[i, :n] = af[:n].to(torch.float16)
+    v_patches_list = []
+    for b in batch:
+        vp = b.get("v_patches")
+        v_patches_list.append(vp.to(torch.float16) if (vp is not None and vp.numel() > 0) else None)
+    return {
+        "v_patches_list": v_patches_list,
+        "a_feats": a_feats,
+        "ticks_per_clip": [b["num_ticks"] for b in batch],
+        "tick_text_ids": [b["tick_text"] for b in batch],
+        "is_rt": torch.tensor([b["is_rt"] for b in batch], dtype=torch.bool),
+        "drop_a": torch.tensor([bool(b.get("drop_a", False)) for b in batch], dtype=torch.bool),
+    }
+
+
 @torch.inference_mode()
 def eval_heldout_realtalk(model: MimirV12Live, loader: DataLoader, eot_id: int, device: torch.device, max_seq_len: int) -> dict:
     model.eval()
@@ -771,7 +1053,14 @@ def eval_heldout_realtalk(model: MimirV12Live, loader: DataLoader, eot_id: int, 
             dv = torch.full((B,), drop_v, dtype=torch.bool, device=device)
             da = torch.full((B,), drop_a, dtype=torch.bool, device=device)
             with torch.amp.autocast("cuda", dtype=torch.bfloat16):
-                out = model.forward_batch(b["frames_list"], b["wavs"].to(device), b["ticks_per_clip"], b["tick_text_ids"], eot_id, drop_v_mask=dv, drop_a_mask=da, max_seq_len=max_seq_len)
+                if "v_patches_list" in b:
+                    out = model.forward_batch(
+                        None, None, b["ticks_per_clip"], b["tick_text_ids"], eot_id,
+                        drop_v_mask=dv, drop_a_mask=da, max_seq_len=max_seq_len,
+                        v_patches_list=b["v_patches_list"], a_feats=b["a_feats"].to(device),
+                    )
+                else:
+                    out = model.forward_batch(b["frames_list"], b["wavs"].to(device), b["ticks_per_clip"], b["tick_text_ids"], eot_id, drop_v_mask=dv, drop_a_mask=da, max_seq_len=max_seq_len)
             sum_lm += float(out["l_lm"].item()); nb += 1
             if bool(out["has_v"].item()): sum_v += float(out["l_v"].item()); nv += 1
             if bool(out["has_a"].item()): sum_a += float(out["l_a"].item()); na += 1
@@ -808,6 +1097,12 @@ def main():
     ap.add_argument("--out-dir", default="checkpoints/v12_smollm2_360m_live")
     ap.add_argument("--wandb-name", default="v12-360m-live-fovea16-wavlm24hz")
     ap.add_argument("--no-wandb", action="store_true")
+    ap.add_argument("--cache-dir", default=None, help="Consumer mode: read full-res pre-extracted shards from <cache-dir>/<dataset>/shard_*.pt (no DINOv2/WavLM on GPU)")
+    ap.add_argument("--mix", default="finevideo:0.35,realtalk:0.30,multidialog:0.20,stress17k:0.15", help="Consumer dataset mix name:weight,...")
+    ap.add_argument("--cache-refresh-s", type=float, default=30.0, help="Seconds between dynamic shard directory rescans")
+    ap.add_argument("--cache-rotate", type=int, default=128, help="Samples per worker shard before rotating to a fresh shard")
+    ap.add_argument("--cache-max-open-shards", type=int, default=8, help="Worker-local mmap shard LRU capacity")
+    ap.add_argument("--cache-wait-timeout", type=float, default=0.0, help="Startup wait timeout (s) for first shard; 0 = wait indefinitely")
     args = ap.parse_args()
 
     rank, world_size, _, device = setup_ddp()
@@ -822,37 +1117,65 @@ def main():
     tok = AutoTokenizer.from_pretrained(args.llm)
     eot_id = tok.eos_token_id
 
-    # Build strict zero-leakage train/eval datasets
-    rt_train = build_realtalk_index(Path(args.realtalk_dir), heldout_only=False)
-    rt_val = build_realtalk_index(Path(args.realtalk_dir), heldout_only=True)
+    cache_mode = bool(args.cache_dir)
+    cache_root = Path(args.cache_dir) if cache_mode else None
+    train_ds = None
+    val_ds = None
+    train_loader = None
+    val_loader = None
 
-    # Exclude StressTest & StressPresso sentences strictly from Stress-17K
-    ev_keys = set()
-    for hf_ev in ["slprl/StressTest", "slprl/StressPresso"]:
-        ds_e = load_dataset(hf_ev, split="test")
-        for col, feat in ds_e.features.items():
-            if isinstance(feat, Audio): ds_e = ds_e.cast_column(col, Audio(decode=False))
-        for r in ds_e:
-            ev_keys.add(r["intonation"].replace("*", "").strip().lower())
-    st_ds, st_pool = build_stress17k_pool(ev_keys)
-    md_convs = build_multidialog_index(Path(args.multidialog_dir)) if args.multidialog_dir else []
-    fv_shards = build_finevideo_index(Path(args.finevideo_dir)) if args.finevideo_dir else []
+    if cache_mode:
+        mix = parse_mix(args.mix)
+        if is_main:
+            print(f"[MIMIR v12 LIVE] CONSUMER cache mode: dir={cache_root} mix={dict(mix)} refresh={args.cache_refresh_s}s rotate={args.cache_rotate} | NO frozen DINOv2/WavLM | world={world_size}", flush=True)
+        train_ds = DynamicShardDataset(
+            cache_root,
+            mix,
+            num_ticks=args.num_ticks,
+            refresh_interval_s=args.cache_refresh_s,
+            rotate_every=args.cache_rotate,
+            max_open_shards=args.cache_max_open_shards,
+            length=args.steps * args.micro_bs * args.grad_accum + 1024,
+        )
+        if not train_ds.wait_for_shards(timeout=args.cache_wait_timeout, verbose=is_main):
+            if is_main:
+                print("[MIMIR v12 LIVE] ERROR: no cache shards available; aborting.", flush=True)
+            if world_size > 1:
+                dist.destroy_process_group()
+            return
+        train_loader = DataLoader(train_ds, batch_size=args.micro_bs, shuffle=True, num_workers=args.num_workers, pin_memory=True, collate_fn=collate_cache, persistent_workers=(args.num_workers > 0), prefetch_factor=(4 if args.num_workers > 0 else None))
+    else:
+        # Build strict zero-leakage train/eval datasets
+        rt_train = build_realtalk_index(Path(args.realtalk_dir), heldout_only=False)
+        rt_val = build_realtalk_index(Path(args.realtalk_dir), heldout_only=True)
 
-    rt_prob = max(0.0, 1.0 - args.stress_prob - args.multidialog_prob - args.finevideo_prob)
-    if is_main:
-        n_md_utts = sum(len(c) for c in md_convs)
-        n_fv_rows = sum(int(s["n_rows"]) for s in fv_shards)
-        print(f"[MIMIR v12 LIVE] FineVideo shards={len(fv_shards)} rows={n_fv_rows} | RealTalk train_vids={len(rt_train)}, val_vids={len(rt_val)} (0 overlap) | MultiDialog train_convs={len(md_convs)} utts={n_md_utts} (train/ only) | Stress-17K={len(st_pool)} (0 overlap) | mix=FV {args.finevideo_prob:.2f}/RT {rt_prob:.2f}/MD {args.multidialog_prob:.2f}/ST {args.stress_prob:.2f} | world={world_size}", flush=True)
-        if args.finevideo_dir and not fv_shards:
-            print(f"[MIMIR v12 LIVE] WARNING: no FineVideo parquet shards found in {args.finevideo_dir}; FineVideo share falls back to RealTalk", flush=True)
+        # Exclude StressTest & StressPresso sentences strictly from Stress-17K
+        ev_keys = set()
+        for hf_ev in ["slprl/StressTest", "slprl/StressPresso"]:
+            ds_e = load_dataset(hf_ev, split="test")
+            for col, feat in ds_e.features.items():
+                if isinstance(feat, Audio): ds_e = ds_e.cast_column(col, Audio(decode=False))
+            for r in ds_e:
+                ev_keys.add(r["intonation"].replace("*", "").strip().lower())
+        st_ds, st_pool = build_stress17k_pool(ev_keys)
+        md_convs = build_multidialog_index(Path(args.multidialog_dir)) if args.multidialog_dir else []
+        fv_shards = build_finevideo_index(Path(args.finevideo_dir)) if args.finevideo_dir else []
 
-    train_ds = LiveMultimodalDataset(rt_train, st_ds, st_pool, tok, num_ticks=args.num_ticks, stress_prob=args.stress_prob, multidialog_convs=md_convs, multidialog_prob=args.multidialog_prob, finevideo_shards=fv_shards, finevideo_prob=args.finevideo_prob, length=args.steps * args.micro_bs * args.grad_accum + 1024)
-    val_ds = LiveMultimodalDataset(rt_val, None, [], tok, num_ticks=args.num_ticks, deterministic_eval=True)
+        rt_prob = max(0.0, 1.0 - args.stress_prob - args.multidialog_prob - args.finevideo_prob)
+        if is_main:
+            n_md_utts = sum(len(c) for c in md_convs)
+            n_fv_rows = sum(int(s["n_rows"]) for s in fv_shards)
+            print(f"[MIMIR v12 LIVE] FineVideo shards={len(fv_shards)} rows={n_fv_rows} | RealTalk train_vids={len(rt_train)}, val_vids={len(rt_val)} (0 overlap) | MultiDialog train_convs={len(md_convs)} utts={n_md_utts} (train/ only) | Stress-17K={len(st_pool)} (0 overlap) | mix=FV {args.finevideo_prob:.2f}/RT {rt_prob:.2f}/MD {args.multidialog_prob:.2f}/ST {args.stress_prob:.2f} | world={world_size}", flush=True)
+            if args.finevideo_dir and not fv_shards:
+                print(f"[MIMIR v12 LIVE] WARNING: no FineVideo parquet shards found in {args.finevideo_dir}; FineVideo share falls back to RealTalk", flush=True)
 
-    train_loader = DataLoader(train_ds, batch_size=args.micro_bs, shuffle=True, num_workers=args.num_workers, pin_memory=True, collate_fn=collate_live, persistent_workers=(args.num_workers > 0), prefetch_factor=(4 if args.num_workers > 0 else None))
-    val_loader = DataLoader(val_ds, batch_size=args.micro_bs, shuffle=False, num_workers=2, pin_memory=True, collate_fn=collate_live)
+        train_ds = LiveMultimodalDataset(rt_train, st_ds, st_pool, tok, num_ticks=args.num_ticks, stress_prob=args.stress_prob, multidialog_convs=md_convs, multidialog_prob=args.multidialog_prob, finevideo_shards=fv_shards, finevideo_prob=args.finevideo_prob, length=args.steps * args.micro_bs * args.grad_accum + 1024)
+        val_ds = LiveMultimodalDataset(rt_val, None, [], tok, num_ticks=args.num_ticks, deterministic_eval=True)
 
-    model = MimirV12Live(hf_model_name=args.llm, grad_checkpoint=args.grad_checkpoint).to(device)
+        train_loader = DataLoader(train_ds, batch_size=args.micro_bs, shuffle=True, num_workers=args.num_workers, pin_memory=True, collate_fn=collate_live, persistent_workers=(args.num_workers > 0), prefetch_factor=(4 if args.num_workers > 0 else None))
+        val_loader = DataLoader(val_ds, batch_size=args.micro_bs, shuffle=False, num_workers=2, pin_memory=True, collate_fn=collate_live)
+
+    model = MimirV12Live(hf_model_name=args.llm, grad_checkpoint=args.grad_checkpoint, load_frozen_encoders=not cache_mode).to(device)
     if world_size > 1:
         for p in model.parameters():
             if p.requires_grad:
@@ -888,7 +1211,11 @@ def main():
     out_dir = Path(args.out_dir)
 
     for step in range(start_step + 1, args.steps + 1):
-        model.train(); model.dino.eval(); model.wavlm.eval()
+        model.train()
+        if model.dino is not None:
+            model.dino.eval()
+        if model.wavlm is not None:
+            model.wavlm.eval()
         # Backbone freeze warmup
         bb_active = step > args.freeze_backbone_steps
         for p in llm_p:
@@ -914,11 +1241,19 @@ def main():
             drop_a = b["drop_a"].to(device) | (is_rt & (u >= 0.15) & (u < 0.30))
 
             with torch.amp.autocast("cuda", dtype=torch.bfloat16):
-                out = model.forward_batch(
-                    b["frames_list"], b["wavs"].to(device, non_blocking=True),
-                    b["ticks_per_clip"], b["tick_text_ids"], eot_id,
-                    drop_v_mask=drop_v, drop_a_mask=drop_a, max_seq_len=args.max_seq_len,
-                )
+                if cache_mode:
+                    out = model.forward_batch(
+                        None, None, b["ticks_per_clip"], b["tick_text_ids"], eot_id,
+                        drop_v_mask=drop_v, drop_a_mask=drop_a, max_seq_len=args.max_seq_len,
+                        v_patches_list=b["v_patches_list"],
+                        a_feats=b["a_feats"].to(device, non_blocking=True),
+                    )
+                else:
+                    out = model.forward_batch(
+                        b["frames_list"], b["wavs"].to(device, non_blocking=True),
+                        b["ticks_per_clip"], b["tick_text_ids"], eot_id,
+                        drop_v_mask=drop_v, drop_a_mask=drop_a, max_seq_len=args.max_seq_len,
+                    )
                 loss = 1.0 * out["l_lm"] + 0.5 * out["l_v"] + 0.5 * out["l_a"]
                 # DDP unused-param safety guard
                 if world_size > 1:
@@ -944,9 +1279,20 @@ def main():
             if wb is not None:
                 wb.log({"train/lm_loss": acc["lm"], "train/v_flow": acc["v"], "train/a_flow": acc["a"], "train/lr": args.lr * scale}, step=step)
 
-        if (step % args.eval_every == 0 or step == args.steps) and len(val_ds) > 0:
+        if (step % args.eval_every == 0 or step == args.steps):
+            ev = None
             if is_main:
-                ev = eval_heldout_realtalk(model, val_loader, eot_id, device, args.max_seq_len)
+                if cache_mode:
+                    val_root = cache_root / "realtalk_val"
+                    vds = CacheValDataset(val_root, num_ticks=args.num_ticks)
+                    if len(vds) > 0:
+                        vloader = DataLoader(vds, batch_size=args.micro_bs, shuffle=False, num_workers=0, pin_memory=True, collate_fn=collate_cache)
+                        ev = eval_heldout_realtalk(model, vloader, eot_id, device, args.max_seq_len)
+                    else:
+                        print(f"[v12 VAL step={step}] WARNING: no realtalk_val shards in {val_root} yet; skipping validation", flush=True)
+                elif val_ds is not None and len(val_ds) > 0:
+                    ev = eval_heldout_realtalk(model, val_loader, eot_id, device, args.max_seq_len)
+            if is_main and ev is not None:
                 print(f"\n[v12 VAL step={step}] Full={ev['full_VA']} | Blind={ev['blind_A']} | Deaf={ev['deaf_V']} | Text={ev['text_only']}\n", flush=True)
                 if wb is not None:
                     wb.log({

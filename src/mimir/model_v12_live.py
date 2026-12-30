@@ -74,21 +74,29 @@ class MimirV12Live(nn.Module):
         wavlm_name: str = "microsoft/wavlm-base-plus",
         grad_checkpoint: bool = True,
         max_w_per_tick: int = 16,
+        load_frozen_encoders: bool = True,
     ):
         super().__init__()
         self.hf_model_name = hf_model_name
         self.max_w_per_tick = max_w_per_tick
+        self.load_frozen_encoders = bool(load_frozen_encoders)
 
-        # 1. Frozen live self-supervised encoders (bf16, no_grad)
-        self.dino = AutoModel.from_pretrained(dino_name, dtype=torch.bfloat16)
-        self.dino.eval()
-        for p in self.dino.parameters():
-            p.requires_grad = False
+        # 1. Frozen live self-supervised encoders (bf16, no_grad).
+        # Consumer mode (load_frozen_encoders=False) skips both encoders completely
+        # (~1.8 GB VRAM saved per GPU) and consumes pre-extracted v_patches / a_feats.
+        if self.load_frozen_encoders:
+            self.dino = AutoModel.from_pretrained(dino_name, dtype=torch.bfloat16)
+            self.dino.eval()
+            for p in self.dino.parameters():
+                p.requires_grad = False
 
-        self.wavlm = WavLMModel.from_pretrained(wavlm_name, dtype=torch.bfloat16)
-        self.wavlm.eval()
-        for p in self.wavlm.parameters():
-            p.requires_grad = False
+            self.wavlm = WavLMModel.from_pretrained(wavlm_name, dtype=torch.bfloat16)
+            self.wavlm.eval()
+            for p in self.wavlm.parameters():
+                p.requires_grad = False
+        else:
+            self.dino = None
+            self.wavlm = None
 
         # 2. Unified Transformer backbone
         self.llm = AutoModelForCausalLM.from_pretrained(hf_model_name, dtype=torch.bfloat16)
@@ -117,22 +125,33 @@ class MimirV12Live(nn.Module):
         self.register_buffer("img_mean", torch.tensor([0.485, 0.456, 0.406]).view(1, 3, 1, 1), persistent=False)
         self.register_buffer("img_std", torch.tensor([0.229, 0.224, 0.225]).view(1, 3, 1, 1), persistent=False)
 
+    @staticmethod
+    def patches_to_flow_target(patches: torch.Tensor) -> torch.Tensor:
+        """patches: [N, 256, 768] -> frozen 4x4 spatial grid target [N, 16, 768].
+
+        [N, 16, 16, 768] -> [N, 4, 4, 4, 4, 768] -> [N, 16, 768], then per-token
+        LayerNorm so the frozen target is scale-invariant (std=1.0).
+        """
+        p4 = patches.float().view(-1, 4, 4, 4, 4, 768).mean(dim=(2, 4)).reshape(-1, 16, 768)
+        return F.layer_norm(p4, (768,))
+
     @torch.no_grad()
     def extract_live_vision(self, frames: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
         """frames: [N_frames, 3, 224, 224] in [0, 1] -> (patches [N, 256, 768], target_4x4 [N, 16, 768])."""
+        if self.dino is None:
+            raise RuntimeError("DINOv2 is not loaded (load_frozen_encoders=False); pass pre-extracted v_patches instead.")
         x = (frames.float() - self.img_mean) / self.img_std
         with torch.amp.autocast("cuda", dtype=torch.bfloat16):
             out = self.dino(pixel_values=x.to(torch.bfloat16)).last_hidden_state  # [N, 261, 768]
         patches = out[:, 5:, :]  # skip CLS + 4 register tokens -> [N, 256, 768]
-        # Frozen 4x4 spatial grid target: [N, 16, 16, 768] -> [N, 4, 4, 4, 4, 768] -> [N, 16, 768]
-        p4 = patches.float().view(-1, 4, 4, 4, 4, 768).mean(dim=(2, 4)).reshape(-1, 16, 768)
-        # Per-token LayerNorm so frozen target is scale-invariant (std=1.0)
-        p4 = F.layer_norm(p4, (768,))
+        p4 = self.patches_to_flow_target(patches)
         return patches, p4
 
     @torch.no_grad()
     def extract_live_audio(self, wav: torch.Tensor, num_ticks: int) -> Tuple[torch.Tensor, torch.Tensor]:
         """wav: [B, L] @ 16kHz -> (h48 [B, T*24, 768], target_24hz [B, T, 12, 768])."""
+        if self.wavlm is None:
+            raise RuntimeError("WavLM is not loaded (load_frozen_encoders=False); pass pre-extracted a_feats instead.")
         with torch.amp.autocast("cuda", dtype=torch.bfloat16):
             h50 = self.wavlm(wav).last_hidden_state  # [B, T50, 768]
         # Resample cleanly to exact T * 24 frames (48 Hz) so stride=2 Conv1D -> exact T * 12 (24 Hz)
@@ -159,47 +178,89 @@ class MimirV12Live(nn.Module):
 
     def forward_batch(
         self,
-        frames_list: List[Optional[torch.Tensor]],
-        wavs: torch.Tensor,
-        ticks_per_clip: List[int],
-        tick_text_ids: List[List[List[int]]],
-        eot_id: int,
+        frames_list: Optional[List[Optional[torch.Tensor]]] = None,
+        wavs: Optional[torch.Tensor] = None,
+        ticks_per_clip: Optional[List[int]] = None,
+        tick_text_ids: Optional[List[List[List[int]]]] = None,
+        eot_id: Optional[int] = None,
         drop_v_mask: Optional[torch.Tensor] = None,
         drop_a_mask: Optional[torch.Tensor] = None,
         max_seq_len: int = 768,
+        v_patches_list: Optional[List[Optional[torch.Tensor]]] = None,
+        a_feats: Optional[torch.Tensor] = None,
     ) -> Dict[str, torch.Tensor]:
-        """Run frozen encoders live, apply Foveal Resampler + 24Hz Conv1D, pack [S x D], run Transformer & Flow."""
-        device = wavs.device
+        """Apply Foveal Resampler + 24Hz Conv1D, pack [S x D], run Transformer & Flow.
+
+        Supports two input modes with identical math/shapes/flow targets:
+          - Live: frames_list [T,3,224,224] + wavs [B, T_max*8000] (requires frozen encoders).
+          - Consumer: pre-extracted v_patches_list ([T,256,768] or None) + a_feats
+            [B, T_max*24, 768] (no frozen encoders required).
+        """
+        if a_feats is not None:
+            device = a_feats.device
+        elif wavs is not None:
+            device = wavs.device
+        elif v_patches_list is not None:
+            first_vp = next((v for v in v_patches_list if v is not None), None)
+            device = first_vp.device if first_vp is not None else self.bot_token.device
+        else:
+            device = self.bot_token.device
         B = len(ticks_per_clip)
         D = self.d_model
         T_max = max(ticks_per_clip)
 
-        # 1. Live Audio encoding (all clips in 1 batched WavLM forward!)
-        h48, a_tgt_all = self.extract_live_audio(wavs, T_max)  # [B, T_max*24, 768], [B, T_max, 12, 768]
-        a_conv = self.audio_conv(h48.transpose(1, 2).float()).transpose(1, 2)  # [B, T_max*12, 768]
-        a_in_all = self.audio_proj(a_conv).view(B, T_max, self.N_A, D)  # [B, T_max, 12, D]
+        # 1. Audio encoding: live WavLM (all clips in 1 batched forward) OR pre-extracted h48.
+        if a_feats is not None:
+            h48 = a_feats.to(device, non_blocking=True).float()  # [B, T_max*24, 768]
+            a_conv = self.audio_conv(h48.transpose(1, 2)).transpose(1, 2)  # [B, T_max*12, 768]
+            a_in_all = self.audio_proj(a_conv).view(B, T_max, self.N_A, D)  # [B, T_max, 12, D]
+            a_tgt = F.avg_pool1d(h48.transpose(1, 2), kernel_size=2, stride=2).transpose(1, 2)
+            a_tgt_all = F.layer_norm(a_tgt, (768,)).view(B, T_max, self.N_A, 768)
+        else:
+            h48, a_tgt_all = self.extract_live_audio(wavs, T_max)  # [B, T_max*24, 768], [B, T_max, 12, 768]
+            a_conv = self.audio_conv(h48.transpose(1, 2).float()).transpose(1, 2)  # [B, T_max*12, 768]
+            a_in_all = self.audio_proj(a_conv).view(B, T_max, self.N_A, D)  # [B, T_max, 12, D]
 
-        # 2. Live Vision encoding (batch all present frames in 1 DINOv2 + 1 Resampler forward!)
+        # 2. Vision encoding: live DINOv2 + Resampler OR pre-extracted patches + Resampler.
         flat_frames = []
         v_slices = []
         offset = 0
-        for bi in range(B):
-            fr = frames_list[bi]
-            if fr is not None and fr.shape[0] > 0:
-                n_f = min(fr.shape[0], ticks_per_clip[bi])
-                flat_frames.append(fr[:n_f])
-                v_slices.append((offset, offset + n_f))
-                offset += n_f
+        if v_patches_list is not None:
+            flat_patches = []
+            for bi in range(B):
+                vp = v_patches_list[bi]
+                if vp is not None and vp.shape[0] > 0:
+                    n_f = min(vp.shape[0], ticks_per_clip[bi])
+                    flat_patches.append(vp[:n_f].to(device, non_blocking=True))
+                    v_slices.append((offset, offset + n_f))
+                    offset += n_f
+                else:
+                    v_slices.append(None)
+            if flat_patches:
+                all_p = torch.cat(flat_patches, dim=0).float()  # [N_tot, 256, 768]
+                v_tgt_flat = self.patches_to_flow_target(all_p)  # [N_tot, 16, 768]
+                v_in_flat = self.vision_resampler(all_p)  # [N_tot, 16, D]
             else:
-                v_slices.append(None)
-
-        if flat_frames:
-            all_fr = torch.cat(flat_frames, dim=0).to(device, non_blocking=True)
-            v_patches, v_tgt_flat = self.extract_live_vision(all_fr)
-            v_in_flat = self.vision_resampler(v_patches.float())  # [N_tot, 16, D]
+                v_in_flat = a_in_all.new_zeros((0, self.N_V, D))
+                v_tgt_flat = a_tgt_all.new_zeros((0, self.N_V, 768))
         else:
-            v_in_flat = a_in_all.new_zeros((0, self.N_V, D))
-            v_tgt_flat = a_tgt_all.new_zeros((0, self.N_V, 768))
+            for bi in range(B):
+                fr = frames_list[bi]
+                if fr is not None and fr.shape[0] > 0:
+                    n_f = min(fr.shape[0], ticks_per_clip[bi])
+                    flat_frames.append(fr[:n_f])
+                    v_slices.append((offset, offset + n_f))
+                    offset += n_f
+                else:
+                    v_slices.append(None)
+
+            if flat_frames:
+                all_fr = torch.cat(flat_frames, dim=0).to(device, non_blocking=True)
+                v_patches, v_tgt_flat = self.extract_live_vision(all_fr)
+                v_in_flat = self.vision_resampler(v_patches.float())  # [N_tot, 16, D]
+            else:
+                v_in_flat = a_in_all.new_zeros((0, self.N_V, D))
+                v_tgt_flat = a_tgt_all.new_zeros((0, self.N_V, 768))
 
         # 3. Pack unified [B, S, D] sequence
         emb_layer = self.llm.get_input_embeddings()
@@ -315,3 +376,7 @@ class MimirV12Live(nn.Module):
         l_v = self.flow_loss(self.vision_flow_head, h[has_tgt_v], tgt_v[has_tgt_v]) if has_tgt_v.any() else h.sum() * 0.0
         l_a = self.flow_loss(self.audio_flow_head, h[has_tgt_a], tgt_a[has_tgt_a]) if has_tgt_a.any() else h.sum() * 0.0
         return {"h": h, "l_lm": l_lm, "l_v": l_v, "l_a": l_a, "has_v": has_tgt_v.any(), "has_a": has_tgt_a.any()}
+
+    def forward(self, *args, **kwargs) -> Dict[str, torch.Tensor]:
+        """Alias for forward_batch so pre-extracted v_patches / a_feats work via model(...)."""
+        return self.forward_batch(*args, **kwargs)
