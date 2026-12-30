@@ -386,6 +386,8 @@ class MimirV12Live(nn.Module):
         v_cut_cos_thresh: float = 0.50,
         v_flow_huber_beta: float = 1.0,
         v_query_div_weight: float = 0.0,
+        sensory_ticks: Optional[List[int]] = None,
+        tick_text_label_ids: Optional[List[List[Optional[List[int]]]]] = None,
     ) -> Dict[str, torch.Tensor]:
         """Apply Foveal Resampler + 24Hz Conv1D, pack [S x D], run Transformer & Flow.
 
@@ -393,6 +395,15 @@ class MimirV12Live(nn.Module):
           - Live: frames_list [T,3,224,224] + wavs [B, T_max*8000] (requires frozen encoders).
           - Consumer: pre-extracted v_patches_list ([T,256,768] or None) + a_feats
             [B, T_max*24, 768] (no frozen encoders required).
+
+        Optional SFT extensions (all default off; legacy behavior byte-identical):
+          - sensory_ticks: per-clip count of leading ticks carrying V/A media. Ticks at
+            index >= sensory_ticks[bi] are text-only ticks: all V/A slots are filled with
+            learned mask tokens and no vision/audio flow targets are computed there.
+            A count of 0 is a pure text-only row (both V and A masked cleanly).
+          - tick_text_label_ids: per-clip, per-tick target label lists aligned with the
+            (1 + len(w_t)) text slots of that tick. Entries may be -100 to mask prompt
+            tokens from the LM cross-entropy loss.
         """
         if a_feats is not None:
             device = a_feats.device
@@ -405,21 +416,31 @@ class MimirV12Live(nn.Module):
             device = self.bot_token.device
         B = len(ticks_per_clip)
         D = self.d_model
-        T_max = max(ticks_per_clip)
+        S_ticks = [int(s) for s in (sensory_ticks if sensory_ticks is not None else ticks_per_clip)]
+        if len(S_ticks) != B:
+            raise ValueError(f"sensory_ticks length {len(S_ticks)} != batch size {B}")
+        S_max = max(S_ticks) if S_ticks else 0
         want_v_div = (self.vision_resampler_version == "v2") and (v_query_div_weight > 0.0)
         l_v_div = torch.zeros((), device=device, dtype=torch.float32)
 
         # 1. Audio encoding: live WavLM (all clips in 1 batched forward) OR pre-extracted h48.
-        if a_feats is not None:
-            h48 = a_feats.to(device, non_blocking=True).float()  # [B, T_max*24, 768]
-            a_conv = self.audio_conv(h48.transpose(1, 2)).transpose(1, 2)  # [B, T_max*12, 768]
-            a_in_all = self.audio_proj(a_conv).view(B, T_max, self.N_A, D)  # [B, T_max, 12, D]
+        if S_max <= 0:
+            a_in_all = torch.zeros((B, 0, self.N_A, D), device=device, dtype=torch.float32)
+            a_tgt_all = torch.zeros((B, 0, self.N_A, 768), device=device, dtype=torch.float32)
+        elif a_feats is not None:
+            need_a = S_max * 24
+            if a_feats.shape[1] < need_a:
+                raise ValueError(f"a_feats has {a_feats.shape[1]} frames, need {need_a} for {S_max} sensory ticks")
+            h48 = a_feats[:, :need_a].to(device, non_blocking=True).float()  # [B, S_max*24, 768]
+            a_conv = self.audio_conv(h48.transpose(1, 2)).transpose(1, 2)  # [B, S_max*12, 768]
+            a_in_all = self.audio_proj(a_conv).view(B, S_max, self.N_A, D)  # [B, S_max, 12, D]
             a_tgt = F.avg_pool1d(h48.transpose(1, 2), kernel_size=2, stride=2).transpose(1, 2)
-            a_tgt_all = F.layer_norm(a_tgt, (768,)).view(B, T_max, self.N_A, 768)
+            a_tgt_all = F.layer_norm(a_tgt, (768,)).view(B, S_max, self.N_A, 768)
         else:
-            h48, a_tgt_all = self.extract_live_audio(wavs, T_max)  # [B, T_max*24, 768], [B, T_max, 12, 768]
-            a_conv = self.audio_conv(h48.transpose(1, 2).float()).transpose(1, 2)  # [B, T_max*12, 768]
-            a_in_all = self.audio_proj(a_conv).view(B, T_max, self.N_A, D)  # [B, T_max, 12, D]
+            wavs_s = wavs[:, : S_max * 8000]
+            h48, a_tgt_all = self.extract_live_audio(wavs_s, S_max)  # [B, S_max*24, 768], [B, S_max, 12, 768]
+            a_conv = self.audio_conv(h48.transpose(1, 2).float()).transpose(1, 2)  # [B, S_max*12, 768]
+            a_in_all = self.audio_proj(a_conv).view(B, S_max, self.N_A, D)  # [B, S_max, 12, D]
 
         # 2. Vision encoding: live DINOv2 + Resampler OR pre-extracted patches + Resampler.
         flat_frames = []
@@ -429,8 +450,8 @@ class MimirV12Live(nn.Module):
             flat_patches = []
             for bi in range(B):
                 vp = v_patches_list[bi]
-                if vp is not None and vp.shape[0] > 0:
-                    n_f = min(vp.shape[0], ticks_per_clip[bi])
+                if vp is not None and vp.shape[0] > 0 and S_ticks[bi] > 0:
+                    n_f = min(vp.shape[0], S_ticks[bi])
                     flat_patches.append(vp[:n_f].to(device, non_blocking=True))
                     v_slices.append((offset, offset + n_f))
                     offset += n_f
@@ -449,9 +470,9 @@ class MimirV12Live(nn.Module):
                 v_tgt_flat = a_tgt_all.new_zeros((0, self.N_V, 768))
         else:
             for bi in range(B):
-                fr = frames_list[bi]
-                if fr is not None and fr.shape[0] > 0:
-                    n_f = min(fr.shape[0], ticks_per_clip[bi])
+                fr = frames_list[bi] if frames_list is not None else None
+                if fr is not None and fr.shape[0] > 0 and S_ticks[bi] > 0:
+                    n_f = min(fr.shape[0], S_ticks[bi])
                     flat_frames.append(fr[:n_f])
                     v_slices.append((offset, offset + n_f))
                     offset += n_f
@@ -523,12 +544,13 @@ class MimirV12Live(nn.Module):
                     v_cos = F.cosine_similarity(v_frames[1:], v_frames[:-1], dim=-1)
                     v_cut_flags = v_cos < float(v_cut_cos_thresh)
 
+            n_sens_here = min(int(S_ticks[bi]), uT)
             pos = 0
             for t in range(uT):
                 # 16 Vision slots
-                if has_v and t < v_clip_in.shape[0]:
+                if has_v and t < n_sens_here and t < v_clip_in.shape[0]:
                     x[bi, pos : pos + self.N_V] = v_clip_in[t]
-                    if t + 1 < uT and t + 1 < v_clip_tgt.shape[0]:
+                    if t + 1 < n_sens_here and t + 1 < v_clip_tgt.shape[0]:
                         n_v_pairs += 1
                         is_cut = bool(v_cut_flags is not None and t < v_cut_flags.shape[0] and bool(v_cut_flags[t].item()))
                         if is_cut:
@@ -546,9 +568,9 @@ class MimirV12Live(nn.Module):
                 pos += self.N_V
 
                 # 12 Audio slots
-                if has_a:
+                if has_a and t < n_sens_here and t < a_in_all.shape[1]:
                     x[bi, pos : pos + self.N_A] = a_in_all[bi, t]
-                    if t + 1 < uT:
+                    if t + 1 < n_sens_here:
                         tgt_a[bi, pos : pos + self.N_A] = a_tgt_all[bi, t + 1]
                         has_tgt_a[bi, pos : pos + self.N_A] = True
                 else:
@@ -570,7 +592,15 @@ class MimirV12Live(nn.Module):
                 slot_ids[bi, pos : pos + n_w] = torch.arange(n_w, device=device)
                 tick_ids[bi, pos : pos + n_w] = t
                 valid_tok[bi, pos : pos + n_w] = True
-                tgt_w_ids[bi, pos : pos + n_w] = torch.tensor(w_t + [eot_id], device=device, dtype=torch.long)
+                lab_t = None
+                if tick_text_label_ids is not None and bi < len(tick_text_label_ids) and t < len(tick_text_label_ids[bi]):
+                    lab_t = tick_text_label_ids[bi][t]
+                if lab_t is not None:
+                    if len(lab_t) != n_w:
+                        raise ValueError(f"tick_text_label_ids[{bi}][{t}] length {len(lab_t)} != text slots {n_w}")
+                    tgt_w_ids[bi, pos : pos + n_w] = torch.tensor(lab_t, device=device, dtype=torch.long)
+                else:
+                    tgt_w_ids[bi, pos : pos + n_w] = torch.tensor(w_t + [eot_id], device=device, dtype=torch.long)
                 pos += n_w
 
         # Add slot embeddings
@@ -597,7 +627,7 @@ class MimirV12Live(nn.Module):
         l_v = self.flow_loss(self.vision_flow_head, h[has_tgt_v], tgt_v[has_tgt_v], huber_beta=v_flow_huber_beta) if has_tgt_v.any() else h.sum() * 0.0
         l_a = self.flow_loss(self.audio_flow_head, h[has_tgt_a], tgt_a[has_tgt_a], huber_beta=0.0) if has_tgt_a.any() else h.sum() * 0.0
         v_cut_frac = torch.tensor(n_v_cuts / n_v_pairs if n_v_pairs > 0 else 0.0, device=device, dtype=torch.float32)
-        return {"h": h, "l_lm": l_lm, "l_v": l_v, "l_a": l_a, "l_v_div": l_v_div, "has_v": has_tgt_v.any(), "has_a": has_tgt_a.any(), "v_cut_frac": v_cut_frac}
+        return {"h": h, "l_lm": l_lm, "l_v": l_v, "l_a": l_a, "l_v_div": l_v_div, "has_v": has_tgt_v.any(), "has_a": has_tgt_a.any(), "v_cut_frac": v_cut_frac, "lm_tokens": m_w.sum()}
 
     def forward(self, *args, **kwargs) -> Dict[str, torch.Tensor]:
         """Alias for forward_batch so pre-extracted v_patches / a_feats work via model(...)."""
