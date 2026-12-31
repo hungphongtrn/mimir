@@ -15,6 +15,13 @@ Sequence format per example:
 LM cross-entropy is computed ONLY on assistant answer tokens; prompt targets are -100.
 Optional light vision/audio flow regularization keeps sensory alignment from drifting.
 
+Pre-cached feature mode (optional, backward compatible):
+  Run scripts/precache_v12_sft.py first to encode each unique media clip once
+  into <cache>/<dataset>/shard_*.pt, then pass --sft-cache-dir <cache>. Cached
+  omnivideo/meld/ssb_human rows skip live decode and frozen DINOv2/WavLM
+  (load_frozen_encoders=False), while text_inst continues to work unchanged.
+  Omit --sft-cache-dir for exact legacy live-decode behavior.
+
 Launch (hanoi 4x RTX 3090, indices 0,1,2,4):
   export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
   export TOKENIZERS_PARALLELISM=false
@@ -1094,16 +1101,24 @@ class ListSftSource:
 class CachedSftSource:
     """Source reading pre-extracted SFT cache shards <cache_dir>/<name>/shard_*.pt.
 
-    Each clip dict must contain prompt/question + answer and cached v_patches / a_feats.
+    Supports both legacy one-QA-per-clip shards and the precache_v12_sft.py
+    format where one clip entry carries deduplicated media features plus a
+    `qas` list sharing those features. Validation splits use the same
+    dataset:group hash as ListSftSource and exclude val groups from train.
     """
 
-    def __init__(self, name: str, cache_dir: Path, val_frac: float):
+    def __init__(self, name: str, cache_dir: Path, val_frac: float, max_val_clips: int = 128):
         self.name = name
         self.cache_dir = Path(cache_dir) / name
+        self.val_frac = float(val_frac)
+        self.max_val_clips = int(max_val_clips)
         self.shard_paths = sorted(str(p) for p in self.cache_dir.glob("shard_*.pt")) if self.cache_dir.is_dir() else []
         self.shard_counts: List[Tuple[str, int]] = []
         self.train_shards: List[Tuple[str, int]] = []
+        self.n_train_examples = 0
         self.val_clips: List[dict] = []
+        self._shard_refs: Dict[str, List[Tuple[int, int]]] = {}
+        self._shard_train_counts: List[int] = []
         self._cache: "OrderedDict[str, dict]" = OrderedDict()
         self._max_open = 4
         for p in self.shard_paths:
@@ -1117,15 +1132,52 @@ class CachedSftSource:
                 continue
             if not clips:
                 continue
-            self.shard_counts.append((p, len(clips)))
-            self.train_shards.append((p, len(clips)))
+            n_examples = 0
+            n_train_here = 0
+            refs: List[Tuple[int, int]] = []
             for ci, clip in enumerate(clips):
-                cid = str(clip.get("clip_id") or f"{name}:{p}:{ci}")
-                if is_val_group(f"{name}:{cid}", val_frac) and len(self.val_clips) < 64:
-                    self.val_clips.append(clip)
+                qas = clip.get("qas")
+                if isinstance(qas, list) and qas:
+                    for qi, qa in enumerate(qas):
+                        if not isinstance(qa, dict):
+                            continue
+                        refs.append((ci, qi))
+                        n_examples += 1
+                        merged = dict(clip)
+                        merged.pop("qas", None)
+                        merged.update(qa)
+                        if self._is_val_qa(merged):
+                            if len(self.val_clips) < self.max_val_clips:
+                                self.val_clips.append(merged)
+                        else:
+                            self.n_train_examples += 1
+                            n_train_here += 1
+                else:
+                    refs.append((ci, -1))
+                    n_examples += 1
+                    if self._is_val_qa(clip):
+                        if len(self.val_clips) < self.max_val_clips:
+                            self.val_clips.append(clip)
+                    else:
+                        self.n_train_examples += 1
+                        n_train_here += 1
+            if not refs:
+                continue
+            self._shard_refs[p] = refs
+            self._shard_train_counts.append(n_train_here)
+            self.shard_counts.append((p, n_examples))
+            self.train_shards.append((p, n_examples))
+
+    def _qa_key(self, qa: dict) -> str:
+        return str(qa.get("group") or qa.get("clip_id") or "")
+
+    def _is_val_qa(self, qa: dict) -> bool:
+        if self.val_frac <= 0.0:
+            return False
+        return is_val_group(f"{self.name}:{self._qa_key(qa)}", self.val_frac)
 
     def __len__(self):
-        return sum(n for _, n in self.train_shards)
+        return self.n_train_examples
 
     def count_val(self):
         return len(self.val_clips)
@@ -1145,21 +1197,46 @@ class CachedSftSource:
 
     def normalize_clip(self, clip: dict, suffix: str = "") -> Optional[dict]:
         out = dict(clip)
+        out.pop("qas", None)
         out.setdefault("dataset", self.name)
         out.setdefault("clip_id", f"{self.name}:{suffix}:{len(out)}")
-        q = out.get("prompt") or out.get("question")
-        a = out.get("answer") or out.get("response")
-        if q is None or a is None:
+        raw_prompt = out.get("prompt")
+        raw_question = out.get("question")
+        a = out.get("answer")
+        if a is None:
+            a = out.get("response")
+        if (raw_prompt is None and raw_question is None) or a is None:
             # Pretrain-only cache clip has no QA -> skip.
             return None
         if isinstance(a, (list, dict)):
             a = json.dumps(a, ensure_ascii=False)
-        out["prompt"] = PROMPT_TEMPLATE.format(question=str(q).strip())
+        if raw_prompt is not None:
+            p = str(raw_prompt)
+            # precache_v12_sft.py stores the already-formatted prompt; legacy
+            # caches stored a raw question/prompt and expect formatting here.
+            if p.startswith("Question: ") and p.endswith("\nAnswer:"):
+                out["prompt"] = p
+            else:
+                out["prompt"] = PROMPT_TEMPLATE.format(question=p.strip())
+        else:
+            out["prompt"] = PROMPT_TEMPLATE.format(question=str(raw_question).strip())
         out["answer"] = str(a).strip()
         if not out["answer"]:
             return None
         out["text_only"] = bool(out.get("text_only", False))
         return out
+
+    def _pick_train_shard(self, rng: random.Random) -> Optional[str]:
+        total = sum(self._shard_train_counts)
+        if total <= 0 or not self.train_shards:
+            return None
+        u = rng.randrange(total)
+        acc = 0
+        for (p, _), w in zip(self.train_shards, self._shard_train_counts):
+            acc += w
+            if u < acc:
+                return p
+        return self.train_shards[-1][0]
 
     def sample(self, rng: random.Random, split: str) -> Optional[dict]:
         if split == "val":
@@ -1167,17 +1244,34 @@ class CachedSftSource:
                 return None
             clip = self.val_clips[rng.randrange(len(self.val_clips))]
             return self.normalize_clip(clip, "val")
-        if not self.train_shards:
+        if not self.train_shards or self.n_train_examples <= 0:
             return None
-        p, n = self.train_shards[rng.randrange(len(self.train_shards))]
-        try:
-            clips = self._load_shard(p).get("clips") or []
-            if not clips:
-                return None
-            clip = clips[rng.randrange(len(clips))]
-        except Exception:
-            return None
-        return self.normalize_clip(clip, "train")
+        for _ in range(64):
+            p = self._pick_train_shard(rng)
+            refs = self._shard_refs.get(p or "")
+            if not refs:
+                continue
+            ci, qi = refs[rng.randrange(len(refs))]
+            try:
+                clips = self._load_shard(p).get("clips") or []
+                if ci < 0 or ci >= len(clips):
+                    continue
+                clip = clips[ci]
+            except Exception:
+                continue
+            merged = dict(clip)
+            qas = merged.pop("qas", None)
+            if qi >= 0:
+                if not isinstance(qas, list) or qi >= len(qas) or not isinstance(qas[qi], dict):
+                    continue
+                merged.update(qas[qi])
+            # Zero-overlap with val: never train on a QA whose group is in val.
+            if self._is_val_qa(merged):
+                continue
+            norm = self.normalize_clip(merged, "train")
+            if norm is not None:
+                return norm
+        return None
 
 
 def _select_cached_features(vp, af, S: int):
@@ -1540,7 +1634,11 @@ def eval_sft_loss(
 # ---------------------------------------------------------------------------
 # Main
 # ---------------------------------------------------------------------------
-def parse_args():
+def resolve_cache_dir(args) -> Optional[str]:
+    return args.sft_cache_dir or args.cache_dir
+
+
+def parse_args(argv=None):
     ap = argparse.ArgumentParser(description="Mimir v12 Stage 1.5 Multimodal Instruction + Affective SFT")
     ap.add_argument("--init-ckpt", default="checkpoints/v12_smollm2_360m_wave2_real_cache/best.pt")
     ap.add_argument("--llm", default=DEFAULT_LLM)
@@ -1548,7 +1646,11 @@ def parse_args():
     ap.add_argument("--omnivideo-dir", default=None)
     ap.add_argument("--meld-dir", default=None)
     ap.add_argument("--mosei-dir", default=None)
-    ap.add_argument("--cache-dir", default=None, help="Optional pre-extracted SFT feature cache root (<dir>/<dataset>/shard_*.pt)")
+    ap.add_argument("--sft-cache-dir", default=None,
+                    help="Optional pre-cached feature root from precache_v12_sft.py (<dir>/<dataset>/shard_*.pt); skips live decode and frozen DINOv2/WavLM")
+    ap.add_argument("--cache-dir", default=None,
+                    help="Deprecated alias for --sft-cache-dir")
+
     ap.add_argument("--sft-mix", default="omnivideo:0.60,meld:0.20,ssb_human:0.20",
                     help="dataset:weight,... available: omnivideo,meld,mosei,ssb_human,text_inst")
     ap.add_argument("--text-inst-max-samples", type=int, default=100000)
@@ -1574,7 +1676,7 @@ def parse_args():
     ap.add_argument("--no-wandb", action="store_true")
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--v-query-div-weight", type=float, default=None)
-    return ap.parse_args()
+    return ap.parse_args(argv)
 
 
 def prepare_data_only(args):
@@ -1596,7 +1698,9 @@ def prepare_data_only(args):
     print("[prep] DONE", flush=True)
 
 
-def build_sources(args, mix, tokenizer, rank: int, cache_mode: bool):
+def build_sources(args, mix, tokenizer, rank: int, cache_mode: bool, cache_dir: Optional[str] = None):
+    if cache_dir is None:
+        cache_dir = resolve_cache_dir(args)
     data_root = Path(args.data_root)
     omnivideo_dir = Path(args.omnivideo_dir) if args.omnivideo_dir else data_root / "omnivideo"
     meld_dir = Path(args.meld_dir) if args.meld_dir else data_root / "meld"
@@ -1616,13 +1720,13 @@ def build_sources(args, mix, tokenizer, rank: int, cache_mode: bool):
                     log_main(rank, f"[mix] text_inst: train={len(src)} val={src.count_val()}")
             continue
         if cache_mode and name in ("omnivideo", "meld", "mosei", "ssb_human"):
-            src = CachedSftSource(name, Path(args.cache_dir), args.val_frac)
+            src = CachedSftSource(name, Path(cache_dir), args.val_frac)
             if len(src) > 0:
                 sources[name] = src
                 available_weights[name] = w
                 log_main(rank, f"[mix] {name} (cached): train={len(src)} val={src.count_val()} shards={len(src.train_shards)}")
             else:
-                log_main(rank, f"[mix] {name}: no cached SFT shards under {Path(args.cache_dir)/name}; skipping")
+                log_main(rank, f"[mix] {name}: no cached SFT shards under {Path(cache_dir)/name}; skipping")
             continue
         if name == "omnivideo":
             specs = build_omnivideo_specs(omnivideo_dir, auto_download=args.auto_download)
@@ -1670,13 +1774,14 @@ def main():
     np.random.seed(args.seed + rank)
 
     mix = parse_mix(args.sft_mix)
-    cache_mode = bool(args.cache_dir)
+    cache_dir = resolve_cache_dir(args)
+    cache_mode = bool(cache_dir)
     tok = load_tokenizer(args.llm)
     eot_id = tok.eos_token_id
 
     # Sources must be indexed identically on all ranks so val sets match; build on every
     # rank (data lists are cheap metadata; workers fork after dataset construction).
-    sources, avail_w = build_sources(args, mix, tok, rank, cache_mode)
+    sources, avail_w = build_sources(args, mix, tok, rank, cache_mode, cache_dir=cache_dir)
     if not sources:
         log_main(rank, f"[SFT] ERROR: no usable SFT datasets among mix={dict(mix)} (data dirs empty or gated). Aborting.")
         if world_size > 1:
@@ -1699,9 +1804,9 @@ def main():
     # Cap validation examples deterministically if available > cap.
     val_flat = val_ds._build_val_flat()
     if len(val_flat) > args.val_max_examples:
-        val_ds._val_flat = val_flat[: args.val_max_examples]
-        val_ds.length = args.val_max_examples
-    val_ds.length = max(1, min(args.val_max_examples, len(val_ds._val_flat) or 1))
+        val_flat = val_flat[: args.val_max_examples]
+    val_ds._val_flat = val_flat
+    val_ds.length = max(1, min(args.val_max_examples, len(val_flat) or 1))
     log_main(rank, f"[SFT] validation held-out (zero-overlap hash of train groups): {len(val_ds._val_flat)} examples")
 
     collate_fn = collate_sft_cache if cache_mode else collate_sft_live

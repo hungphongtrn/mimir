@@ -2,10 +2,13 @@
 """Unit tests for FovealAttentionResamplerV2 + clean v1->v2 warm-swap resume."""
 from __future__ import annotations
 
+import os
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+
+os.environ.setdefault("HF_HUB_OFFLINE", "1")
 
 import torch
 import torch.nn.functional as F
