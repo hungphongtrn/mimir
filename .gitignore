@@ -10,3 +10,7 @@ checkpoints/
 *.wav
 *.pt
 *.pth
+.env
+/runs/
+/wandb/
+/logs/

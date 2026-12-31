@@ -1,0 +1,1136 @@
+{
+  "meta": {
+    "issue": "mimir/mimir-12",
+    "title": "Local RTX 3060 4-Way ~40M Pure Next-Vector AV Encoder Bakeoff",
+    "date_utc": "2026-12-31T13:23:23Z",
+    "device": "cuda:0",
+    "steps": 3500,
+    "seed": 42,
+    "baseline": "baseline_raw_dinov2_wavlm",
+    "objectives": [
+      "raw_flow",
+      "delta_flow",
+      "delta_flow_xmodal",
+      "jepa_sigreg"
+    ],
+    "cremad_split": {
+      "n_train": 1200,
+      "n_val": 300,
+      "n_classes": 6
+    },
+    "voxparadox": {
+      "n_items": 300,
+      "n_tasks": 10
+    },
+    "val_mt": {
+      "n_paired_clips": 75
+    }
+  },
+  "models": {
+    "baseline_raw_dinov2_wavlm": {
+      "info": {
+        "is_baseline": true,
+        "param_count": null,
+        "note": "Raw frozen DINOv2 + WavLM pooled features (no Mimir backbone)"
+      },
+      "cremad": {
+        "linear": {
+          "full": {
+            "acc": 0.66,
+            "macro_f1": 0.655
+          },
+          "v_only": {
+            "acc": 0.4367,
+            "macro_f1": 0.4179
+          },
+          "a_only": {
+            "acc": 0.64,
+            "macro_f1": 0.6326
+          },
+          "fusion_gain_acc": 0.02,
+          "fusion_gain_macro_f1": 0.0224
+        },
+        "mlp": {
+          "full": {
+            "acc": 0.6567,
+            "macro_f1": 0.6546
+          },
+          "v_only": {
+            "acc": 0.43,
+            "macro_f1": 0.4131
+          },
+          "a_only": {
+            "acc": 0.6233,
+            "macro_f1": 0.6241
+          },
+          "fusion_gain_acc": 0.0334,
+          "fusion_gain_macro_f1": 0.0305
+        },
+        "causal_audio_swap": {
+          "clean_acc": 0.6567,
+          "any_pred_change": 0.6233,
+          "audio_flip_to_target": 0.3733,
+          "retain_orig_label": 0.27,
+          "n_val": 300
+        }
+      },
+      "voxparadox": {
+        "age_prediction": {
+          "n": 30,
+          "gt_acc": 1.0,
+          "ala": 0.0
+        },
+        "emotion_recognition": {
+          "n": 30,
+          "gt_acc": 1.0,
+          "ala": 0.0
+        },
+        "gender_prediction": {
+          "n": 30,
+          "gt_acc": 1.0,
+          "ala": 0.0
+        },
+        "intonation_perception": {
+          "n": 30,
+          "gt_acc": 0.9666666666666667,
+          "ala": 0.03333333333333333
+        },
+        "pitch_comparison": {
+          "n": 30,
+          "gt_acc": 0.3333333333333333,
+          "ala": 0.3333333333333333
+        },
+        "speaker_identity_recognition": {
+          "n": 30,
+          "gt_acc": 0.6333333333333333,
+          "ala": 0.06666666666666667
+        },
+        "speed_comparison": {
+          "n": 30,
+          "gt_acc": 0.13333333333333333,
+          "ala": 0.3
+        },
+        "total_speaker_counting": {
+          "n": 30,
+          "gt_acc": 0.7,
+          "ala": 0.06666666666666667
+        },
+        "vocal_range_comparison": {
+          "n": 30,
+          "gt_acc": 0.16666666666666666,
+          "ala": 0.26666666666666666
+        },
+        "volume_comparison": {
+          "n": 30,
+          "gt_acc": 0.43333333333333335,
+          "ala": 0.23333333333333334
+        },
+        "_overall": {
+          "n": 300,
+          "gt_acc": 0.6366666666666667,
+          "ala": 0.13
+        },
+        "_macro": {
+          "n_tasks": 10,
+          "gt_acc": 0.6366666666666667,
+          "ala": 0.13
+        },
+        "feature_dim": 768
+      },
+      "val_mt": {
+        "n_clips": 75,
+        "persistence_skill": {
+          "v_h1": {
+            "persistence_skill": null,
+            "model_mse": null,
+            "copy_mse": 0.1284099817276001,
+            "n_ticks": 3311,
+            "note": "No learned next-vector predictor (raw frozen DINOv2/WavLM baseline)."
+          },
+          "v_h2": {
+            "persistence_skill": null,
+            "model_mse": null,
+            "copy_mse": 0.18444405496120453,
+            "n_ticks": 3236,
+            "note": "No learned next-vector predictor (raw frozen DINOv2/WavLM baseline)."
+          },
+          "a_h1": {
+            "persistence_skill": null,
+            "model_mse": null,
+            "copy_mse": 0.5802476406097412,
+            "n_ticks": 3311,
+            "note": "No learned next-vector predictor (raw frozen DINOv2/WavLM baseline)."
+          },
+          "a_h2": {
+            "persistence_skill": null,
+            "model_mse": null,
+            "copy_mse": 0.6632272005081177,
+            "n_ticks": 3236,
+            "note": "No learned next-vector predictor (raw frozen DINOv2/WavLM baseline)."
+          }
+        },
+        "av_sync": {
+          "probe_acc": 0.5043,
+          "n_examples": 6772,
+          "n_clips": 75,
+          "shift_ticks": 2,
+          "shift_seconds": 1.0,
+          "cosine_synced": 0.0012,
+          "cosine_shifted": 0.0004,
+          "cosine_margin": 0.0007,
+          "cosine_auc": 0.5052,
+          "cosine_acc_mid": 0.5016,
+          "cosine_pair_acc": 0.5068,
+          "protocol": "Out-of-fold GroupKFold(5) logistic regression on concat(pooled V_t, pooled A_t') (linear additive, cannot form V-A interaction); cosine AUC / midpoint-acc / paired-acc directly measure V_t\u00b7A_t' alignment. Balanced 1 synced + 1 shifted (+/-2 ticks) per tick."
+        },
+        "retrieval": {
+          "v2a_t0": {
+            "r@1": 0.0222,
+            "r@5": 0.1108,
+            "n_queries": 3386
+          },
+          "v2a_t+1": {
+            "r@1": 0.0223,
+            "r@5": 0.106,
+            "n_queries": 3311
+          },
+          "a2v_t0": {
+            "r@1": 0.0233,
+            "r@5": 0.1196,
+            "n_queries": 3386
+          },
+          "a2v_t+1": {
+            "r@1": 0.022,
+            "r@5": 0.1133,
+            "n_queries": 3311
+          }
+        },
+        "effective_rank": {
+          "baseline_raw": {
+            "vision_tokens": 469.55,
+            "audio_tokens": 473.77,
+            "concat_tokens": 564.43
+          }
+        }
+      }
+    },
+    "raw_flow": {
+      "info": {
+        "is_baseline": false,
+        "objective": "raw_flow",
+        "step": 3500,
+        "val_loss": 0.9377747774124146,
+        "param_count": {
+          "total": 37138432,
+          "encoder": 26496512,
+          "heads": 10641920
+        },
+        "train_summary": {
+          "objective": "raw_flow",
+          "steps": 3500,
+          "elapsed_sec": 1401.0514125823975,
+          "steps_per_sec": 2.498123886509526,
+          "peak_vram_gb": 3.513816576,
+          "param_count": {
+            "total": 37138432,
+            "encoder": 26496512,
+            "heads": 10641920
+          },
+          "best_val_loss": 0.9377747774124146,
+          "best_step": 3500,
+          "delta_rms": {},
+          "out_dir": "runs/av_nextvec_3060/raw_flow"
+        },
+        "delta_rms": {}
+      },
+      "cremad": {
+        "linear": {
+          "full": {
+            "acc": 0.6433,
+            "macro_f1": 0.6405
+          },
+          "v_only": {
+            "acc": 0.41,
+            "macro_f1": 0.3903
+          },
+          "a_only": {
+            "acc": 0.5933,
+            "macro_f1": 0.5868
+          },
+          "fusion_gain_acc": 0.05,
+          "fusion_gain_macro_f1": 0.0537
+        },
+        "mlp": {
+          "full": {
+            "acc": 0.6367,
+            "macro_f1": 0.6363
+          },
+          "v_only": {
+            "acc": 0.38,
+            "macro_f1": 0.3593
+          },
+          "a_only": {
+            "acc": 0.5967,
+            "macro_f1": 0.5986
+          },
+          "fusion_gain_acc": 0.04,
+          "fusion_gain_macro_f1": 0.0377
+        },
+        "causal_audio_swap": {
+          "clean_acc": 0.6367,
+          "any_pred_change": 0.6267,
+          "audio_flip_to_target": 0.3867,
+          "retain_orig_label": 0.27,
+          "n_val": 300
+        }
+      },
+      "voxparadox": {
+        "age_prediction": {
+          "n": 30,
+          "gt_acc": 0.9,
+          "ala": 0.1
+        },
+        "emotion_recognition": {
+          "n": 30,
+          "gt_acc": 1.0,
+          "ala": 0.0
+        },
+        "gender_prediction": {
+          "n": 30,
+          "gt_acc": 0.9666666666666667,
+          "ala": 0.03333333333333333
+        },
+        "intonation_perception": {
+          "n": 30,
+          "gt_acc": 0.9333333333333333,
+          "ala": 0.06666666666666667
+        },
+        "pitch_comparison": {
+          "n": 30,
+          "gt_acc": 0.3333333333333333,
+          "ala": 0.26666666666666666
+        },
+        "speaker_identity_recognition": {
+          "n": 30,
+          "gt_acc": 0.5,
+          "ala": 0.16666666666666666
+        },
+        "speed_comparison": {
+          "n": 30,
+          "gt_acc": 0.1,
+          "ala": 0.16666666666666666
+        },
+        "total_speaker_counting": {
+          "n": 30,
+          "gt_acc": 0.6333333333333333,
+          "ala": 0.03333333333333333
+        },
+        "vocal_range_comparison": {
+          "n": 30,
+          "gt_acc": 0.16666666666666666,
+          "ala": 0.2
+        },
+        "volume_comparison": {
+          "n": 30,
+          "gt_acc": 0.13333333333333333,
+          "ala": 0.4
+        },
+        "_overall": {
+          "n": 300,
+          "gt_acc": 0.5666666666666667,
+          "ala": 0.14333333333333334
+        },
+        "_macro": {
+          "n_tasks": 10,
+          "gt_acc": 0.5666666666666667,
+          "ala": 0.1433333333333333
+        },
+        "feature_dim": 512
+      },
+      "val_mt": {
+        "n_clips": 75,
+        "persistence_skill": {
+          "v_h1": {
+            "persistence_skill": -0.4458,
+            "model_mse": 0.18565210700035095,
+            "copy_mse": 0.1284099817276001,
+            "n_ticks": 3311,
+            "metric": "MSE on standardized mean-pooled 4-slot tick features; deterministic predictor (flow=4-sample 8-step midpoint Euler mean; delta reconstructed x_t+delta*rms; jepa=future predictor output)"
+          },
+          "v_h2": {
+            "persistence_skill": null,
+            "model_mse": null,
+            "copy_mse": 0.18444405496120453,
+            "n_ticks": 3236,
+            "note": "raw_flow is trained for raw next-tick (h=1) only; h=2 not trained."
+          },
+          "a_h1": {
+            "persistence_skill": 0.4987,
+            "model_mse": 0.29088515043258667,
+            "copy_mse": 0.5802476406097412,
+            "n_ticks": 3311,
+            "metric": "MSE on standardized mean-pooled 4-slot tick features; deterministic predictor (flow=4-sample 8-step midpoint Euler mean; delta reconstructed x_t+delta*rms; jepa=future predictor output)"
+          },
+          "a_h2": {
+            "persistence_skill": null,
+            "model_mse": null,
+            "copy_mse": 0.6632272005081177,
+            "n_ticks": 3236,
+            "note": "raw_flow is trained for raw next-tick (h=1) only; h=2 not trained."
+          },
+          "_metric_note": "Persistence Skill = 1 - L_model/L_copy; >0 beats copy-last-tick baseline. raw_flow h=2 null (trained for h=1 only).",
+          "_flow_sampling": "fixed seed=42, num_samples=4, num_steps=8, midpoint Euler ODE mean"
+        },
+        "av_sync": {
+          "probe_acc": 0.5015,
+          "n_examples": 6772,
+          "n_clips": 75,
+          "shift_ticks": 2,
+          "shift_seconds": 1.0,
+          "cosine_synced": 0.4766,
+          "cosine_shifted": 0.4758,
+          "cosine_margin": 0.0008,
+          "cosine_auc": 0.5035,
+          "cosine_acc_mid": 0.5019,
+          "cosine_pair_acc": 0.523,
+          "protocol": "Out-of-fold GroupKFold(5) logistic regression on concat(pooled V_t, pooled A_t') (linear additive, cannot form V-A interaction); cosine AUC / midpoint-acc / paired-acc directly measure V_t\u00b7A_t' alignment. Balanced 1 synced + 1 shifted (+/-2 ticks) per tick."
+        },
+        "retrieval": {
+          "v2a_t0": {
+            "r@1": 0.0289,
+            "r@5": 0.117,
+            "n_queries": 3386
+          },
+          "v2a_t+1": {
+            "r@1": 0.0233,
+            "r@5": 0.109,
+            "n_queries": 3311
+          },
+          "a2v_t0": {
+            "r@1": 0.0266,
+            "r@5": 0.1223,
+            "n_queries": 3386
+          },
+          "a2v_t+1": {
+            "r@1": 0.0239,
+            "r@5": 0.1187,
+            "n_queries": 3311
+          }
+        },
+        "effective_rank": {
+          "layer_0": {
+            "all": 403.29,
+            "vision": 347.33,
+            "audio": 338.83
+          },
+          "layer_4": {
+            "all": 345.34,
+            "vision": 312.6,
+            "audio": 282.76
+          },
+          "layer_8": {
+            "all": 317.33,
+            "vision": 305.28,
+            "audio": 250.67
+          }
+        }
+      }
+    },
+    "delta_flow": {
+      "info": {
+        "is_baseline": false,
+        "objective": "delta_flow",
+        "step": 3500,
+        "val_loss": 1.0977015495300293,
+        "param_count": {
+          "total": 37139456,
+          "encoder": 26496512,
+          "heads": 10642944
+        },
+        "train_summary": {
+          "objective": "delta_flow",
+          "steps": 3500,
+          "elapsed_sec": 1818.9206912517548,
+          "steps_per_sec": 1.924218035911918,
+          "peak_vram_gb": 4.903821824,
+          "param_count": {
+            "total": 37139456,
+            "encoder": 26496512,
+            "heads": 10642944
+          },
+          "best_val_loss": 1.0977015495300293,
+          "best_step": 3500,
+          "delta_rms": {
+            "v_h1": 0.48514302707279383,
+            "v_h2": 0.587865526783528,
+            "a_h1": 1.291127044554609,
+            "a_h2": 1.316018242118879
+          },
+          "out_dir": "runs/av_nextvec_3060/delta_flow"
+        },
+        "delta_rms": {
+          "v_h1": 0.48514302707279383,
+          "v_h2": 0.587865526783528,
+          "a_h1": 1.291127044554609,
+          "a_h2": 1.316018242118879
+        }
+      },
+      "cremad": {
+        "linear": {
+          "full": {
+            "acc": 0.64,
+            "macro_f1": 0.6378
+          },
+          "v_only": {
+            "acc": 0.4467,
+            "macro_f1": 0.4379
+          },
+          "a_only": {
+            "acc": 0.5967,
+            "macro_f1": 0.5916
+          },
+          "fusion_gain_acc": 0.0433,
+          "fusion_gain_macro_f1": 0.0462
+        },
+        "mlp": {
+          "full": {
+            "acc": 0.6767,
+            "macro_f1": 0.6724
+          },
+          "v_only": {
+            "acc": 0.4267,
+            "macro_f1": 0.4229
+          },
+          "a_only": {
+            "acc": 0.5967,
+            "macro_f1": 0.596
+          },
+          "fusion_gain_acc": 0.08,
+          "fusion_gain_macro_f1": 0.0764
+        },
+        "causal_audio_swap": {
+          "clean_acc": 0.6767,
+          "any_pred_change": 0.57,
+          "audio_flip_to_target": 0.35,
+          "retain_orig_label": 0.33,
+          "n_val": 300
+        }
+      },
+      "voxparadox": {
+        "age_prediction": {
+          "n": 30,
+          "gt_acc": 1.0,
+          "ala": 0.0
+        },
+        "emotion_recognition": {
+          "n": 30,
+          "gt_acc": 1.0,
+          "ala": 0.0
+        },
+        "gender_prediction": {
+          "n": 30,
+          "gt_acc": 0.9,
+          "ala": 0.1
+        },
+        "intonation_perception": {
+          "n": 30,
+          "gt_acc": 1.0,
+          "ala": 0.0
+        },
+        "pitch_comparison": {
+          "n": 30,
+          "gt_acc": 0.36666666666666664,
+          "ala": 0.23333333333333334
+        },
+        "speaker_identity_recognition": {
+          "n": 30,
+          "gt_acc": 0.5,
+          "ala": 0.16666666666666666
+        },
+        "speed_comparison": {
+          "n": 30,
+          "gt_acc": 0.4,
+          "ala": 0.23333333333333334
+        },
+        "total_speaker_counting": {
+          "n": 30,
+          "gt_acc": 0.7666666666666667,
+          "ala": 0.06666666666666667
+        },
+        "vocal_range_comparison": {
+          "n": 30,
+          "gt_acc": 0.1,
+          "ala": 0.13333333333333333
+        },
+        "volume_comparison": {
+          "n": 30,
+          "gt_acc": 0.43333333333333335,
+          "ala": 0.1
+        },
+        "_overall": {
+          "n": 300,
+          "gt_acc": 0.6466666666666666,
+          "ala": 0.10333333333333333
+        },
+        "_macro": {
+          "n_tasks": 10,
+          "gt_acc": 0.6466666666666667,
+          "ala": 0.10333333333333332
+        },
+        "feature_dim": 512
+      },
+      "val_mt": {
+        "n_clips": 75,
+        "persistence_skill": {
+          "v_h1": {
+            "persistence_skill": 0.0313,
+            "model_mse": 0.12438735365867615,
+            "copy_mse": 0.1284099817276001,
+            "n_ticks": 3311,
+            "metric": "MSE on standardized mean-pooled 4-slot tick features; deterministic predictor (flow=4-sample 8-step midpoint Euler mean; delta reconstructed x_t+delta*rms; jepa=future predictor output)"
+          },
+          "v_h2": {
+            "persistence_skill": 0.0551,
+            "model_mse": 0.1742866039276123,
+            "copy_mse": 0.18444405496120453,
+            "n_ticks": 3236,
+            "metric": "MSE on standardized mean-pooled 4-slot tick features; deterministic predictor (flow=4-sample 8-step midpoint Euler mean; delta reconstructed x_t+delta*rms; jepa=future predictor output)"
+          },
+          "a_h1": {
+            "persistence_skill": 0.361,
+            "model_mse": 0.37079596519470215,
+            "copy_mse": 0.5802476406097412,
+            "n_ticks": 3311,
+            "metric": "MSE on standardized mean-pooled 4-slot tick features; deterministic predictor (flow=4-sample 8-step midpoint Euler mean; delta reconstructed x_t+delta*rms; jepa=future predictor output)"
+          },
+          "a_h2": {
+            "persistence_skill": 0.3413,
+            "model_mse": 0.4368656575679779,
+            "copy_mse": 0.6632272005081177,
+            "n_ticks": 3236,
+            "metric": "MSE on standardized mean-pooled 4-slot tick features; deterministic predictor (flow=4-sample 8-step midpoint Euler mean; delta reconstructed x_t+delta*rms; jepa=future predictor output)"
+          },
+          "_metric_note": "Persistence Skill = 1 - L_model/L_copy; >0 beats copy-last-tick baseline. raw_flow h=2 null (trained for h=1 only).",
+          "_flow_sampling": "fixed seed=42, num_samples=4, num_steps=8, midpoint Euler ODE mean"
+        },
+        "av_sync": {
+          "probe_acc": 0.5001,
+          "n_examples": 6772,
+          "n_clips": 75,
+          "shift_ticks": 2,
+          "shift_seconds": 1.0,
+          "cosine_synced": 0.8845,
+          "cosine_shifted": 0.8858,
+          "cosine_margin": -0.0013,
+          "cosine_auc": 0.4952,
+          "cosine_acc_mid": 0.4976,
+          "cosine_pair_acc": 0.4979,
+          "protocol": "Out-of-fold GroupKFold(5) logistic regression on concat(pooled V_t, pooled A_t') (linear additive, cannot form V-A interaction); cosine AUC / midpoint-acc / paired-acc directly measure V_t\u00b7A_t' alignment. Balanced 1 synced + 1 shifted (+/-2 ticks) per tick."
+        },
+        "retrieval": {
+          "v2a_t0": {
+            "r@1": 0.0189,
+            "r@5": 0.1113,
+            "n_queries": 3386
+          },
+          "v2a_t+1": {
+            "r@1": 0.0211,
+            "r@5": 0.1069,
+            "n_queries": 3311
+          },
+          "a2v_t0": {
+            "r@1": 0.0213,
+            "r@5": 0.1122,
+            "n_queries": 3386
+          },
+          "a2v_t+1": {
+            "r@1": 0.019,
+            "r@5": 0.1036,
+            "n_queries": 3311
+          }
+        },
+        "effective_rank": {
+          "layer_0": {
+            "all": 411.97,
+            "vision": 306.5,
+            "audio": 367.06
+          },
+          "layer_4": {
+            "all": 397.19,
+            "vision": 314.6,
+            "audio": 369.66
+          },
+          "layer_8": {
+            "all": 381.68,
+            "vision": 298.93,
+            "audio": 365.25
+          }
+        }
+      }
+    },
+    "delta_flow_xmodal": {
+      "info": {
+        "is_baseline": false,
+        "objective": "delta_flow_xmodal",
+        "step": 1500,
+        "val_loss": 3.05940842628479,
+        "param_count": {
+          "total": 38452737,
+          "encoder": 26496512,
+          "heads": 11956225
+        },
+        "train_summary": {
+          "objective": "delta_flow_xmodal",
+          "steps": 3500,
+          "elapsed_sec": 1789.165685892105,
+          "steps_per_sec": 1.9562190509230826,
+          "peak_vram_gb": 4.925229568,
+          "param_count": {
+            "total": 38452737,
+            "encoder": 26496512,
+            "heads": 11956225
+          },
+          "best_val_loss": 3.05940842628479,
+          "best_step": 1500,
+          "delta_rms": {
+            "v_h1": 0.48514302707279383,
+            "v_h2": 0.587865526783528,
+            "a_h1": 1.291127044554609,
+            "a_h2": 1.316018242118879
+          },
+          "out_dir": "runs/av_nextvec_3060/delta_flow_xmodal"
+        },
+        "delta_rms": {
+          "v_h1": 0.48514302707279383,
+          "v_h2": 0.587865526783528,
+          "a_h1": 1.291127044554609,
+          "a_h2": 1.316018242118879
+        }
+      },
+      "cremad": {
+        "linear": {
+          "full": {
+            "acc": 0.5433,
+            "macro_f1": 0.5407
+          },
+          "v_only": {
+            "acc": 0.3967,
+            "macro_f1": 0.3818
+          },
+          "a_only": {
+            "acc": 0.4333,
+            "macro_f1": 0.429
+          },
+          "fusion_gain_acc": 0.11,
+          "fusion_gain_macro_f1": 0.1117
+        },
+        "mlp": {
+          "full": {
+            "acc": 0.4833,
+            "macro_f1": 0.4781
+          },
+          "v_only": {
+            "acc": 0.3733,
+            "macro_f1": 0.3723
+          },
+          "a_only": {
+            "acc": 0.43,
+            "macro_f1": 0.4307
+          },
+          "fusion_gain_acc": 0.0533,
+          "fusion_gain_macro_f1": 0.0474
+        },
+        "causal_audio_swap": {
+          "clean_acc": 0.4833,
+          "any_pred_change": 0.6367,
+          "audio_flip_to_target": 0.3467,
+          "retain_orig_label": 0.24,
+          "n_val": 300
+        }
+      },
+      "voxparadox": {
+        "age_prediction": {
+          "n": 30,
+          "gt_acc": 0.7333333333333333,
+          "ala": 0.26666666666666666
+        },
+        "emotion_recognition": {
+          "n": 30,
+          "gt_acc": 0.7666666666666667,
+          "ala": 0.0
+        },
+        "gender_prediction": {
+          "n": 30,
+          "gt_acc": 0.6333333333333333,
+          "ala": 0.36666666666666664
+        },
+        "intonation_perception": {
+          "n": 30,
+          "gt_acc": 0.6,
+          "ala": 0.4
+        },
+        "pitch_comparison": {
+          "n": 30,
+          "gt_acc": 0.3333333333333333,
+          "ala": 0.26666666666666666
+        },
+        "speaker_identity_recognition": {
+          "n": 30,
+          "gt_acc": 0.6333333333333333,
+          "ala": 0.13333333333333333
+        },
+        "speed_comparison": {
+          "n": 30,
+          "gt_acc": 0.3,
+          "ala": 0.23333333333333334
+        },
+        "total_speaker_counting": {
+          "n": 30,
+          "gt_acc": 0.6333333333333333,
+          "ala": 0.1
+        },
+        "vocal_range_comparison": {
+          "n": 30,
+          "gt_acc": 0.16666666666666666,
+          "ala": 0.3
+        },
+        "volume_comparison": {
+          "n": 30,
+          "gt_acc": 0.23333333333333334,
+          "ala": 0.23333333333333334
+        },
+        "_overall": {
+          "n": 300,
+          "gt_acc": 0.5033333333333333,
+          "ala": 0.23
+        },
+        "_macro": {
+          "n_tasks": 10,
+          "gt_acc": 0.5033333333333333,
+          "ala": 0.22999999999999998
+        },
+        "feature_dim": 512
+      },
+      "val_mt": {
+        "n_clips": 75,
+        "persistence_skill": {
+          "v_h1": {
+            "persistence_skill": -0.0933,
+            "model_mse": 0.14038771390914917,
+            "copy_mse": 0.1284099817276001,
+            "n_ticks": 3311,
+            "metric": "MSE on standardized mean-pooled 4-slot tick features; deterministic predictor (flow=4-sample 8-step midpoint Euler mean; delta reconstructed x_t+delta*rms; jepa=future predictor output)"
+          },
+          "v_h2": {
+            "persistence_skill": -0.1008,
+            "model_mse": 0.20302823185920715,
+            "copy_mse": 0.18444405496120453,
+            "n_ticks": 3236,
+            "metric": "MSE on standardized mean-pooled 4-slot tick features; deterministic predictor (flow=4-sample 8-step midpoint Euler mean; delta reconstructed x_t+delta*rms; jepa=future predictor output)"
+          },
+          "a_h1": {
+            "persistence_skill": -0.1872,
+            "model_mse": 0.6888554096221924,
+            "copy_mse": 0.5802476406097412,
+            "n_ticks": 3311,
+            "metric": "MSE on standardized mean-pooled 4-slot tick features; deterministic predictor (flow=4-sample 8-step midpoint Euler mean; delta reconstructed x_t+delta*rms; jepa=future predictor output)"
+          },
+          "a_h2": {
+            "persistence_skill": -0.1647,
+            "model_mse": 0.7724855542182922,
+            "copy_mse": 0.6632272005081177,
+            "n_ticks": 3236,
+            "metric": "MSE on standardized mean-pooled 4-slot tick features; deterministic predictor (flow=4-sample 8-step midpoint Euler mean; delta reconstructed x_t+delta*rms; jepa=future predictor output)"
+          },
+          "_metric_note": "Persistence Skill = 1 - L_model/L_copy; >0 beats copy-last-tick baseline. raw_flow h=2 null (trained for h=1 only).",
+          "_flow_sampling": "fixed seed=42, num_samples=4, num_steps=8, midpoint Euler ODE mean"
+        },
+        "av_sync": {
+          "probe_acc": 0.5058,
+          "n_examples": 6772,
+          "n_clips": 75,
+          "shift_ticks": 2,
+          "shift_seconds": 1.0,
+          "cosine_synced": 0.9416,
+          "cosine_shifted": 0.8701,
+          "cosine_margin": 0.0716,
+          "cosine_auc": 0.7751,
+          "cosine_acc_mid": 0.6725,
+          "cosine_pair_acc": 0.8943,
+          "protocol": "Out-of-fold GroupKFold(5) logistic regression on concat(pooled V_t, pooled A_t') (linear additive, cannot form V-A interaction); cosine AUC / midpoint-acc / paired-acc directly measure V_t\u00b7A_t' alignment. Balanced 1 synced + 1 shifted (+/-2 ticks) per tick."
+        },
+        "retrieval": {
+          "v2a_t0": {
+            "r@1": 0.6063,
+            "r@5": 0.9273,
+            "n_queries": 3386
+          },
+          "v2a_t+1": {
+            "r@1": 0.1435,
+            "r@5": 0.7838,
+            "n_queries": 3311
+          },
+          "a2v_t0": {
+            "r@1": 0.663,
+            "r@5": 0.946,
+            "n_queries": 3386
+          },
+          "a2v_t+1": {
+            "r@1": 0.1111,
+            "r@5": 0.8079,
+            "n_queries": 3311
+          }
+        },
+        "effective_rank": {
+          "layer_0": {
+            "all": 332.98,
+            "vision": 251.06,
+            "audio": 284.13
+          },
+          "layer_4": {
+            "all": 195.58,
+            "vision": 145.44,
+            "audio": 197.7
+          },
+          "layer_8": {
+            "all": 136.04,
+            "vision": 109.4,
+            "audio": 136.5
+          }
+        }
+      }
+    },
+    "jepa_sigreg": {
+      "info": {
+        "is_baseline": false,
+        "objective": "jepa_sigreg",
+        "step": 3500,
+        "val_loss": 0.811854362487793,
+        "param_count": {
+          "total": 29777280,
+          "encoder": 26496512,
+          "heads": 3280768
+        },
+        "train_summary": {
+          "objective": "jepa_sigreg",
+          "steps": 3500,
+          "elapsed_sec": 921.7460112571716,
+          "steps_per_sec": 3.797141465495838,
+          "peak_vram_gb": 2.030160896,
+          "param_count": {
+            "total": 29777280,
+            "encoder": 26496512,
+            "heads": 3280768
+          },
+          "best_val_loss": 0.811854362487793,
+          "best_step": 3500,
+          "delta_rms": {
+            "v_h1": 0.48514302707279383,
+            "v_h2": 0.587865526783528,
+            "a_h1": 1.291127044554609,
+            "a_h2": 1.316018242118879
+          },
+          "out_dir": "runs/av_nextvec_3060/jepa_sigreg"
+        },
+        "delta_rms": {
+          "v_h1": 0.48514302707279383,
+          "v_h2": 0.587865526783528,
+          "a_h1": 1.291127044554609,
+          "a_h2": 1.316018242118879
+        }
+      },
+      "cremad": {
+        "linear": {
+          "full": {
+            "acc": 0.6367,
+            "macro_f1": 0.6318
+          },
+          "v_only": {
+            "acc": 0.4233,
+            "macro_f1": 0.4044
+          },
+          "a_only": {
+            "acc": 0.5967,
+            "macro_f1": 0.5868
+          },
+          "fusion_gain_acc": 0.04,
+          "fusion_gain_macro_f1": 0.045
+        },
+        "mlp": {
+          "full": {
+            "acc": 0.6533,
+            "macro_f1": 0.6507
+          },
+          "v_only": {
+            "acc": 0.4467,
+            "macro_f1": 0.4393
+          },
+          "a_only": {
+            "acc": 0.5967,
+            "macro_f1": 0.5925
+          },
+          "fusion_gain_acc": 0.0566,
+          "fusion_gain_macro_f1": 0.0582
+        },
+        "causal_audio_swap": {
+          "clean_acc": 0.6533,
+          "any_pred_change": 0.5967,
+          "audio_flip_to_target": 0.3433,
+          "retain_orig_label": 0.29,
+          "n_val": 300
+        }
+      },
+      "voxparadox": {
+        "age_prediction": {
+          "n": 30,
+          "gt_acc": 0.9333333333333333,
+          "ala": 0.06666666666666667
+        },
+        "emotion_recognition": {
+          "n": 30,
+          "gt_acc": 1.0,
+          "ala": 0.0
+        },
+        "gender_prediction": {
+          "n": 30,
+          "gt_acc": 0.9666666666666667,
+          "ala": 0.03333333333333333
+        },
+        "intonation_perception": {
+          "n": 30,
+          "gt_acc": 0.9333333333333333,
+          "ala": 0.06666666666666667
+        },
+        "pitch_comparison": {
+          "n": 30,
+          "gt_acc": 0.3,
+          "ala": 0.4
+        },
+        "speaker_identity_recognition": {
+          "n": 30,
+          "gt_acc": 0.3,
+          "ala": 0.26666666666666666
+        },
+        "speed_comparison": {
+          "n": 30,
+          "gt_acc": 0.26666666666666666,
+          "ala": 0.16666666666666666
+        },
+        "total_speaker_counting": {
+          "n": 30,
+          "gt_acc": 0.6,
+          "ala": 0.13333333333333333
+        },
+        "vocal_range_comparison": {
+          "n": 30,
+          "gt_acc": 0.13333333333333333,
+          "ala": 0.23333333333333334
+        },
+        "volume_comparison": {
+          "n": 30,
+          "gt_acc": 0.2,
+          "ala": 0.26666666666666666
+        },
+        "_overall": {
+          "n": 300,
+          "gt_acc": 0.5633333333333334,
+          "ala": 0.16333333333333333
+        },
+        "_macro": {
+          "n_tasks": 10,
+          "gt_acc": 0.5633333333333334,
+          "ala": 0.16333333333333336
+        },
+        "feature_dim": 512
+      },
+      "val_mt": {
+        "n_clips": 75,
+        "persistence_skill": {
+          "v_h1": {
+            "persistence_skill": -0.786,
+            "model_mse": 0.2293395847082138,
+            "copy_mse": 0.1284099817276001,
+            "n_ticks": 3311,
+            "metric": "MSE on standardized mean-pooled 4-slot tick features; deterministic predictor (flow=4-sample 8-step midpoint Euler mean; delta reconstructed x_t+delta*rms; jepa=future predictor output)"
+          },
+          "v_h2": {
+            "persistence_skill": -0.379,
+            "model_mse": 0.2543399930000305,
+            "copy_mse": 0.18444405496120453,
+            "n_ticks": 3236,
+            "metric": "MSE on standardized mean-pooled 4-slot tick features; deterministic predictor (flow=4-sample 8-step midpoint Euler mean; delta reconstructed x_t+delta*rms; jepa=future predictor output)"
+          },
+          "a_h1": {
+            "persistence_skill": 0.5173,
+            "model_mse": 0.28006741404533386,
+            "copy_mse": 0.5802476406097412,
+            "n_ticks": 3311,
+            "metric": "MSE on standardized mean-pooled 4-slot tick features; deterministic predictor (flow=4-sample 8-step midpoint Euler mean; delta reconstructed x_t+delta*rms; jepa=future predictor output)"
+          },
+          "a_h2": {
+            "persistence_skill": 0.5079,
+            "model_mse": 0.32640522718429565,
+            "copy_mse": 0.6632272005081177,
+            "n_ticks": 3236,
+            "metric": "MSE on standardized mean-pooled 4-slot tick features; deterministic predictor (flow=4-sample 8-step midpoint Euler mean; delta reconstructed x_t+delta*rms; jepa=future predictor output)"
+          },
+          "_metric_note": "Persistence Skill = 1 - L_model/L_copy; >0 beats copy-last-tick baseline. raw_flow h=2 null (trained for h=1 only).",
+          "_flow_sampling": "fixed seed=42, num_samples=4, num_steps=8, midpoint Euler ODE mean"
+        },
+        "av_sync": {
+          "probe_acc": 0.5086,
+          "n_examples": 6772,
+          "n_clips": 75,
+          "shift_ticks": 2,
+          "shift_seconds": 1.0,
+          "cosine_synced": 0.739,
+          "cosine_shifted": 0.5016,
+          "cosine_margin": 0.2375,
+          "cosine_auc": 0.9757,
+          "cosine_acc_mid": 0.9237,
+          "cosine_pair_acc": 0.9994,
+          "protocol": "Out-of-fold GroupKFold(5) logistic regression on concat(pooled V_t, pooled A_t') (linear additive, cannot form V-A interaction); cosine AUC / midpoint-acc / paired-acc directly measure V_t\u00b7A_t' alignment. Balanced 1 synced + 1 shifted (+/-2 ticks) per tick."
+        },
+        "retrieval": {
+          "v2a_t0": {
+            "r@1": 0.9985,
+            "r@5": 1.0,
+            "n_queries": 3386
+          },
+          "v2a_t+1": {
+            "r@1": 0.0006,
+            "r@5": 0.3497,
+            "n_queries": 3311
+          },
+          "a2v_t0": {
+            "r@1": 0.9994,
+            "r@5": 1.0,
+            "n_queries": 3386
+          },
+          "a2v_t+1": {
+            "r@1": 0.0003,
+            "r@5": 0.3827,
+            "n_queries": 3311
+          }
+        },
+        "effective_rank": {
+          "layer_0": {
+            "all": 381.37,
+            "vision": 269.89,
+            "audio": 329.15
+          },
+          "layer_4": {
+            "all": 360.36,
+            "vision": 276.45,
+            "audio": 339.01
+          },
+          "layer_8": {
+            "all": 331.11,
+            "vision": 258.25,
+            "audio": 328.07
+          }
+        }
+      }
+    }
+  }
+}
