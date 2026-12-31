@@ -58,6 +58,9 @@ Mimir is a **58.5M pure shared dense Transformer** that predicts the next synchr
 - `scripts/` — `run_train.py`, `train_a100_multitoken.py`, `extract_a100_multitoken.py`, `make_hero_figure.py`, `make_x_reel.py`, `make_phd_x_demo.py`
 - `docs/results/` — `mimir_hero_figure.png`, `v4/`, `v5/`, `v6/`, `v7/causal_swap_v7.json`, `v7/demos/` (preview PNGs committed; `.mp4` videos gitignored)
 
+### Plain-English Q&A Reference
+- [**docs/commonly-asked-with-explanation/**](docs/commonly-asked-with-explanation/README.md) — plain-English explanations of delta-change prediction, multi-layer WavLM/DINOv2 fusion, why not a VAE, the 4-query Foveal Resampler, why 360M is the floor, modality subnetworks, and calibrated probe vs MCQ evaluation
+
 ### Turnkey Training Quickstart (Any GPU: 3060 / 3090 / A100 / H100)
 ```bash
 git clone https://github.com/hungphongtrn/mimir && cd mimir

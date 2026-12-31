@@ -42,6 +42,7 @@ from mimir.model_v9 import build_overclock_attn_mask
 from mimir.model_v12_live import (
     MimirV12Live,
     load_checkpoint_state_safe,
+    resolve_model_config,
     resolve_resampler_version,
 )
 from eval_v10_ssd_benchmark import build_candidate_sentence, parse_intonation
@@ -98,7 +99,7 @@ def encode_audio_only_hidden(model: MimirV12Live, wav: np.ndarray, device: torch
 
     with _amp_ctx(device):
         h48 = _live_wavlm_h48(model, wav_t, T)
-        a_in = model.audio_proj(model.audio_conv(h48.transpose(1, 2).float()).transpose(1, 2)).view(1, T, model.N_A, model.d_model)
+        a_in = model.audio_tokens_from_h48(h48, T)
         D = model.d_model
         out_dtype = model.llm.get_input_embeddings().weight.dtype
         a_in = a_in.to(out_dtype)
@@ -138,6 +139,7 @@ def encode_audio_only_hidden(model: MimirV12Live, wav: np.ndarray, device: torch
         sens_emb = model.sensory_slot_emb[slot_ids.clamp(0, model.N_SENSORY - 1)].to(out_dtype)
         w_emb = model.w_subpos_emb[slot_ids.clamp(0, model.max_w_per_tick + 1)].to(out_dtype)
         x = x + torch.where(is_w.unsqueeze(-1), w_emb, sens_emb)
+        x = model.apply_input_adapters(x, mod_type)
         allowed = build_overclock_attn_mask(tick_ids, is_w, slot_ids, valid_tok)
         neg_inf = torch.finfo(out_dtype).min
         attn_mask_4d = torch.where(allowed, torch.zeros(1, device=device, dtype=out_dtype), torch.tensor(neg_inf, device=device, dtype=out_dtype))
@@ -175,9 +177,7 @@ def encode_audio_only_hidden_batch(
 
     with _amp_ctx(device):
         h48 = _live_wavlm_h48(model, wav_t, T)
-        a_in = model.audio_proj(model.audio_conv(h48.transpose(1, 2).float()).transpose(1, 2)).view(
-            B, T, model.N_A, model.d_model
-        )
+        a_in = model.audio_tokens_from_h48(h48, T)
         D = model.d_model
         out_dtype = model.llm.get_input_embeddings().weight.dtype
         a_in = a_in.to(out_dtype)
@@ -217,6 +217,7 @@ def encode_audio_only_hidden_batch(
         sens_emb = model.sensory_slot_emb[slot_ids.clamp(0, model.N_SENSORY - 1)].to(out_dtype)
         w_emb = model.w_subpos_emb[slot_ids.clamp(0, model.max_w_per_tick + 1)].to(out_dtype)
         x = x + torch.where(is_w.unsqueeze(-1), w_emb, sens_emb)
+        x = model.apply_input_adapters(x, mod_type)
         allowed = build_overclock_attn_mask(tick_ids, is_w, slot_ids, valid_tok)
         neg_inf = torch.finfo(out_dtype).min
         attn_mask_4d = torch.where(
@@ -411,9 +412,7 @@ def _extract_ssd_audio(model: MimirV12Live, rows: List[dict], device: torch.devi
             wav_t = torch.from_numpy(wav_np).to(device)
             with _amp_ctx(device):
                 h48 = _live_wavlm_h48(model, wav_t, T_tot)
-                a_in = model.audio_proj(model.audio_conv(h48.transpose(1, 2).float()).transpose(1, 2)).view(
-                    len(sub), T_tot, model.N_A, model.d_model
-                )
+                a_in = model.audio_tokens_from_h48(h48, T_tot)
             a_in = a_in.to(out_dtype)
             for k, ri in enumerate(sub):
                 out[ri] = a_in[k]
@@ -499,6 +498,7 @@ def _score_ssd_candidates(
         sens_emb = model.sensory_slot_emb[slot_ids.clamp(0, N_SENSORY - 1)].to(out_dtype)
         w_emb = model.w_subpos_emb[slot_ids.clamp(0, model.max_w_per_tick + 1)].to(out_dtype)
         x = x + torch.where(is_w.unsqueeze(-1), w_emb, sens_emb)
+        x = model.apply_input_adapters(x, mod_type)
         allowed = build_overclock_attn_mask(tick_ids, is_w, slot_ids, valid_tok)
         neg_inf = torch.finfo(out_dtype).min
         attn_mask_4d = torch.where(
@@ -609,14 +609,20 @@ def main():
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     ck = torch.load(args.ckpt, map_location="cpu", weights_only=False)
-    llm_name = ck.get("args", {}).get("llm", "HuggingFaceTB/SmolLM2-360M")
-    resampler_version = resolve_resampler_version(ck)
+    mcfg = resolve_model_config(ck)
+    llm_name = mcfg["llm"]
+    resampler_version = mcfg["vision_resampler"]
     global _PRECISION
     _PRECISION = args.precision
     model = MimirV12Live(
         hf_model_name=llm_name,
         grad_checkpoint=False,
         vision_resampler=resampler_version,
+        audio_target_hz=mcfg["audio_target_hz"],
+        vision_num_queries=mcfg["vision_num_queries"],
+        vision_pool_mode=mcfg["vision_pool_mode"],
+        modality_decoupled_norm=mcfg["modality_decoupled_norm"],
+        modality_lora_rank=mcfg["modality_lora_rank"],
     ).to(device)
     load_info = load_checkpoint_state_safe(model, ck["state"], ckpt_resampler_version=resampler_version)
     print(

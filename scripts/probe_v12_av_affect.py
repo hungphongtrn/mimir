@@ -86,6 +86,7 @@ from mimir.model_v9 import build_overclock_attn_mask
 from mimir.model_v12_live import (
     MimirV12Live,
     load_checkpoint_state_safe,
+    resolve_model_config,
     resolve_resampler_version,
 )
 
@@ -618,20 +619,19 @@ def tokenize_records(
 # ---------------------------------------------------------------------------
 def load_v12_model(ckpt_path: str, device: torch.device):
     ck = torch.load(ckpt_path, map_location="cpu", weights_only=False)
-    args = ck.get("args", {}) if isinstance(ck, dict) else {}
-    llm_name = (
-        args.get("llm")
-        or args.get("hf_model")
-        or args.get("hf_model_name")
-        or args.get("backbone")
-        or "HuggingFaceTB/SmolLM2-360M"
-    )
-    resampler_version = resolve_resampler_version(ck)
+    mcfg = resolve_model_config(ck)
+    llm_name = mcfg["llm"]
+    resampler_version = mcfg["vision_resampler"]
     model = MimirV12Live(
         hf_model_name=llm_name,
         grad_checkpoint=False,
         load_frozen_encoders=True,
         vision_resampler=resampler_version,
+        audio_target_hz=mcfg["audio_target_hz"],
+        vision_num_queries=mcfg["vision_num_queries"],
+        vision_pool_mode=mcfg["vision_pool_mode"],
+        modality_decoupled_norm=mcfg["modality_decoupled_norm"],
+        modality_lora_rank=mcfg["modality_lora_rank"],
     ).to(device)
     load_info = load_checkpoint_state_safe(
         model, ck.get("state", ck), ckpt_resampler_version=resampler_version
@@ -667,10 +667,9 @@ def pack_and_extract_hidden(
     D = model.d_model
     T_max = max(ticks_per_clip)
 
-    # 1. Audio front-end (WavLM h48 -> Conv1D stride 2 -> 12 tokens/tick).
+    # 1. Audio front-end (WavLM h48 -> v13 target-Hz pooling/Conv1D -> N_A tokens/tick).
     h48 = a_feats.to(device, non_blocking=True).float()
-    a_conv = model.audio_conv(h48.transpose(1, 2)).transpose(1, 2)
-    a_in_all = model.audio_proj(a_conv).view(B, T_max, model.N_A, D)
+    a_in_all = model.audio_tokens_from_h48(h48, T_max)
 
     # 2. Vision front-end (frozen DINOv2 patches -> foveal resampler v1/v2).
     flat_patches = []
@@ -687,7 +686,7 @@ def pack_and_extract_hidden(
             v_slices.append(None)
     if flat_patches:
         all_p = torch.cat(flat_patches, dim=0).float()
-        v_in_flat = model.vision_resampler(all_p)
+        v_in_flat, _ = model.vision_tokens_from_patches(all_p)
     else:
         v_in_flat = a_in_all.new_zeros((0, model.N_V, D))
 
@@ -780,6 +779,7 @@ def pack_and_extract_hidden(
     sens_emb = model.sensory_slot_emb[slot_ids.clamp(0, model.N_SENSORY - 1)].to(out_dtype)
     w_emb = model.w_subpos_emb[slot_ids.clamp(0, model.max_w_per_tick + 1)].to(out_dtype)
     x = x + torch.where(is_w.unsqueeze(-1), w_emb, sens_emb)
+    x = model.apply_input_adapters(x, mod_type)
 
     allowed = build_overclock_attn_mask(tick_ids, is_w, slot_ids, valid_tok)
     neg_inf = torch.finfo(out_dtype).min

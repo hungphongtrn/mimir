@@ -60,6 +60,7 @@ from mimir.model_v9 import build_overclock_attn_mask
 from mimir.model_v12_live import (
     MimirV12Live,
     load_checkpoint_state_safe,
+    resolve_model_config,
     resolve_resampler_version,
 )
 
@@ -630,7 +631,7 @@ def encode_media_tokens(model: MimirV12Live, media: dict, device: torch.device, 
                 patches = model.dino(pixel_values=x.to(torch.bfloat16)).last_hidden_state[:, 5:, :]
             else:
                 patches = model.dino(pixel_values=x).last_hidden_state[:, 5:, :]
-            v_tokens = model.vision_resampler(patches.float())  # [T, 16, D]
+            v_tokens, _ = model.vision_tokens_from_patches(patches.float())  # [T, N_V, D]
         out["v_tokens"] = v_tokens.float()
 
     if media.get("wav") is not None:
@@ -642,8 +643,7 @@ def encode_media_tokens(model: MimirV12Live, media: dict, device: torch.device, 
             else:
                 h50 = model.wavlm(wav_t).last_hidden_state.float()
             h48 = F.interpolate(h50.float().transpose(1, 2), size=T * 24, mode="linear", align_corners=False).transpose(1, 2)
-            a_conv = model.audio_conv(h48.transpose(1, 2).float()).transpose(1, 2)
-            a_in = model.audio_proj(a_conv).view(1, T, model.N_A, D)[0]
+            a_in = model.audio_tokens_from_h48(h48, T)[0]
         out["a_tokens"] = a_in.float()
     return out
 
@@ -796,6 +796,7 @@ def score_rows_batch(
     sens_emb = model.sensory_slot_emb[slot_ids.clamp(0, N_SENSORY - 1)].to(out_dtype)
     w_emb = model.w_subpos_emb[slot_ids.clamp(0, model.max_w_per_tick + 1)].to(out_dtype)
     x = x + torch.where(is_w.unsqueeze(-1), w_emb, sens_emb)
+    x = model.apply_input_adapters(x, mod_type)
 
     allowed = build_overclock_attn_mask(tick_ids, is_w, slot_ids, valid_tok)
     neg_inf = torch.finfo(out_dtype).min
@@ -1068,14 +1069,20 @@ def main() -> None:
     ck_path = Path(args.ckpt)
     _log(f"loading checkpoint {ck_path}")
     ck = torch.load(str(ck_path), map_location="cpu", weights_only=False)
-    llm_name = ck.get("args", {}).get("llm", "HuggingFaceTB/SmolLM2-360M")
-    resampler_version = resolve_resampler_version(ck)
+    mcfg = resolve_model_config(ck)
+    llm_name = mcfg["llm"]
+    resampler_version = mcfg["vision_resampler"]
     _log(f"checkpoint step={ck.get('step')} resampler_version={resampler_version} llm={llm_name}")
 
     model = MimirV12Live(
         hf_model_name=llm_name,
         grad_checkpoint=False,
         vision_resampler=resampler_version,
+        audio_target_hz=mcfg["audio_target_hz"],
+        vision_num_queries=mcfg["vision_num_queries"],
+        vision_pool_mode=mcfg["vision_pool_mode"],
+        modality_decoupled_norm=mcfg["modality_decoupled_norm"],
+        modality_lora_rank=mcfg["modality_lora_rank"],
     ).to(device)
     state = ck.get("state", ck)
     load_info = load_checkpoint_state_safe(model, state, ckpt_resampler_version=resampler_version)

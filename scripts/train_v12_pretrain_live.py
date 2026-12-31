@@ -754,15 +754,17 @@ def collate_live(batch: List[dict]) -> dict:
     max_wav = max_t * 8000
     wavs = torch.zeros(len(batch), max_wav, dtype=torch.float32)
     for i, b in enumerate(batch):
-        w = b["wav"]
-        wavs[i, : min(w.shape[0], max_wav)] = w[: min(w.shape[0], max_wav)]
+        w = b.get("wav")
+        if w is not None and len(w) > 0:
+            wavs[i, : min(w.shape[0], max_wav)] = w[: min(w.shape[0], max_wav)]
     return {
-        "frames_list": [b["frames"] for b in batch],
+        "frames_list": [b.get("frames") for b in batch],
         "wavs": wavs,
         "ticks_per_clip": [b["num_ticks"] for b in batch],
         "tick_text_ids": [b["tick_text"] for b in batch],
         "is_rt": torch.tensor([b["is_rt"] for b in batch], dtype=torch.bool),
         "drop_a": torch.tensor([bool(b.get("drop_a", False)) for b in batch], dtype=torch.bool),
+        "pure_text_mask": [bool(b.get("pure_text", False)) for b in batch],
     }
 
 
@@ -865,7 +867,191 @@ def _cache_clip_to_sample(clip: dict) -> dict:
         "is_rt": has_vision,
         "drop_a": drop_a,
         "clip_id": clip.get("clip_id", ""),
+        "pure_text": bool(clip.get("pure_text", False)),
     }
+
+
+def _extract_text_from_record(rec) -> str:
+    """Extract a plain text string from a smol-smoltalk / jsonl / parquet row."""
+    if rec is None:
+        return ""
+    if isinstance(rec, str):
+        return rec
+    if not isinstance(rec, dict):
+        return str(rec)
+    msgs = rec.get("messages")
+    if isinstance(msgs, list) and msgs:
+        parts = []
+        for m in msgs:
+            if isinstance(m, dict):
+                role = str(m.get("role", "")).strip()
+                content = m.get("content", "")
+                if isinstance(content, list):
+                    content = " ".join(str(c.get("text", c) if isinstance(c, dict) else c) for c in content)
+                parts.append((f"{role}: " if role else "") + str(content))
+            else:
+                parts.append(str(m))
+        return "\n".join(parts)
+    for k in ("text", "content", "instruction", "question"):
+        v = rec.get(k)
+        if isinstance(v, str) and v.strip():
+            return v
+    if rec.get("prompt") or rec.get("completion"):
+        return f"{rec.get('prompt', '')} {rec.get('completion', '')}".strip()
+    for v in rec.values():
+        if isinstance(v, str) and v.strip():
+            return v
+    return ""
+
+
+class TextRecordStore:
+    """Lazy random-access reader for .jsonl, .parquet, or a directory of either."""
+
+    def __init__(self, path: str):
+        p = Path(path)
+        self.parquet_shards: List[dict] = []
+        self.jsonl_files: List[str] = []
+        self._cache: "OrderedDict[str, object]" = OrderedDict()
+        self._max_cache = 1
+        if p.is_dir():
+            pq_files = sorted(p.glob("*.parquet")) + sorted(p.glob("*.pq"))
+            json_files = sorted(p.glob("*.jsonl")) + sorted(p.glob("*.jsonl.gz"))
+            if not pq_files and not json_files:
+                # nested data/ style directories
+                pq_files = sorted(p.rglob("*.parquet"))
+                json_files = sorted(p.rglob("*.jsonl"))
+            if not pq_files and not json_files:
+                raise FileNotFoundError(f"No .parquet or .jsonl files found under {path}")
+        elif p.suffix.lower() in (".parquet", ".pq"):
+            pq_files = [p]; json_files = []
+        else:
+            pq_files = []; json_files = [p]
+        if pq_files:
+            drop = []
+            for f in pq_files:
+                try:
+                    import pyarrow.parquet as pq
+                    n = int(pq.ParquetFile(str(f)).metadata.num_rows)
+                    if n > 0:
+                        self.parquet_shards.append({"path": str(f), "n_rows": n})
+                except Exception:
+                    drop.append(f)
+            if not self.parquet_shards and not json_files:
+                raise RuntimeError(f"Failed to read parquet metadata from {path} (invalid files: {drop})")
+        self.jsonl_files = [str(f) for f in json_files]
+        if not self.parquet_shards and not self.jsonl_files:
+            raise FileNotFoundError(f"No readable text records in {path}")
+
+    def __getstate__(self):
+        return {"parquet_shards": self.parquet_shards, "jsonl_files": self.jsonl_files, "_max_cache": self._max_cache}
+
+    def __setstate__(self, state):
+        self.__dict__.update(state)
+        self._cache = OrderedDict()
+
+    def _load_parquet(self, path: str):
+        import pyarrow.parquet as pq
+        if path in self._cache:
+            self._cache.move_to_end(path)
+            return self._cache[path]
+        while len(self._cache) >= self._max_cache:
+            self._cache.popitem(last=False)
+        table = pq.read_table(path)
+        self._cache[path] = table
+        return table
+
+    def sample_text(self, rng: random.Random) -> str:
+        total_pq = sum(s["n_rows"] for s in self.parquet_shards)
+        if self.parquet_shards and (not self.jsonl_files or rng.random() < 0.95):
+            u = rng.randrange(max(1, total_pq))
+            for sh in self.parquet_shards:
+                if u < sh["n_rows"]:
+                    table = self._load_parquet(sh["path"])
+                    row = table.slice(int(u), 1).to_pylist()[0]
+                    return _extract_text_from_record(row)
+                u -= sh["n_rows"]
+        jf = self.jsonl_files[rng.randrange(len(self.jsonl_files))]
+        key = f"jsonl::{jf}"
+        lines = self._cache.get(key)
+        if lines is None:
+            while len(self._cache) >= self._max_cache:
+                self._cache.popitem(last=False)
+            with open(jf, "r", encoding="utf-8") as f:
+                lines = [ln for ln in f if ln.strip()]
+            self._cache[key] = lines
+        else:
+            self._cache.move_to_end(key)
+        if not lines:
+            return ""
+        line = lines[rng.randrange(len(lines))]
+        try:
+            rec = json.loads(line)
+            return _extract_text_from_record(rec)
+        except Exception:
+            return line
+
+
+class TextMixDataset(Dataset):
+    """Pure-text sequences (zero sensory tokens) from smol-smoltalk jsonl/parquet."""
+
+    def __init__(self, text_path: str, tok, num_ticks: int = 20, max_w_per_tick: int = 12, length: int = 100000):
+        self.store = TextRecordStore(text_path)
+        self.tok = tok
+        self.num_ticks = int(num_ticks)
+        self.max_w_per_tick = max(1, int(max_w_per_tick))
+        self.length = int(length)
+
+    def __len__(self) -> int:
+        return self.length
+
+    def __getitem__(self, idx: int) -> dict:
+        rng = random.Random((int(idx) * 1000003) ^ (os.getpid() * 9176) ^ (time.time_ns() & 0xFFFFFFFF))
+        text = ""
+        for _ in range(4):
+            try:
+                text = self.store.sample_text(rng)
+                if text.strip():
+                    break
+            except Exception:
+                text = ""
+        ids = self.tok.encode(text, add_special_tokens=False) if text else []
+        if not ids:
+            ids = [int(getattr(self.tok, "eos_token_id", 0) or 0)]
+        cap = self.num_ticks * self.max_w_per_tick
+        ids = ids[:cap]
+        chunks = [ids[i : i + self.max_w_per_tick] for i in range(0, len(ids), self.max_w_per_tick)]
+        if not chunks:
+            chunks = [[int(getattr(self.tok, "eos_token_id", 0) or 0)]]
+        return {
+            "v_patches": None,
+            "a_feats": None,
+            "num_ticks": len(chunks),
+            "tick_text": chunks,
+            "is_rt": False,
+            "drop_a": True,
+            "clip_id": "text",
+            "pure_text": True,
+        }
+
+
+class MixedTextDataset(Dataset):
+    """Mix ~text_ratio pure-text samples into any media pretraining dataset."""
+
+    def __init__(self, media_ds: Dataset, text_ds: Optional[Dataset], text_ratio: float):
+        self.media_ds = media_ds
+        self.text_ds = text_ds
+        self.text_ratio = float(text_ratio)
+
+    def __len__(self) -> int:
+        return len(self.media_ds)
+
+    def __getitem__(self, idx: int) -> dict:
+        if self.text_ds is not None and self.text_ratio > 0.0:
+            # Deterministic permutation over 0..99 gives exact ratio over sequential idx.
+            u = ((int(idx) * 37) % 100) / 100.0
+            if u < self.text_ratio:
+                return self.text_ds[idx]
+        return self.media_ds[idx]
 
 
 class DynamicShardDataset(Dataset):
@@ -1100,6 +1286,7 @@ def collate_cache(batch: List[dict]) -> dict:
         "tick_text_ids": [b["tick_text"] for b in batch],
         "is_rt": torch.tensor([b["is_rt"] for b in batch], dtype=torch.bool),
         "drop_a": torch.tensor([bool(b.get("drop_a", False)) for b in batch], dtype=torch.bool),
+        "pure_text_mask": [bool(b.get("pure_text", False)) for b in batch],
     }
 
 
@@ -1108,7 +1295,8 @@ def eval_heldout_realtalk(model: MimirV12Live, loader: DataLoader, eot_id: int, 
     model.eval()
     results = {}
     for name, drop_v, drop_a in [("full_VA", False, False), ("blind_A", True, False), ("deaf_V", False, True), ("text_only", True, True)]:
-        sum_lm = 0.0; sum_v = 0.0; sum_a = 0.0; nb = 0; nv = 0; na = 0
+        sum_lm = 0.0; sum_v = 0.0; sum_a = 0.0
+        sum_vc = 0.0; sum_ac = 0.0; nb = 0; nv = 0; na = 0
         for b in loader:
             B = len(b["ticks_per_clip"])
             dv = torch.full((B,), drop_v, dtype=torch.bool, device=device)
@@ -1120,18 +1308,31 @@ def eval_heldout_realtalk(model: MimirV12Live, loader: DataLoader, eot_id: int, 
                         drop_v_mask=dv, drop_a_mask=da, max_seq_len=max_seq_len,
                         v_patches_list=b["v_patches_list"], a_feats=b["a_feats"].to(device),
                         v_cut_cos_thresh=v_cut_cos_thresh, v_flow_huber_beta=v_flow_huber_beta,
+                        pure_text_mask=b.get("pure_text_mask"),
                     )
                 else:
-                    out = model.forward_batch(b["frames_list"], b["wavs"].to(device), b["ticks_per_clip"], b["tick_text_ids"], eot_id, drop_v_mask=dv, drop_a_mask=da, max_seq_len=max_seq_len, v_cut_cos_thresh=v_cut_cos_thresh, v_flow_huber_beta=v_flow_huber_beta)
+                    out = model.forward_batch(b["frames_list"], b["wavs"].to(device), b["ticks_per_clip"], b["tick_text_ids"], eot_id, drop_v_mask=dv, drop_a_mask=da, max_seq_len=max_seq_len, v_cut_cos_thresh=v_cut_cos_thresh, v_flow_huber_beta=v_flow_huber_beta, pure_text_mask=b.get("pure_text_mask"))
             sum_lm += float(out["l_lm"].item()); nb += 1
-            if bool(out["has_v"].item()): sum_v += float(out["l_v"].item()); nv += 1
-            if bool(out["has_a"].item()): sum_a += float(out["l_a"].item()); na += 1
+            if bool(out["has_v"].item()):
+                sum_v += float(out["l_v"].item()); nv += 1
+                sum_vc += float(out.get("l_v_copy", torch.zeros((), device=device)).item())
+            if bool(out["has_a"].item()):
+                sum_a += float(out["l_a"].item()); na += 1
+                sum_ac += float(out.get("l_a_copy", torch.zeros((), device=device)).item())
         avg_lm = sum_lm / max(1, nb)
+        avg_v = sum_v / max(1, nv) if nv else 0.0
+        avg_a = sum_a / max(1, na) if na else 0.0
+        avg_vc = sum_vc / max(1, nv) if nv else 0.0
+        avg_ac = sum_ac / max(1, na) if na else 0.0
+        v_skill = (1.0 - avg_v / max(avg_vc, 1e-8)) if (nv and avg_vc > 0.0) else 0.0
+        a_skill = (1.0 - avg_a / max(avg_ac, 1e-8)) if (na and avg_ac > 0.0) else 0.0
         results[name] = {
             "ppl": round(math.exp(min(20.0, avg_lm)), 3),
             "lm_loss": round(avg_lm, 4),
-            "v_flow": round(sum_v / max(1, nv), 4) if nv else 0.0,
-            "a_flow": round(sum_a / max(1, na), 4) if na else 0.0,
+            "v_flow": round(avg_v, 4),
+            "a_flow": round(avg_a, 4),
+            "v_skill": round(float(v_skill), 4),
+            "a_skill": round(float(a_skill), 4),
         }
     return results
 
@@ -1211,6 +1412,18 @@ def main():
     ap.add_argument("--a-flow-horizon-ticks", type=int, default=0, help="Auxiliary audio flow horizon in extra ticks: 0=legacy next-tick only; 1=+0.5s shifted target (t+2) via existing audio flow head (zero new params)")
     ap.add_argument("--reset-lr-schedule", action="store_true", default=False, help="On resume, re-anchor LR schedule at start_step (0.1->1.0 resume warmup, then cosine 1.0->0.1)")
     ap.add_argument("--resume-warmup-steps", type=int, default=100, help="Steps for resume LR warmup when --reset-lr-schedule is set")
+    # ---- Mimir v13 Step 1 flags (all default OFF => 100% v12 backward compatible) ----
+    ap.add_argument("--audio-target-hz", type=float, default=0.0, help="On-the-fly audio token rate: 0=keep native 24 Hz (12 tokens/tick), 12.0=2x avg-pool (6/tick), 8.0=3x avg-pool (4/tick)")
+    ap.add_argument("--vision-num-queries", type=int, default=16, help="Vision tokens per 0.5s tick (default 16; e.g. 4 for 4-vis Foveal/pool2x2)")
+    ap.add_argument("--vision-pool-mode", choices=["fovea", "pool2x2"], default="fovea", help="Vision front-end: fovea resampler (default) or direct 2x2 spatial avg pool -> 4 tokens")
+    ap.add_argument("--delta-flow-target", action="store_true", default=False, help="Predict normalized change (x_{t+h}-x_t)/(rms+eps); input stays 100%% full real observations")
+    ap.add_argument("--flow-horizons", type=str, default="1", help="Comma-separated flow horizons in ticks for BOTH v_flow and a_flow (default '1'; e.g. '1,2')")
+    ap.add_argument("--cross-modal-infonce-weight", type=float, default=0.0, help="Bidirectional future in-clip hard-negative InfoNCE auxiliary loss weight (0=off)")
+    ap.add_argument("--pair-swap-weight", type=float, default=0.0, help="In-batch A/V pair-swap auxiliary discrimination loss weight (0=off)")
+    ap.add_argument("--text-mix-ratio", type=float, default=0.0, help="Fraction of pure-text steps mixed from --text-jsonl (e.g. 0.10 for 10%% smol-smoltalk retention)")
+    ap.add_argument("--text-jsonl", "--text-path", dest="text_jsonl", default=None, help="Path to text .jsonl, .parquet file, or directory of parquet/jsonl (e.g. smol-smoltalk data dir)")
+    ap.add_argument("--modality-decoupled-norm", action="store_true", default=False, help="Per-modality input LayerNorm pathways (V/A/W separate; default OFF)")
+    ap.add_argument("--modality-lora-rank", type=int, default=0, help="Lightweight per-modality input LoRA rank (0=off)")
     args = ap.parse_args()
     if args.v_query_div_weight is None:
         args.v_query_div_weight = 0.02 if args.vision_resampler == "v2" else 0.0
@@ -1218,6 +1431,32 @@ def main():
         raise ValueError(f"--a-flow-weight must be >= 0.0, got {args.a_flow_weight}")
     if args.a_flow_horizon_ticks < 0:
         raise ValueError(f"--a-flow-horizon-ticks must be >= 0, got {args.a_flow_horizon_ticks}")
+    if not (0.0 <= args.audio_target_hz <= 24.0):
+        raise ValueError(f"--audio-target-hz must be in [0, 24], got {args.audio_target_hz}")
+    if args.vision_num_queries not in (1, 4, 16):
+        raise ValueError(f"--vision-num-queries must be 1, 4 or 16, got {args.vision_num_queries}")
+    if args.vision_pool_mode == "pool2x2" and args.vision_num_queries != 4:
+        raise ValueError("--vision-pool-mode pool2x2 requires --vision-num-queries 4")
+    if args.cross_modal_infonce_weight < 0.0:
+        raise ValueError("--cross-modal-infonce-weight must be >= 0")
+    if args.pair_swap_weight < 0.0:
+        raise ValueError("--pair-swap-weight must be >= 0")
+    if not (0.0 <= args.text_mix_ratio <= 1.0):
+        raise ValueError("--text-mix-ratio must be in [0, 1]")
+    if args.text_mix_ratio > 0.0:
+        if not args.text_jsonl:
+            raise ValueError("--text-mix-ratio > 0 requires --text-jsonl/--text-path")
+        if not Path(args.text_jsonl).exists():
+            raise FileNotFoundError(f"--text-jsonl path does not exist: {args.text_jsonl}")
+    if args.modality_lora_rank < 0:
+        raise ValueError("--modality-lora-rank must be >= 0")
+    try:
+        flow_horizons_list = sorted(set(int(x.strip()) for x in args.flow_horizons.split(",") if x.strip()))
+    except Exception as e:
+        raise ValueError(f"Invalid --flow-horizons {args.flow_horizons!r}: {e}")
+    if not flow_horizons_list or any(h < 1 for h in flow_horizons_list):
+        raise ValueError(f"--flow-horizons must contain positive integers, got {args.flow_horizons!r}")
+    args.flow_horizons = ",".join(str(h) for h in flow_horizons_list)
 
     rank, world_size, _, device = setup_ddp()
     is_main = rank == 0
@@ -1257,6 +1496,11 @@ def main():
             if world_size > 1:
                 dist.destroy_process_group()
             return
+        if args.text_mix_ratio > 0.0:
+            text_ds = TextMixDataset(args.text_jsonl, tok, num_ticks=args.num_ticks, max_w_per_tick=12, length=len(train_ds))
+            train_ds = MixedTextDataset(train_ds, text_ds, args.text_mix_ratio)
+            if is_main:
+                print(f"[MIMIR v12 LIVE] text retention ON: ratio={args.text_mix_ratio:.2f} source={args.text_jsonl}", flush=True)
         train_loader = DataLoader(train_ds, batch_size=args.micro_bs, shuffle=True, num_workers=args.num_workers, pin_memory=True, collate_fn=collate_cache, persistent_workers=(args.num_workers > 0), prefetch_factor=(4 if args.num_workers > 0 else None))
     else:
         # Build strict zero-leakage train/eval datasets
@@ -1286,6 +1530,11 @@ def main():
         train_ds = LiveMultimodalDataset(rt_train, st_ds, st_pool, tok, num_ticks=args.num_ticks, stress_prob=args.stress_prob, multidialog_convs=md_convs, multidialog_prob=args.multidialog_prob, finevideo_shards=fv_shards, finevideo_prob=args.finevideo_prob, length=args.steps * args.micro_bs * args.grad_accum + 1024)
         val_ds = LiveMultimodalDataset(rt_val, None, [], tok, num_ticks=args.num_ticks, deterministic_eval=True)
 
+        if args.text_mix_ratio > 0.0:
+            text_ds = TextMixDataset(args.text_jsonl, tok, num_ticks=args.num_ticks, max_w_per_tick=12, length=len(train_ds))
+            train_ds = MixedTextDataset(train_ds, text_ds, args.text_mix_ratio)
+            if is_main:
+                print(f"[MIMIR v12 LIVE] text retention ON: ratio={args.text_mix_ratio:.2f} source={args.text_jsonl}", flush=True)
         train_loader = DataLoader(train_ds, batch_size=args.micro_bs, shuffle=True, num_workers=args.num_workers, pin_memory=True, collate_fn=collate_live, persistent_workers=(args.num_workers > 0), prefetch_factor=(4 if args.num_workers > 0 else None))
         val_loader = DataLoader(val_ds, batch_size=args.micro_bs, shuffle=False, num_workers=2, pin_memory=True, collate_fn=collate_live)
 
@@ -1294,6 +1543,15 @@ def main():
         grad_checkpoint=args.grad_checkpoint,
         load_frozen_encoders=not cache_mode,
         vision_resampler=args.vision_resampler,
+        audio_target_hz=args.audio_target_hz,
+        vision_num_queries=args.vision_num_queries,
+        vision_pool_mode=args.vision_pool_mode,
+        modality_decoupled_norm=args.modality_decoupled_norm,
+        modality_lora_rank=args.modality_lora_rank,
+        cross_modal_infonce_weight=args.cross_modal_infonce_weight,
+        pair_swap_weight=args.pair_swap_weight,
+        delta_flow_target=args.delta_flow_target,
+        flow_horizons=args.flow_horizons,
     ).to(device)
     if world_size > 1:
         for p in model.parameters():
@@ -1337,6 +1595,12 @@ def main():
                     f"{load_info['skipped_resampler_keys']}",
                     flush=True,
                 )
+            if load_info["skipped_shape_keys"]:
+                print(
+                    f"[MIMIR v12 LIVE] skipped shape-mismatched keys ({load_info['skipped_shape_count']}): "
+                    f"{load_info['skipped_shape_keys']}",
+                    flush=True,
+                )
 
     # Separate adapter/flow params (1.0x LR) vs LLM backbone (0.3x LR)
     llm_p = [p for n, p in model.named_parameters() if p.requires_grad and n.startswith("llm.")]
@@ -1360,6 +1624,8 @@ def main():
     win_drop_a = deque(maxlen=25)
     win_drop_v = deque(maxlen=25)
     win_a_h = deque(maxlen=25)
+    win_inf = deque(maxlen=25)
+    win_pair = deque(maxlen=25)
 
     for step in range(start_step + 1, args.steps + 1):
         model.train()
@@ -1396,7 +1662,7 @@ def main():
         opt.param_groups[1]["lr"] = lr_adapter
 
         opt.zero_grad(set_to_none=True)
-        acc = {"lm": 0.0, "v": 0.0, "a": 0.0, "a_h": 0.0, "v_cut": 0.0, "v_div": 0.0}
+        acc = {"lm": 0.0, "v": 0.0, "a": 0.0, "a_h": 0.0, "v_cut": 0.0, "v_div": 0.0, "inf": 0.0, "pair": 0.0}
         n_lm = 0; n_v = 0; n_a = 0; n_a_h = 0; n_v_cut = 0
         n_drop_a = 0; n_drop_v = 0; n_samples = 0
         for _ in range(args.grad_accum):
@@ -1427,6 +1693,7 @@ def main():
                         v_flow_huber_beta=args.v_flow_huber_beta,
                         v_query_div_weight=args.v_query_div_weight,
                         a_flow_horizon_ticks=args.a_flow_horizon_ticks,
+                        pure_text_mask=b.get("pure_text_mask"),
                     )
                 else:
                     out = model.forward_batch(
@@ -1437,11 +1704,16 @@ def main():
                         v_flow_huber_beta=args.v_flow_huber_beta,
                         v_query_div_weight=args.v_query_div_weight,
                         a_flow_horizon_ticks=args.a_flow_horizon_ticks,
+                        pure_text_mask=b.get("pure_text_mask"),
                     )
                 a_flow_total = out["l_a"]
                 if args.a_flow_horizon_ticks > 0:
                     a_flow_total = a_flow_total + out["l_a_horizon"]
                 loss = 1.0 * out["l_lm"] + 0.5 * out["l_v"] + 0.5 * args.a_flow_weight * a_flow_total + args.v_query_div_weight * out["l_v_div"]
+                if args.cross_modal_infonce_weight > 0.0:
+                    loss = loss + args.cross_modal_infonce_weight * out["l_infonce"]
+                if args.pair_swap_weight > 0.0:
+                    loss = loss + args.pair_swap_weight * out["l_pair_swap"]
                 # DDP unused-param safety guard
                 if world_size > 1:
                     loss = loss + 0.0 * sum(p.sum() for p in model.parameters() if p.requires_grad)
@@ -1456,6 +1728,10 @@ def main():
             acc["v_cut"] += float(out["v_cut_frac"].item()) if torch.is_tensor(out["v_cut_frac"]) else float(out["v_cut_frac"]); n_v_cut += 1
             if "l_v_div" in out:
                 acc["v_div"] += float(out["l_v_div"].item())
+            if args.cross_modal_infonce_weight > 0.0:
+                acc["inf"] += float(out["l_infonce"].item())
+            if args.pair_swap_weight > 0.0:
+                acc["pair"] += float(out["l_pair_swap"].item())
 
         if world_size > 1:
             for p in model.parameters():
@@ -1479,6 +1755,8 @@ def main():
         win_v_div.append(acc["v_div"] / max(1, n_lm))
         win_drop_a.append(n_drop_a / max(1, n_samples))
         win_drop_v.append(n_drop_v / max(1, n_samples))
+        win_inf.append(acc["inf"] / max(1, n_lm))
+        win_pair.append(acc["pair"] / max(1, n_lm))
         if is_main and step % 25 == 0:
             el = time.time() - t0
             log_lm = sum(win_lm) / max(1, len(win_lm))
@@ -1489,12 +1767,23 @@ def main():
             log_v_div = sum(win_v_div) / max(1, len(win_v_div))
             log_drop_a = sum(win_drop_a) / max(1, len(win_drop_a))
             log_drop_v = sum(win_drop_v) / max(1, len(win_drop_v))
+            log_inf = sum(win_inf) / max(1, len(win_inf))
+            log_pair = sum(win_pair) / max(1, len(win_pair))
             horizon_s = f" | a_flow_h={log_a_h:.4f}" if args.a_flow_horizon_ticks > 0 else ""
-            print(f"[v12] step={step:4d}/{args.steps} | lm={log_lm:.4f} | v_flow={log_v:.4f} | a_flow={log_a:.4f}{horizon_s} | v_cut={log_v_cut:.4f} | v_div={log_v_div:.4f} | drop_a={log_drop_a:.3f} | drop_v={log_drop_v:.3f} | lr_bb={lr_bb:.2e} | lr_adapter={lr_adapter:.2e} | bb={bb_status} | {el:.1f}s ({el/max(1, step - steps_at_start):.2f}s/st)", flush=True)
+            aux_s = ""
+            if args.cross_modal_infonce_weight > 0.0:
+                aux_s += f" | infonce={log_inf:.4f}"
+            if args.pair_swap_weight > 0.0:
+                aux_s += f" | pair_swap={log_pair:.4f}"
+            print(f"[v12] step={step:4d}/{args.steps} | lm={log_lm:.4f} | v_flow={log_v:.4f} | a_flow={log_a:.4f}{horizon_s} | v_cut={log_v_cut:.4f} | v_div={log_v_div:.4f}{aux_s} | drop_a={log_drop_a:.3f} | drop_v={log_drop_v:.3f} | lr_bb={lr_bb:.2e} | lr_adapter={lr_adapter:.2e} | bb={bb_status} | {el:.1f}s ({el/max(1, step - steps_at_start):.2f}s/st)", flush=True)
             if wb is not None:
                 log_obj = {"train/lm_loss": log_lm, "train/v_flow": log_v, "train/a_flow": log_a, "train/v_cut_frac": log_v_cut, "train/v_query_div": log_v_div, "train/drop_audio_frac": log_drop_a, "train/drop_vision_frac": log_drop_v, "train/lr": lr_adapter, "train/lr_bb": lr_bb, "train/lr_adapter": lr_adapter}
                 if args.a_flow_horizon_ticks > 0:
                     log_obj["train/a_flow_horizon"] = log_a_h
+                if args.cross_modal_infonce_weight > 0.0:
+                    log_obj["train/infonce"] = log_inf
+                if args.pair_swap_weight > 0.0:
+                    log_obj["train/pair_swap"] = log_pair
                 wb.log(log_obj, step=step)
 
         if (step % args.eval_every == 0 or step == args.steps):
@@ -1520,6 +1809,8 @@ def main():
                         "val/realtalk_text_ppl": ev["text_only"]["ppl"],
                         "val/v_flow": ev["full_VA"]["v_flow"],
                         "val/a_flow": ev["full_VA"]["a_flow"],
+                        "val/v_skill": ev["full_VA"]["v_skill"],
+                        "val/a_skill": ev["full_VA"]["a_skill"],
                     }, step=step)
                 out_dir.mkdir(parents=True, exist_ok=True)
                 # Save trainable weights only (skip frozen DINOv2 + WavLM to keep ckpt compact ~800 MB!)
@@ -1527,6 +1818,22 @@ def main():
                 ckpt_obj = {
                     "step": step,
                     "args": vars(args),
+                    "config": {
+                        "llm": args.llm,
+                        "vision_resampler": args.vision_resampler,
+                        "audio_target_hz": args.audio_target_hz,
+                        "vision_num_queries": args.vision_num_queries,
+                        "vision_pool_mode": args.vision_pool_mode,
+                        "delta_flow_target": args.delta_flow_target,
+                        "flow_horizons": args.flow_horizons,
+                        "modality_decoupled_norm": args.modality_decoupled_norm,
+                        "modality_lora_rank": args.modality_lora_rank,
+                        "cross_modal_infonce_weight": args.cross_modal_infonce_weight,
+                        "pair_swap_weight": args.pair_swap_weight,
+                        "audio_tokens_per_tick": model.N_A,
+                        "vision_tokens_per_tick": model.N_V,
+                        "sensory_tokens_per_tick": model.N_SENSORY,
+                    },
                     "val": ev,
                     "resampler_version": args.vision_resampler,
                     "state": trainable_state,

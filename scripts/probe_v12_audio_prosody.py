@@ -54,7 +54,7 @@ sys.path.insert(0, str(ROOT / "scripts"))
 
 from mimir.model import CH_AUDIO, CH_TEXT, CH_VISION
 from mimir.model_v9 import build_overclock_attn_mask
-from mimir.model_v12_live import MimirV12Live
+from mimir.model_v12_live import MimirV12Live, resolve_model_config, resolve_resampler_version, load_checkpoint_state_safe
 from eval_v12_live_showdown import decode_wav_16k
 
 EMOTIONS = ["anger", "happiness", "neutral", "sadness", "surprise"]
@@ -228,9 +228,7 @@ def encode_batch(
     h48 = F.interpolate(
         h50.transpose(1, 2), size=T * 24, mode="linear", align_corners=False
     ).transpose(1, 2)
-    a_in = model.audio_proj(model.audio_conv(h48.transpose(1, 2).float()).transpose(1, 2)).view(
-        B, T, model.N_A, model.d_model
-    )
+    a_in = model.audio_tokens_from_h48(h48, T)
 
     D = model.d_model
     out_dtype = model.llm.get_input_embeddings().weight.dtype
@@ -272,6 +270,7 @@ def encode_batch(
     sens_emb = model.sensory_slot_emb[slot_ids.clamp(0, model.N_SENSORY - 1)].to(out_dtype)
     w_emb = model.w_subpos_emb[slot_ids.clamp(0, model.max_w_per_tick + 1)].to(out_dtype)
     x = x + torch.where(is_w.unsqueeze(-1), w_emb, sens_emb)
+    x = model.apply_input_adapters(x, mod_type)
     allowed = build_overclock_attn_mask(tick_ids, is_w, slot_ids, valid_tok)
     neg_inf = torch.finfo(out_dtype).min
     attn_mask_4d = torch.where(
@@ -435,9 +434,22 @@ def main():
     print(f"[probe] missing_f0={missing_f0} | target means={ {k: round(float(v.mean()), 3) for k, v in y_targets.items()} }", flush=True)
 
     ck = torch.load(args.ckpt, map_location="cpu", weights_only=False)
-    llm_name = ck.get("args", {}).get("llm", "HuggingFaceTB/SmolLM2-360M")
-    model = MimirV12Live(hf_model_name=llm_name, grad_checkpoint=False).to(device)
-    missing, unexpected = model.load_state_dict(ck.get("state", ck), strict=False)
+    mcfg = resolve_model_config(ck)
+    llm_name = mcfg["llm"]
+    resampler_version = resolve_resampler_version(ck)
+    model = MimirV12Live(
+        hf_model_name=llm_name,
+        grad_checkpoint=False,
+        vision_resampler=resampler_version,
+        audio_target_hz=mcfg["audio_target_hz"],
+        vision_num_queries=mcfg["vision_num_queries"],
+        vision_pool_mode=mcfg["vision_pool_mode"],
+        modality_decoupled_norm=mcfg["modality_decoupled_norm"],
+        modality_lora_rank=mcfg["modality_lora_rank"],
+    ).to(device)
+    load_info = load_checkpoint_state_safe(model, ck.get("state", ck), ckpt_resampler_version=resampler_version)
+    missing = list(load_info.get("missing_required_keys", []))
+    unexpected = list(load_info.get("skipped_shape_keys", [])) + list(load_info.get("skipped_unexpected_keys", []))
     model.float()
     torch.backends.cudnn.enabled = False
     torch.backends.cuda.matmul.allow_tf32 = False
