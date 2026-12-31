@@ -384,11 +384,40 @@ def _baseline_audio_obs(c: dict) -> torch.Tensor:
     return a
 
 
-def baseline_raw_features(clips: List[dict], mode: str = "full") -> torch.Tensor:
+def _raw_ml6_ln_layers(c: dict, stats: Optional[dict]) -> torch.Tensor:
+    """Reconstruct raw a_ml6 from standardized clip and apply SALMONN-2 per-token LN per layer.
+
+    Returns [T,4,L,768]. Per-token LayerNorm(768) with no affine matches the Phase 2
+    raw probe (scripts/extract_multilayer_wavlm_pilot.py: raw_audio_feature_bank).
+    """
+    a = c["a"].float()
+    if a.ndim != 4:
+        raise ValueError("raw_ml6 baseline requires multi-layer a [T,4,L,768]")
+    if stats is not None and "a_ml6_mean" in stats:
+        am = stats["a_ml6_mean"].float()
+        as_ = stats["a_ml6_std"].float().clamp(min=1e-5)
+        L = int(a.shape[2])
+        a = a * as_[:L].view(1, 1, L, -1) + am[:L].view(1, 1, L, -1)
+    L, D = int(a.shape[2]), int(a.shape[-1])
+    return torch.stack([F.layer_norm(a[..., i, :], (D,)) for i in range(L)], dim=2)
+
+
+def baseline_raw_features(
+    clips: List[dict],
+    mode: str = "full",
+    baseline_mode: str = "raw_l12",
+    stats: Optional[dict] = None,
+) -> torch.Tensor:
     feats = []
     for c in clips:
         vp = c["v"].mean(dim=(0, 1))
-        ap = _baseline_audio_obs(c).mean(dim=(0, 1))
+        if baseline_mode == "raw_ml6":
+            ln = _raw_ml6_ln_layers(c, stats)
+            ap = ln.mean(dim=(0, 1)).reshape(-1)  # [L*768] SALMONN-2 concat
+        elif baseline_mode == "raw_l12":
+            ap = _baseline_audio_obs(c).mean(dim=(0, 1))
+        else:
+            raise ValueError(f"Unknown baseline_mode {baseline_mode}")
         if mode == "v_only":
             feats.append(vp)
         elif mode == "a_only":
@@ -408,13 +437,14 @@ def model_pooled_features(model, clips, device, mode="full", batch_size=24) -> t
 # CREMA-D evaluation
 # ---------------------------------------------------------------------------
 
-def eval_cremad(model, is_baseline: bool, clips_tr, clips_va, labels_tr, labels_va, device, meta) -> dict:
+def eval_cremad(model, is_baseline: bool, clips_tr, clips_va, labels_tr, labels_va, device, meta,
+                 baseline_mode: str = "raw_l12", stats: Optional[dict] = None) -> dict:
     n_classes = int(meta["n_classes"])
     y_tr = torch.tensor(labels_tr, dtype=torch.long)
     y_va = torch.tensor(labels_va, dtype=torch.long)
     if is_baseline:
-        F_tr = {m: baseline_raw_features(clips_tr, m) for m in ("full", "v_only", "a_only")}
-        F_va = {m: baseline_raw_features(clips_va, m) for m in ("full", "v_only", "a_only")}
+        F_tr = {m: baseline_raw_features(clips_tr, m, baseline_mode=baseline_mode, stats=stats) for m in ("full", "v_only", "a_only")}
+        F_va = {m: baseline_raw_features(clips_va, m, baseline_mode=baseline_mode, stats=stats) for m in ("full", "v_only", "a_only")}
     else:
         F_tr = {m: model_pooled_features(model, clips_tr, device, m) for m in ("full", "v_only", "a_only")}
         F_va = {m: model_pooled_features(model, clips_va, device, m) for m in ("full", "v_only", "a_only")}
@@ -454,7 +484,7 @@ def eval_cremad(model, is_baseline: bool, clips_tr, clips_va, labels_tr, labels_
             elif aj.shape[0] < T:
                 aj = torch.cat([aj, aj[-1:].expand((T - aj.shape[0],) + tuple(aj.shape[1:]))], dim=0)
             swapped_clips.append({"v": c["v"], "a": aj, "T": T})
-        X_sw = baseline_raw_features(swapped_clips, "full")
+        X_sw = baseline_raw_features(swapped_clips, "full", baseline_mode=baseline_mode, stats=stats)
     else:
         swapped_clips = []
         for i, c in enumerate(clips_va):
@@ -488,9 +518,10 @@ def eval_cremad(model, is_baseline: bool, clips_tr, clips_va, labels_tr, labels_
 # VoxParadox evaluation
 # ---------------------------------------------------------------------------
 
-def eval_voxparadox(model, is_baseline: bool, clips, recs, device, batch_size=24) -> dict:
+def eval_voxparadox(model, is_baseline: bool, clips, recs, device, batch_size=24,
+                     baseline_mode: str = "raw_l12", stats: Optional[dict] = None) -> dict:
     if is_baseline:
-        feats = baseline_raw_features(clips, "a_only").numpy()
+        feats = baseline_raw_features(clips, "a_only", baseline_mode=baseline_mode, stats=stats).numpy()
     else:
         X = model_pooled_features(model, clips, device, "a_only", batch_size=batch_size)
         feats = X.numpy()
@@ -503,16 +534,33 @@ def eval_voxparadox(model, is_baseline: bool, clips, recs, device, batch_size=24
 # val_mt diagnostics
 # ---------------------------------------------------------------------------
 
-def _gather_val_tick_features(model, is_baseline: bool, clips, device, batch_size=16):
+def _gather_val_tick_features(model, is_baseline: bool, clips, device, batch_size=16,
+                              baseline_mode: str = "raw_l12", stats: Optional[dict] = None):
     """Returns per-clip dict with per-tick pooled v/a final features and layer tokens."""
     if is_baseline:
         out = []
         for c in clips:
             T = c["T"]
             v_tick = c["v"].mean(dim=1)  # [T,768]
-            a_obs = _baseline_audio_obs(c)
-            a_tick = a_obs.mean(dim=1)
-            out.append({"v": v_tick, "a": a_tick, "T": T, "raw_v_tokens": c["v"].reshape(T * 4, LATENT_DIM), "raw_a_tokens": a_obs.reshape(T * 4, LATENT_DIM)})
+            if baseline_mode == "raw_ml6":
+                ln = _raw_ml6_ln_layers(c, stats)  # [T,4,L,768]
+                a_tick_concat = ln.mean(dim=1).reshape(T, -1)  # [T,L*768]
+                a_tick_x = ln.mean(dim=1).mean(dim=1)  # [T,768] mean over LN layers (for cosine/retrieval)
+                out.append({
+                    "v": v_tick, "a": a_tick_concat, "a_xmodal": a_tick_x, "T": T,
+                    "raw_v_tokens": c["v"].reshape(T * 4, LATENT_DIM),
+                    "raw_a_tokens": ln.reshape(T * 4, -1),
+                    "raw_a_tokens_x": ln.mean(dim=2).reshape(T * 4, LATENT_DIM),
+                })
+            else:
+                a_obs = _baseline_audio_obs(c)
+                a_tick = a_obs.mean(dim=1)
+                out.append({
+                    "v": v_tick, "a": a_tick, "a_xmodal": a_tick, "T": T,
+                    "raw_v_tokens": c["v"].reshape(T * 4, LATENT_DIM),
+                    "raw_a_tokens": a_obs.reshape(T * 4, LATENT_DIM),
+                    "raw_a_tokens_x": a_obs.reshape(T * 4, LATENT_DIM),
+                })
         return out
     hs_all = encode_clips(model, clips, device, mode="full", batch_size=batch_size, return_all_layers=True)
     out = []
@@ -536,18 +584,22 @@ def _audio_target_obs(c: dict, model) -> torch.Tensor:
     return a
 
 
-def eval_val_diagnostics(model, is_baseline: bool, objective: Optional[str], clips, device, stats) -> dict:
-    feats = _gather_val_tick_features(model, is_baseline, clips, device)
+def eval_val_diagnostics(model, is_baseline: bool, objective: Optional[str], clips, device, stats,
+                         baseline_mode: str = "raw_l12") -> dict:
+    feats = _gather_val_tick_features(model, is_baseline, clips, device,
+                                      baseline_mode=baseline_mode, stats=stats)
 
     # ---- Effective Rank
     if is_baseline:
         all_v = torch.cat([f["raw_v_tokens"] for f in feats], dim=0)
         all_a = torch.cat([f["raw_a_tokens"] for f in feats], dim=0)
+        all_ax = torch.cat([f.get("raw_a_tokens_x", f["raw_a_tokens"]) for f in feats], dim=0)
         er = {
             "baseline_raw": {
+                "baseline_mode": baseline_mode,
                 "vision_tokens": round(effective_rank(all_v), 2),
                 "audio_tokens": round(effective_rank(all_a), 2),
-                "concat_tokens": round(effective_rank(torch.cat([all_v, all_a], dim=0)), 2),
+                "concat_tokens": round(effective_rank(torch.cat([all_v, all_ax], dim=0)), 2),
             }
         }
     else:
@@ -577,8 +629,7 @@ def eval_val_diagnostics(model, is_baseline: bool, objective: Optional[str], cli
                     T = c["T"]
                     if T <= hz:
                         continue
-                    x_obs = c[mod] if mod == "v" else _baseline_audio_obs(c)
-                    x = x_obs.mean(dim=1)  # [T,768]
+                    x = f[mod].float()  # [T,768] / [T,L*768] tick observation
                     target_ticks.append(x[hz:])
                     copy_ticks.append(x[:-hz])
                 if target_ticks:
@@ -704,12 +755,13 @@ def eval_val_diagnostics(model, is_baseline: bool, objective: Optional[str], cli
     rng = np.random.default_rng(42)
     for gi, f in enumerate(feats):
         hv = f["v"].float()  # [T,dv]
-        ha = f["a"].float()
+        ha = f["a"].float()  # concat probe feature
+        ha_x = f.get("a_xmodal", f["a"]).float()  # same-dim feature for cosine / retrieval
         T = f["T"]
         if T < 3:
             continue
         hv_n = F.normalize(hv, dim=-1)
-        ha_n = F.normalize(ha, dim=-1)
+        ha_n = F.normalize(ha_x, dim=-1)
         for t in range(T):
             options = [s for s in (-2, 2) if 0 <= t + s < T]
             if not options:
@@ -774,7 +826,7 @@ def eval_val_diagnostics(model, is_baseline: bool, objective: Optional[str], cli
             n_q = 0
             for f in feats:
                 hv = F.normalize(f["v"].float(), dim=-1)
-                ha = F.normalize(f["a"].float(), dim=-1)
+                ha = F.normalize(f.get("a_xmodal", f["a"]).float(), dim=-1)
                 T = f["T"]
                 if T <= offset:
                     continue

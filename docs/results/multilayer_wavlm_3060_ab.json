@@ -1,0 +1,1317 @@
+{
+  "meta": {
+    "issue": "mimir/mimir-14",
+    "title": "Multi-Layer WavLM-Only Pilot \u2014 Local RTX 3060 37M/42.8M Delta-Flow A/B",
+    "date_utc": "2026-12-31T17:05:45Z",
+    "device": "cuda:0",
+    "steps": 2000,
+    "seed": 42,
+    "baselines": [
+      "raw_l12_baseline",
+      "raw_ml6_salmonn2_baseline"
+    ],
+    "runs": [
+      "l12_delta_flow",
+      "ml6_delta_flow_l12tgt",
+      "ml6_delta_flow_l4l12tgt"
+    ],
+    "data_dir": "data/multilayer_wavlm_pilot",
+    "paths": {
+      "stats": "data/multilayer_wavlm_pilot/stats_ml6.pt",
+      "val": "data/multilayer_wavlm_pilot/val_ml6.pt",
+      "crema": "data/multilayer_wavlm_pilot/cremad_ml6.pt",
+      "vox": "data/multilayer_wavlm_pilot/voxparadox_ml6.pt"
+    },
+    "cremad_split": {
+      "n_train": 1200,
+      "n_val": 300,
+      "n_classes": 6
+    },
+    "voxparadox": {
+      "n_items": 300,
+      "n_tasks": 10
+    },
+    "val_mt": {
+      "n_paired_clips": 100
+    },
+    "protocol": {
+      "raw_l12_baseline": "stats-normalized WavLM L12 (layer -1) mean-pooled over T*4 slots [768]",
+      "raw_ml6_salmonn2_baseline": "per-token LayerNorm(768) per layer on raw a_ml6 -> concat 6 layers [4608] -> mean-pool over T*4 slots; cosine/retrieval use mean of per-layer LN ticks [768]",
+      "frozen_eval": "Exact same eval_av_nextvec_3060.py protocol across all 5 models; model weights frozen; CREMA-D linear+MLP probes + Causal Audio-Swap; VoxParadox 5-fold per-task logistic probe (gt_acc + ALA); val_ml6 Persistence Skill, AV-Sync, Effective Rank"
+    }
+  },
+  "summary": {
+    "raw_l12_baseline": {
+      "cremad_linear_full_acc": 0.6633,
+      "cremad_linear_v_only_acc": 0.44,
+      "cremad_linear_a_only_acc": 0.6367,
+      "cremad_linear_fusion_gain_acc": 0.0266,
+      "cremad_mlp_full_acc": 0.6633,
+      "cremad_mlp_v_only_acc": 0.4367,
+      "cremad_mlp_a_only_acc": 0.6233,
+      "cremad_mlp_fusion_gain_acc": 0.04,
+      "cremad_causal_swap_clean_acc": 0.6633,
+      "cremad_causal_swap_any_pred_change": 0.6033,
+      "cremad_causal_swap_audio_flip_to_target": 0.37,
+      "cremad_causal_swap_retain_orig_label": 0.27,
+      "vox_linear_macro_gt_acc": 0.64,
+      "vox_linear_macro_ala": 0.13,
+      "vox_linear_overall_gt_acc": 0.64,
+      "vox_linear_overall_ala": 0.13,
+      "val_persistence_skill_v_h1": null,
+      "val_persistence_skill_v_h2": null,
+      "val_persistence_skill_a_h1": null,
+      "val_persistence_skill_a_h2": null,
+      "val_av_sync_probe_acc": 0.4995,
+      "val_av_sync_cosine_auc": 0.5003,
+      "val_av_sync_cosine_margin": -0.0002,
+      "val_effective_rank_key": "baseline_raw",
+      "val_effective_rank": {
+        "baseline_mode": "raw_l12",
+        "vision_tokens": 536.25,
+        "audio_tokens": 460.6,
+        "concat_tokens": 592.62
+      }
+    },
+    "raw_ml6_salmonn2_baseline": {
+      "cremad_linear_full_acc": 0.76,
+      "cremad_linear_v_only_acc": 0.44,
+      "cremad_linear_a_only_acc": 0.7133,
+      "cremad_linear_fusion_gain_acc": 0.0467,
+      "cremad_mlp_full_acc": 0.7633,
+      "cremad_mlp_v_only_acc": 0.4367,
+      "cremad_mlp_a_only_acc": 0.7167,
+      "cremad_mlp_fusion_gain_acc": 0.0466,
+      "cremad_causal_swap_clean_acc": 0.7633,
+      "cremad_causal_swap_any_pred_change": 0.7433,
+      "cremad_causal_swap_audio_flip_to_target": 0.5333,
+      "cremad_causal_swap_retain_orig_label": 0.2033,
+      "vox_linear_macro_gt_acc": 0.62,
+      "vox_linear_macro_ala": 0.12,
+      "vox_linear_overall_gt_acc": 0.62,
+      "vox_linear_overall_ala": 0.12,
+      "val_persistence_skill_v_h1": null,
+      "val_persistence_skill_v_h2": null,
+      "val_persistence_skill_a_h1": null,
+      "val_persistence_skill_a_h2": null,
+      "val_av_sync_probe_acc": 0.5089,
+      "val_av_sync_cosine_auc": 0.4984,
+      "val_av_sync_cosine_margin": -0.0002,
+      "val_effective_rank_key": "baseline_raw",
+      "val_effective_rank": {
+        "baseline_mode": "raw_ml6",
+        "vision_tokens": 536.25,
+        "audio_tokens": 2395.58,
+        "concat_tokens": 569.87
+      }
+    },
+    "l12_delta_flow": {
+      "cremad_linear_full_acc": 0.6633,
+      "cremad_linear_v_only_acc": 0.4433,
+      "cremad_linear_a_only_acc": 0.5933,
+      "cremad_linear_fusion_gain_acc": 0.07,
+      "cremad_mlp_full_acc": 0.69,
+      "cremad_mlp_v_only_acc": 0.4433,
+      "cremad_mlp_a_only_acc": 0.59,
+      "cremad_mlp_fusion_gain_acc": 0.1,
+      "cremad_causal_swap_clean_acc": 0.69,
+      "cremad_causal_swap_any_pred_change": 0.5833,
+      "cremad_causal_swap_audio_flip_to_target": 0.3533,
+      "cremad_causal_swap_retain_orig_label": 0.3167,
+      "vox_linear_macro_gt_acc": 0.6166666666666667,
+      "vox_linear_macro_ala": 0.13333333333333333,
+      "vox_linear_overall_gt_acc": 0.6166666666666667,
+      "vox_linear_overall_ala": 0.13333333333333333,
+      "val_persistence_skill_v_h1": -0.009,
+      "val_persistence_skill_v_h2": -0.0016,
+      "val_persistence_skill_a_h1": 0.3098,
+      "val_persistence_skill_a_h2": 0.3416,
+      "val_av_sync_probe_acc": 0.502,
+      "val_av_sync_cosine_auc": 0.501,
+      "val_av_sync_cosine_margin": 0.0003,
+      "val_effective_rank_key": "layer_8",
+      "val_effective_rank": {
+        "all": 404.04,
+        "vision": 367.67,
+        "audio": 357.39
+      }
+    },
+    "ml6_delta_flow_l12tgt": {
+      "cremad_linear_full_acc": 0.66,
+      "cremad_linear_v_only_acc": 0.46,
+      "cremad_linear_a_only_acc": 0.6233,
+      "cremad_linear_fusion_gain_acc": 0.0367,
+      "cremad_mlp_full_acc": 0.6767,
+      "cremad_mlp_v_only_acc": 0.4267,
+      "cremad_mlp_a_only_acc": 0.6033,
+      "cremad_mlp_fusion_gain_acc": 0.0734,
+      "cremad_causal_swap_clean_acc": 0.6767,
+      "cremad_causal_swap_any_pred_change": 0.56,
+      "cremad_causal_swap_audio_flip_to_target": 0.3233,
+      "cremad_causal_swap_retain_orig_label": 0.3367,
+      "vox_linear_macro_gt_acc": 0.6233333333333334,
+      "vox_linear_macro_ala": 0.12666666666666668,
+      "vox_linear_overall_gt_acc": 0.6233333333333333,
+      "vox_linear_overall_ala": 0.12666666666666668,
+      "val_persistence_skill_v_h1": -0.0206,
+      "val_persistence_skill_v_h2": -0.0099,
+      "val_persistence_skill_a_h1": 0.321,
+      "val_persistence_skill_a_h2": 0.3558,
+      "val_av_sync_probe_acc": 0.5053,
+      "val_av_sync_cosine_auc": 0.5017,
+      "val_av_sync_cosine_margin": 0.0002,
+      "val_effective_rank_key": "layer_8",
+      "val_effective_rank": {
+        "all": 408.52,
+        "vision": 369.97,
+        "audio": 365.33
+      }
+    },
+    "ml6_delta_flow_l4l12tgt": {
+      "cremad_linear_full_acc": 0.6867,
+      "cremad_linear_v_only_acc": 0.49,
+      "cremad_linear_a_only_acc": 0.6367,
+      "cremad_linear_fusion_gain_acc": 0.05,
+      "cremad_mlp_full_acc": 0.6733,
+      "cremad_mlp_v_only_acc": 0.4533,
+      "cremad_mlp_a_only_acc": 0.6333,
+      "cremad_mlp_fusion_gain_acc": 0.04,
+      "cremad_causal_swap_clean_acc": 0.6733,
+      "cremad_causal_swap_any_pred_change": 0.57,
+      "cremad_causal_swap_audio_flip_to_target": 0.34,
+      "cremad_causal_swap_retain_orig_label": 0.31,
+      "vox_linear_macro_gt_acc": 0.6233333333333333,
+      "vox_linear_macro_ala": 0.12666666666666665,
+      "vox_linear_overall_gt_acc": 0.6233333333333333,
+      "vox_linear_overall_ala": 0.12666666666666668,
+      "val_persistence_skill_v_h1": -0.0215,
+      "val_persistence_skill_v_h2": -0.007,
+      "val_persistence_skill_a_h1": 0.2103,
+      "val_persistence_skill_a_h2": 0.2501,
+      "val_av_sync_probe_acc": 0.51,
+      "val_av_sync_cosine_auc": 0.5034,
+      "val_av_sync_cosine_margin": 0.0009,
+      "val_effective_rank_key": "layer_8",
+      "val_effective_rank": {
+        "all": 399.6,
+        "vision": 366.14,
+        "audio": 360.29
+      }
+    }
+  },
+  "models": {
+    "raw_l12_baseline": {
+      "info": {
+        "is_baseline": true,
+        "baseline_mode": "raw_l12",
+        "audio_num_layers": 1,
+        "audio_target_mode": null,
+        "objective": null,
+        "param_count": null,
+        "note": "Raw frozen DINOv2 + WavLM pooled features (no Mimir backbone)"
+      },
+      "cremad": {
+        "linear": {
+          "full": {
+            "acc": 0.6633,
+            "macro_f1": 0.6581
+          },
+          "v_only": {
+            "acc": 0.44,
+            "macro_f1": 0.4226
+          },
+          "a_only": {
+            "acc": 0.6367,
+            "macro_f1": 0.6293
+          },
+          "fusion_gain_acc": 0.0266,
+          "fusion_gain_macro_f1": 0.0288
+        },
+        "mlp": {
+          "full": {
+            "acc": 0.6633,
+            "macro_f1": 0.6603
+          },
+          "v_only": {
+            "acc": 0.4367,
+            "macro_f1": 0.4193
+          },
+          "a_only": {
+            "acc": 0.6233,
+            "macro_f1": 0.6235
+          },
+          "fusion_gain_acc": 0.04,
+          "fusion_gain_macro_f1": 0.0368
+        },
+        "causal_audio_swap": {
+          "clean_acc": 0.6633,
+          "any_pred_change": 0.6033,
+          "audio_flip_to_target": 0.37,
+          "retain_orig_label": 0.27,
+          "n_val": 300
+        }
+      },
+      "voxparadox": {
+        "age_prediction": {
+          "n": 30,
+          "gt_acc": 1.0,
+          "ala": 0.0
+        },
+        "emotion_recognition": {
+          "n": 30,
+          "gt_acc": 1.0,
+          "ala": 0.0
+        },
+        "gender_prediction": {
+          "n": 30,
+          "gt_acc": 1.0,
+          "ala": 0.0
+        },
+        "intonation_perception": {
+          "n": 30,
+          "gt_acc": 0.9666666666666667,
+          "ala": 0.03333333333333333
+        },
+        "pitch_comparison": {
+          "n": 30,
+          "gt_acc": 0.3333333333333333,
+          "ala": 0.3333333333333333
+        },
+        "speaker_identity_recognition": {
+          "n": 30,
+          "gt_acc": 0.6333333333333333,
+          "ala": 0.06666666666666667
+        },
+        "speed_comparison": {
+          "n": 30,
+          "gt_acc": 0.16666666666666666,
+          "ala": 0.3
+        },
+        "total_speaker_counting": {
+          "n": 30,
+          "gt_acc": 0.7,
+          "ala": 0.06666666666666667
+        },
+        "vocal_range_comparison": {
+          "n": 30,
+          "gt_acc": 0.16666666666666666,
+          "ala": 0.26666666666666666
+        },
+        "volume_comparison": {
+          "n": 30,
+          "gt_acc": 0.43333333333333335,
+          "ala": 0.23333333333333334
+        },
+        "_overall": {
+          "n": 300,
+          "gt_acc": 0.64,
+          "ala": 0.13
+        },
+        "_macro": {
+          "n_tasks": 10,
+          "gt_acc": 0.64,
+          "ala": 0.13
+        },
+        "feature_dim": 768
+      },
+      "val_mt": {
+        "n_clips": 100,
+        "persistence_skill": {
+          "v_h1": {
+            "persistence_skill": null,
+            "model_mse": null,
+            "copy_mse": 0.2301788479089737,
+            "n_ticks": 3100,
+            "note": "No learned next-vector predictor (raw frozen DINOv2/WavLM baseline)."
+          },
+          "v_h2": {
+            "persistence_skill": null,
+            "model_mse": null,
+            "copy_mse": 0.35433492064476013,
+            "n_ticks": 3000,
+            "note": "No learned next-vector predictor (raw frozen DINOv2/WavLM baseline)."
+          },
+          "a_h1": {
+            "persistence_skill": null,
+            "model_mse": null,
+            "copy_mse": 0.557287871837616,
+            "n_ticks": 3100,
+            "note": "No learned next-vector predictor (raw frozen DINOv2/WavLM baseline)."
+          },
+          "a_h2": {
+            "persistence_skill": null,
+            "model_mse": null,
+            "copy_mse": 0.6970661282539368,
+            "n_ticks": 3000,
+            "note": "No learned next-vector predictor (raw frozen DINOv2/WavLM baseline)."
+          }
+        },
+        "av_sync": {
+          "probe_acc": 0.4995,
+          "n_examples": 6400,
+          "n_clips": 100,
+          "shift_ticks": 2,
+          "shift_seconds": 1.0,
+          "cosine_synced": 0.0018,
+          "cosine_shifted": 0.0021,
+          "cosine_margin": -0.0002,
+          "cosine_auc": 0.5003,
+          "cosine_acc_mid": 0.4966,
+          "cosine_pair_acc": 0.5094,
+          "protocol": "Out-of-fold GroupKFold(5) logistic regression on concat(pooled V_t, pooled A_t') (linear additive, cannot form V-A interaction); cosine AUC / midpoint-acc / paired-acc directly measure V_t\u00b7A_t' alignment. Balanced 1 synced + 1 shifted (+/-2 ticks) per tick."
+        },
+        "retrieval": {
+          "v2a_t0": {
+            "r@1": 0.0309,
+            "r@5": 0.1475,
+            "n_queries": 3200
+          },
+          "v2a_t+1": {
+            "r@1": 0.0274,
+            "r@5": 0.1519,
+            "n_queries": 3100
+          },
+          "a2v_t0": {
+            "r@1": 0.0378,
+            "r@5": 0.1691,
+            "n_queries": 3200
+          },
+          "a2v_t+1": {
+            "r@1": 0.0281,
+            "r@5": 0.1532,
+            "n_queries": 3100
+          }
+        },
+        "effective_rank": {
+          "baseline_raw": {
+            "baseline_mode": "raw_l12",
+            "vision_tokens": 536.25,
+            "audio_tokens": 460.6,
+            "concat_tokens": 592.62
+          }
+        }
+      }
+    },
+    "raw_ml6_salmonn2_baseline": {
+      "info": {
+        "is_baseline": true,
+        "baseline_mode": "raw_ml6",
+        "audio_num_layers": 6,
+        "audio_target_mode": null,
+        "objective": null,
+        "param_count": null,
+        "note": "Raw frozen SALMONN-2 MLF: per-token LayerNorm(768) per layer -> concat 6 layers [4608] -> pooled mean"
+      },
+      "cremad": {
+        "linear": {
+          "full": {
+            "acc": 0.76,
+            "macro_f1": 0.7571
+          },
+          "v_only": {
+            "acc": 0.44,
+            "macro_f1": 0.4226
+          },
+          "a_only": {
+            "acc": 0.7133,
+            "macro_f1": 0.7119
+          },
+          "fusion_gain_acc": 0.0467,
+          "fusion_gain_macro_f1": 0.0452
+        },
+        "mlp": {
+          "full": {
+            "acc": 0.7633,
+            "macro_f1": 0.7616
+          },
+          "v_only": {
+            "acc": 0.4367,
+            "macro_f1": 0.4193
+          },
+          "a_only": {
+            "acc": 0.7167,
+            "macro_f1": 0.7156
+          },
+          "fusion_gain_acc": 0.0466,
+          "fusion_gain_macro_f1": 0.046
+        },
+        "causal_audio_swap": {
+          "clean_acc": 0.7633,
+          "any_pred_change": 0.7433,
+          "audio_flip_to_target": 0.5333,
+          "retain_orig_label": 0.2033,
+          "n_val": 300
+        }
+      },
+      "voxparadox": {
+        "age_prediction": {
+          "n": 30,
+          "gt_acc": 0.9666666666666667,
+          "ala": 0.03333333333333333
+        },
+        "emotion_recognition": {
+          "n": 30,
+          "gt_acc": 1.0,
+          "ala": 0.0
+        },
+        "gender_prediction": {
+          "n": 30,
+          "gt_acc": 1.0,
+          "ala": 0.0
+        },
+        "intonation_perception": {
+          "n": 30,
+          "gt_acc": 1.0,
+          "ala": 0.0
+        },
+        "pitch_comparison": {
+          "n": 30,
+          "gt_acc": 0.3333333333333333,
+          "ala": 0.26666666666666666
+        },
+        "speaker_identity_recognition": {
+          "n": 30,
+          "gt_acc": 0.5333333333333333,
+          "ala": 0.13333333333333333
+        },
+        "speed_comparison": {
+          "n": 30,
+          "gt_acc": 0.2,
+          "ala": 0.3
+        },
+        "total_speaker_counting": {
+          "n": 30,
+          "gt_acc": 0.7666666666666667,
+          "ala": 0.06666666666666667
+        },
+        "vocal_range_comparison": {
+          "n": 30,
+          "gt_acc": 0.06666666666666667,
+          "ala": 0.23333333333333334
+        },
+        "volume_comparison": {
+          "n": 30,
+          "gt_acc": 0.3333333333333333,
+          "ala": 0.16666666666666666
+        },
+        "_overall": {
+          "n": 300,
+          "gt_acc": 0.62,
+          "ala": 0.12
+        },
+        "_macro": {
+          "n_tasks": 10,
+          "gt_acc": 0.62,
+          "ala": 0.12
+        },
+        "feature_dim": 4608
+      },
+      "val_mt": {
+        "n_clips": 100,
+        "persistence_skill": {
+          "v_h1": {
+            "persistence_skill": null,
+            "model_mse": null,
+            "copy_mse": 0.2301788479089737,
+            "n_ticks": 3100,
+            "note": "No learned next-vector predictor (raw frozen DINOv2/WavLM baseline)."
+          },
+          "v_h2": {
+            "persistence_skill": null,
+            "model_mse": null,
+            "copy_mse": 0.35433492064476013,
+            "n_ticks": 3000,
+            "note": "No learned next-vector predictor (raw frozen DINOv2/WavLM baseline)."
+          },
+          "a_h1": {
+            "persistence_skill": null,
+            "model_mse": null,
+            "copy_mse": 0.47489601373672485,
+            "n_ticks": 3100,
+            "note": "No learned next-vector predictor (raw frozen DINOv2/WavLM baseline)."
+          },
+          "a_h2": {
+            "persistence_skill": null,
+            "model_mse": null,
+            "copy_mse": 0.5722653269767761,
+            "n_ticks": 3000,
+            "note": "No learned next-vector predictor (raw frozen DINOv2/WavLM baseline)."
+          }
+        },
+        "av_sync": {
+          "probe_acc": 0.5089,
+          "n_examples": 6400,
+          "n_clips": 100,
+          "shift_ticks": 2,
+          "shift_seconds": 1.0,
+          "cosine_synced": 0.0028,
+          "cosine_shifted": 0.003,
+          "cosine_margin": -0.0002,
+          "cosine_auc": 0.4984,
+          "cosine_acc_mid": 0.5011,
+          "cosine_pair_acc": 0.5016,
+          "protocol": "Out-of-fold GroupKFold(5) logistic regression on concat(pooled V_t, pooled A_t') (linear additive, cannot form V-A interaction); cosine AUC / midpoint-acc / paired-acc directly measure V_t\u00b7A_t' alignment. Balanced 1 synced + 1 shifted (+/-2 ticks) per tick."
+        },
+        "retrieval": {
+          "v2a_t0": {
+            "r@1": 0.0362,
+            "r@5": 0.1581,
+            "n_queries": 3200
+          },
+          "v2a_t+1": {
+            "r@1": 0.0355,
+            "r@5": 0.1552,
+            "n_queries": 3100
+          },
+          "a2v_t0": {
+            "r@1": 0.0331,
+            "r@5": 0.1659,
+            "n_queries": 3200
+          },
+          "a2v_t+1": {
+            "r@1": 0.0284,
+            "r@5": 0.1639,
+            "n_queries": 3100
+          }
+        },
+        "effective_rank": {
+          "baseline_raw": {
+            "baseline_mode": "raw_ml6",
+            "vision_tokens": 536.25,
+            "audio_tokens": 2395.58,
+            "concat_tokens": 569.87
+          }
+        }
+      }
+    },
+    "l12_delta_flow": {
+      "info": {
+        "is_baseline": false,
+        "baseline_mode": null,
+        "audio_num_layers": 1,
+        "audio_target_mode": "l12",
+        "objective": "delta_flow",
+        "step": 2000,
+        "val_loss": 1.2015033960342407,
+        "param_count": {
+          "total": 37139456,
+          "encoder": 26496512,
+          "heads": 10642944
+        },
+        "train_summary": {
+          "objective": "delta_flow",
+          "steps": 2000,
+          "elapsed_sec": 891.3288786411285,
+          "steps_per_sec": 2.2438406831932687,
+          "peak_vram_gb": 4.909720064,
+          "param_count": {
+            "total": 37139456,
+            "encoder": 26496512,
+            "heads": 10642944
+          },
+          "best_val_loss": 1.2015033960342407,
+          "best_step": 2000,
+          "delta_rms": {
+            "v_h1": 0.5550028066318623,
+            "v_h2": 0.6848754070253239,
+            "a_h1": 1.2469932418530885,
+            "a_h2": 1.2855343087342894,
+            "a_l4_h1": 1.2223727590425644,
+            "a_l4_h2": 1.2544246674099229,
+            "a_l12_h1": 1.2469932418530885,
+            "a_l12_h2": 1.2855343087342894
+          },
+          "out_dir": "runs/multilayer_wavlm_3060/l12_delta_flow"
+        },
+        "delta_rms": {
+          "v_h1": 0.5550028066318623,
+          "v_h2": 0.6848754070253239,
+          "a_h1": 1.2469932418530885,
+          "a_h2": 1.2855343087342894,
+          "a_l4_h1": 1.2223727590425644,
+          "a_l4_h2": 1.2544246674099229,
+          "a_l12_h1": 1.2469932418530885,
+          "a_l12_h2": 1.2855343087342894
+        }
+      },
+      "cremad": {
+        "linear": {
+          "full": {
+            "acc": 0.6633,
+            "macro_f1": 0.6591
+          },
+          "v_only": {
+            "acc": 0.4433,
+            "macro_f1": 0.4243
+          },
+          "a_only": {
+            "acc": 0.5933,
+            "macro_f1": 0.5897
+          },
+          "fusion_gain_acc": 0.07,
+          "fusion_gain_macro_f1": 0.0694
+        },
+        "mlp": {
+          "full": {
+            "acc": 0.69,
+            "macro_f1": 0.6888
+          },
+          "v_only": {
+            "acc": 0.4433,
+            "macro_f1": 0.4356
+          },
+          "a_only": {
+            "acc": 0.59,
+            "macro_f1": 0.5875
+          },
+          "fusion_gain_acc": 0.1,
+          "fusion_gain_macro_f1": 0.1013
+        },
+        "causal_audio_swap": {
+          "clean_acc": 0.69,
+          "any_pred_change": 0.5833,
+          "audio_flip_to_target": 0.3533,
+          "retain_orig_label": 0.3167,
+          "n_val": 300
+        }
+      },
+      "voxparadox": {
+        "age_prediction": {
+          "n": 30,
+          "gt_acc": 0.9333333333333333,
+          "ala": 0.06666666666666667
+        },
+        "emotion_recognition": {
+          "n": 30,
+          "gt_acc": 1.0,
+          "ala": 0.0
+        },
+        "gender_prediction": {
+          "n": 30,
+          "gt_acc": 0.9333333333333333,
+          "ala": 0.06666666666666667
+        },
+        "intonation_perception": {
+          "n": 30,
+          "gt_acc": 1.0,
+          "ala": 0.0
+        },
+        "pitch_comparison": {
+          "n": 30,
+          "gt_acc": 0.3,
+          "ala": 0.3333333333333333
+        },
+        "speaker_identity_recognition": {
+          "n": 30,
+          "gt_acc": 0.43333333333333335,
+          "ala": 0.2
+        },
+        "speed_comparison": {
+          "n": 30,
+          "gt_acc": 0.26666666666666666,
+          "ala": 0.23333333333333334
+        },
+        "total_speaker_counting": {
+          "n": 30,
+          "gt_acc": 0.7666666666666667,
+          "ala": 0.06666666666666667
+        },
+        "vocal_range_comparison": {
+          "n": 30,
+          "gt_acc": 0.1,
+          "ala": 0.2
+        },
+        "volume_comparison": {
+          "n": 30,
+          "gt_acc": 0.43333333333333335,
+          "ala": 0.16666666666666666
+        },
+        "_overall": {
+          "n": 300,
+          "gt_acc": 0.6166666666666667,
+          "ala": 0.13333333333333333
+        },
+        "_macro": {
+          "n_tasks": 10,
+          "gt_acc": 0.6166666666666667,
+          "ala": 0.13333333333333333
+        },
+        "feature_dim": 512
+      },
+      "val_mt": {
+        "n_clips": 100,
+        "persistence_skill": {
+          "v_h1": {
+            "persistence_skill": -0.009,
+            "model_mse": 0.23224762082099915,
+            "copy_mse": 0.2301788479089737,
+            "n_ticks": 3100,
+            "metric": "MSE on standardized mean-pooled 4-slot tick features; deterministic predictor (flow=4-sample 8-step midpoint Euler mean; delta reconstructed x_t+delta*rms; jepa=future predictor output)"
+          },
+          "v_h2": {
+            "persistence_skill": -0.0016,
+            "model_mse": 0.35490682721138,
+            "copy_mse": 0.35433492064476013,
+            "n_ticks": 3000,
+            "metric": "MSE on standardized mean-pooled 4-slot tick features; deterministic predictor (flow=4-sample 8-step midpoint Euler mean; delta reconstructed x_t+delta*rms; jepa=future predictor output)"
+          },
+          "a_h1": {
+            "persistence_skill": 0.3098,
+            "model_mse": 0.3846217095851898,
+            "copy_mse": 0.557287871837616,
+            "n_ticks": 3100,
+            "metric": "MSE on standardized mean-pooled 4-slot tick features; deterministic predictor (flow=4-sample 8-step midpoint Euler mean; delta reconstructed x_t+delta*rms; jepa=future predictor output)"
+          },
+          "a_h2": {
+            "persistence_skill": 0.3416,
+            "model_mse": 0.45893141627311707,
+            "copy_mse": 0.6970661282539368,
+            "n_ticks": 3000,
+            "metric": "MSE on standardized mean-pooled 4-slot tick features; deterministic predictor (flow=4-sample 8-step midpoint Euler mean; delta reconstructed x_t+delta*rms; jepa=future predictor output)"
+          },
+          "_metric_note": "Persistence Skill = 1 - L_model/L_copy; >0 beats copy-last-tick baseline. raw_flow h=2 null (trained for h=1 only).",
+          "_flow_sampling": "fixed seed=42, num_samples=4, num_steps=8, midpoint Euler ODE mean"
+        },
+        "av_sync": {
+          "probe_acc": 0.502,
+          "n_examples": 6400,
+          "n_clips": 100,
+          "shift_ticks": 2,
+          "shift_seconds": 1.0,
+          "cosine_synced": 0.835,
+          "cosine_shifted": 0.8347,
+          "cosine_margin": 0.0003,
+          "cosine_auc": 0.501,
+          "cosine_acc_mid": 0.5011,
+          "cosine_pair_acc": 0.5041,
+          "protocol": "Out-of-fold GroupKFold(5) logistic regression on concat(pooled V_t, pooled A_t') (linear additive, cannot form V-A interaction); cosine AUC / midpoint-acc / paired-acc directly measure V_t\u00b7A_t' alignment. Balanced 1 synced + 1 shifted (+/-2 ticks) per tick."
+        },
+        "retrieval": {
+          "v2a_t0": {
+            "r@1": 0.0316,
+            "r@5": 0.1613,
+            "n_queries": 3200
+          },
+          "v2a_t+1": {
+            "r@1": 0.0342,
+            "r@5": 0.1729,
+            "n_queries": 3100
+          },
+          "a2v_t0": {
+            "r@1": 0.0391,
+            "r@5": 0.1756,
+            "n_queries": 3200
+          },
+          "a2v_t+1": {
+            "r@1": 0.0374,
+            "r@5": 0.1739,
+            "n_queries": 3100
+          }
+        },
+        "effective_rank": {
+          "layer_0": {
+            "all": 431.32,
+            "vision": 367.9,
+            "audio": 345.1
+          },
+          "layer_4": {
+            "all": 411.55,
+            "vision": 373.05,
+            "audio": 362.18
+          },
+          "layer_8": {
+            "all": 404.04,
+            "vision": 367.67,
+            "audio": 357.39
+          }
+        }
+      }
+    },
+    "ml6_delta_flow_l12tgt": {
+      "info": {
+        "is_baseline": false,
+        "baseline_mode": null,
+        "audio_num_layers": 6,
+        "audio_target_mode": "l12",
+        "objective": "delta_flow",
+        "step": 2000,
+        "val_loss": 1.2065101861953735,
+        "param_count": {
+          "total": 41999360,
+          "encoder": 31356416,
+          "heads": 10642944
+        },
+        "train_summary": {
+          "objective": "delta_flow",
+          "steps": 2000,
+          "elapsed_sec": 994.1546142101288,
+          "steps_per_sec": 2.011759510455052,
+          "peak_vram_gb": 5.0850944,
+          "param_count": {
+            "total": 41999360,
+            "encoder": 31356416,
+            "heads": 10642944
+          },
+          "best_val_loss": 1.2065101861953735,
+          "best_step": 2000,
+          "delta_rms": {
+            "v_h1": 0.5550028066318623,
+            "v_h2": 0.6848754070253239,
+            "a_h1": 1.2469932418530885,
+            "a_h2": 1.2855343087342894,
+            "a_l4_h1": 1.2223727590425644,
+            "a_l4_h2": 1.2544246674099229,
+            "a_l12_h1": 1.2469932418530885,
+            "a_l12_h2": 1.2855343087342894
+          },
+          "out_dir": "runs/multilayer_wavlm_3060/ml6_delta_flow_l12tgt"
+        },
+        "delta_rms": {
+          "v_h1": 0.5550028066318623,
+          "v_h2": 0.6848754070253239,
+          "a_h1": 1.2469932418530885,
+          "a_h2": 1.2855343087342894,
+          "a_l4_h1": 1.2223727590425644,
+          "a_l4_h2": 1.2544246674099229,
+          "a_l12_h1": 1.2469932418530885,
+          "a_l12_h2": 1.2855343087342894
+        }
+      },
+      "cremad": {
+        "linear": {
+          "full": {
+            "acc": 0.66,
+            "macro_f1": 0.6536
+          },
+          "v_only": {
+            "acc": 0.46,
+            "macro_f1": 0.4394
+          },
+          "a_only": {
+            "acc": 0.6233,
+            "macro_f1": 0.6241
+          },
+          "fusion_gain_acc": 0.0367,
+          "fusion_gain_macro_f1": 0.0295
+        },
+        "mlp": {
+          "full": {
+            "acc": 0.6767,
+            "macro_f1": 0.6751
+          },
+          "v_only": {
+            "acc": 0.4267,
+            "macro_f1": 0.4132
+          },
+          "a_only": {
+            "acc": 0.6033,
+            "macro_f1": 0.6048
+          },
+          "fusion_gain_acc": 0.0734,
+          "fusion_gain_macro_f1": 0.0703
+        },
+        "causal_audio_swap": {
+          "clean_acc": 0.6767,
+          "any_pred_change": 0.56,
+          "audio_flip_to_target": 0.3233,
+          "retain_orig_label": 0.3367,
+          "n_val": 300
+        }
+      },
+      "voxparadox": {
+        "age_prediction": {
+          "n": 30,
+          "gt_acc": 0.9,
+          "ala": 0.1
+        },
+        "emotion_recognition": {
+          "n": 30,
+          "gt_acc": 1.0,
+          "ala": 0.0
+        },
+        "gender_prediction": {
+          "n": 30,
+          "gt_acc": 0.9,
+          "ala": 0.1
+        },
+        "intonation_perception": {
+          "n": 30,
+          "gt_acc": 1.0,
+          "ala": 0.0
+        },
+        "pitch_comparison": {
+          "n": 30,
+          "gt_acc": 0.3,
+          "ala": 0.3
+        },
+        "speaker_identity_recognition": {
+          "n": 30,
+          "gt_acc": 0.5,
+          "ala": 0.1
+        },
+        "speed_comparison": {
+          "n": 30,
+          "gt_acc": 0.26666666666666666,
+          "ala": 0.26666666666666666
+        },
+        "total_speaker_counting": {
+          "n": 30,
+          "gt_acc": 0.8333333333333334,
+          "ala": 0.06666666666666667
+        },
+        "vocal_range_comparison": {
+          "n": 30,
+          "gt_acc": 0.13333333333333333,
+          "ala": 0.16666666666666666
+        },
+        "volume_comparison": {
+          "n": 30,
+          "gt_acc": 0.4,
+          "ala": 0.16666666666666666
+        },
+        "_overall": {
+          "n": 300,
+          "gt_acc": 0.6233333333333333,
+          "ala": 0.12666666666666668
+        },
+        "_macro": {
+          "n_tasks": 10,
+          "gt_acc": 0.6233333333333334,
+          "ala": 0.12666666666666668
+        },
+        "feature_dim": 512
+      },
+      "val_mt": {
+        "n_clips": 100,
+        "persistence_skill": {
+          "v_h1": {
+            "persistence_skill": -0.0206,
+            "model_mse": 0.23492348194122314,
+            "copy_mse": 0.2301788479089737,
+            "n_ticks": 3100,
+            "metric": "MSE on standardized mean-pooled 4-slot tick features; deterministic predictor (flow=4-sample 8-step midpoint Euler mean; delta reconstructed x_t+delta*rms; jepa=future predictor output)"
+          },
+          "v_h2": {
+            "persistence_skill": -0.0099,
+            "model_mse": 0.3578338921070099,
+            "copy_mse": 0.35433492064476013,
+            "n_ticks": 3000,
+            "metric": "MSE on standardized mean-pooled 4-slot tick features; deterministic predictor (flow=4-sample 8-step midpoint Euler mean; delta reconstructed x_t+delta*rms; jepa=future predictor output)"
+          },
+          "a_h1": {
+            "persistence_skill": 0.321,
+            "model_mse": 0.37837064266204834,
+            "copy_mse": 0.557287871837616,
+            "n_ticks": 3100,
+            "metric": "MSE on standardized mean-pooled 4-slot tick features; deterministic predictor (flow=4-sample 8-step midpoint Euler mean; delta reconstructed x_t+delta*rms; jepa=future predictor output)"
+          },
+          "a_h2": {
+            "persistence_skill": 0.3558,
+            "model_mse": 0.4490620791912079,
+            "copy_mse": 0.6970661282539368,
+            "n_ticks": 3000,
+            "metric": "MSE on standardized mean-pooled 4-slot tick features; deterministic predictor (flow=4-sample 8-step midpoint Euler mean; delta reconstructed x_t+delta*rms; jepa=future predictor output)"
+          },
+          "_metric_note": "Persistence Skill = 1 - L_model/L_copy; >0 beats copy-last-tick baseline. raw_flow h=2 null (trained for h=1 only).",
+          "_flow_sampling": "fixed seed=42, num_samples=4, num_steps=8, midpoint Euler ODE mean"
+        },
+        "av_sync": {
+          "probe_acc": 0.5053,
+          "n_examples": 6400,
+          "n_clips": 100,
+          "shift_ticks": 2,
+          "shift_seconds": 1.0,
+          "cosine_synced": 0.8188,
+          "cosine_shifted": 0.8187,
+          "cosine_margin": 0.0002,
+          "cosine_auc": 0.5017,
+          "cosine_acc_mid": 0.5056,
+          "cosine_pair_acc": 0.5028,
+          "protocol": "Out-of-fold GroupKFold(5) logistic regression on concat(pooled V_t, pooled A_t') (linear additive, cannot form V-A interaction); cosine AUC / midpoint-acc / paired-acc directly measure V_t\u00b7A_t' alignment. Balanced 1 synced + 1 shifted (+/-2 ticks) per tick."
+        },
+        "retrieval": {
+          "v2a_t0": {
+            "r@1": 0.0387,
+            "r@5": 0.1641,
+            "n_queries": 3200
+          },
+          "v2a_t+1": {
+            "r@1": 0.0374,
+            "r@5": 0.1726,
+            "n_queries": 3100
+          },
+          "a2v_t0": {
+            "r@1": 0.0413,
+            "r@5": 0.1734,
+            "n_queries": 3200
+          },
+          "a2v_t+1": {
+            "r@1": 0.0329,
+            "r@5": 0.1652,
+            "n_queries": 3100
+          }
+        },
+        "effective_rank": {
+          "layer_0": {
+            "all": 440.85,
+            "vision": 370.79,
+            "audio": 383.8
+          },
+          "layer_4": {
+            "all": 412.4,
+            "vision": 380.35,
+            "audio": 366.09
+          },
+          "layer_8": {
+            "all": 408.52,
+            "vision": 369.97,
+            "audio": 365.33
+          }
+        }
+      }
+    },
+    "ml6_delta_flow_l4l12tgt": {
+      "info": {
+        "is_baseline": false,
+        "baseline_mode": null,
+        "audio_num_layers": 6,
+        "audio_target_mode": "l4_l12",
+        "objective": "delta_flow",
+        "step": 2000,
+        "val_loss": 1.3420859575271606,
+        "param_count": {
+          "total": 42786560,
+          "encoder": 31356416,
+          "heads": 11430144
+        },
+        "train_summary": {
+          "objective": "delta_flow",
+          "steps": 2000,
+          "elapsed_sec": 1119.5339994430542,
+          "steps_per_sec": 1.786457580560269,
+          "peak_vram_gb": 5.324182016,
+          "param_count": {
+            "total": 42786560,
+            "encoder": 31356416,
+            "heads": 11430144
+          },
+          "best_val_loss": 1.3420859575271606,
+          "best_step": 2000,
+          "delta_rms": {
+            "v_h1": 0.5550028066318623,
+            "v_h2": 0.6848754070253239,
+            "a_h1": 1.2469932418530885,
+            "a_h2": 1.2855343087342894,
+            "a_l4_h1": 1.2223727590425644,
+            "a_l4_h2": 1.2544246674099229,
+            "a_l12_h1": 1.2469932418530885,
+            "a_l12_h2": 1.2855343087342894
+          },
+          "out_dir": "runs/multilayer_wavlm_3060/ml6_delta_flow_l4l12tgt"
+        },
+        "delta_rms": {
+          "v_h1": 0.5550028066318623,
+          "v_h2": 0.6848754070253239,
+          "a_h1": 1.2469932418530885,
+          "a_h2": 1.2855343087342894,
+          "a_l4_h1": 1.2223727590425644,
+          "a_l4_h2": 1.2544246674099229,
+          "a_l12_h1": 1.2469932418530885,
+          "a_l12_h2": 1.2855343087342894
+        }
+      },
+      "cremad": {
+        "linear": {
+          "full": {
+            "acc": 0.6867,
+            "macro_f1": 0.6799
+          },
+          "v_only": {
+            "acc": 0.49,
+            "macro_f1": 0.4794
+          },
+          "a_only": {
+            "acc": 0.6367,
+            "macro_f1": 0.6323
+          },
+          "fusion_gain_acc": 0.05,
+          "fusion_gain_macro_f1": 0.0476
+        },
+        "mlp": {
+          "full": {
+            "acc": 0.6733,
+            "macro_f1": 0.6655
+          },
+          "v_only": {
+            "acc": 0.4533,
+            "macro_f1": 0.4421
+          },
+          "a_only": {
+            "acc": 0.6333,
+            "macro_f1": 0.6334
+          },
+          "fusion_gain_acc": 0.04,
+          "fusion_gain_macro_f1": 0.0321
+        },
+        "causal_audio_swap": {
+          "clean_acc": 0.6733,
+          "any_pred_change": 0.57,
+          "audio_flip_to_target": 0.34,
+          "retain_orig_label": 0.31,
+          "n_val": 300
+        }
+      },
+      "voxparadox": {
+        "age_prediction": {
+          "n": 30,
+          "gt_acc": 0.9333333333333333,
+          "ala": 0.06666666666666667
+        },
+        "emotion_recognition": {
+          "n": 30,
+          "gt_acc": 0.9666666666666667,
+          "ala": 0.0
+        },
+        "gender_prediction": {
+          "n": 30,
+          "gt_acc": 0.9333333333333333,
+          "ala": 0.06666666666666667
+        },
+        "intonation_perception": {
+          "n": 30,
+          "gt_acc": 1.0,
+          "ala": 0.0
+        },
+        "pitch_comparison": {
+          "n": 30,
+          "gt_acc": 0.3,
+          "ala": 0.26666666666666666
+        },
+        "speaker_identity_recognition": {
+          "n": 30,
+          "gt_acc": 0.4666666666666667,
+          "ala": 0.16666666666666666
+        },
+        "speed_comparison": {
+          "n": 30,
+          "gt_acc": 0.23333333333333334,
+          "ala": 0.3333333333333333
+        },
+        "total_speaker_counting": {
+          "n": 30,
+          "gt_acc": 0.8,
+          "ala": 0.06666666666666667
+        },
+        "vocal_range_comparison": {
+          "n": 30,
+          "gt_acc": 0.2,
+          "ala": 0.13333333333333333
+        },
+        "volume_comparison": {
+          "n": 30,
+          "gt_acc": 0.4,
+          "ala": 0.16666666666666666
+        },
+        "_overall": {
+          "n": 300,
+          "gt_acc": 0.6233333333333333,
+          "ala": 0.12666666666666668
+        },
+        "_macro": {
+          "n_tasks": 10,
+          "gt_acc": 0.6233333333333333,
+          "ala": 0.12666666666666665
+        },
+        "feature_dim": 512
+      },
+      "val_mt": {
+        "n_clips": 100,
+        "persistence_skill": {
+          "v_h1": {
+            "persistence_skill": -0.0215,
+            "model_mse": 0.2351241111755371,
+            "copy_mse": 0.2301788479089737,
+            "n_ticks": 3100,
+            "metric": "MSE on standardized mean-pooled 4-slot tick features; deterministic predictor (flow=4-sample 8-step midpoint Euler mean; delta reconstructed x_t+delta*rms; jepa=future predictor output)"
+          },
+          "v_h2": {
+            "persistence_skill": -0.007,
+            "model_mse": 0.35682806372642517,
+            "copy_mse": 0.35433492064476013,
+            "n_ticks": 3000,
+            "metric": "MSE on standardized mean-pooled 4-slot tick features; deterministic predictor (flow=4-sample 8-step midpoint Euler mean; delta reconstructed x_t+delta*rms; jepa=future predictor output)"
+          },
+          "a_h1": {
+            "persistence_skill": 0.2103,
+            "model_mse": 0.41338229179382324,
+            "copy_mse": 0.5234950184822083,
+            "n_ticks": 3100,
+            "metric": "MSE on standardized mean-pooled 4-slot tick features; deterministic predictor (flow=4-sample 8-step midpoint Euler mean; delta reconstructed x_t+delta*rms; jepa=future predictor output)"
+          },
+          "a_h2": {
+            "persistence_skill": 0.2501,
+            "model_mse": 0.4847796857357025,
+            "copy_mse": 0.6464333534240723,
+            "n_ticks": 3000,
+            "metric": "MSE on standardized mean-pooled 4-slot tick features; deterministic predictor (flow=4-sample 8-step midpoint Euler mean; delta reconstructed x_t+delta*rms; jepa=future predictor output)"
+          },
+          "_metric_note": "Persistence Skill = 1 - L_model/L_copy; >0 beats copy-last-tick baseline. raw_flow h=2 null (trained for h=1 only).",
+          "_flow_sampling": "fixed seed=42, num_samples=4, num_steps=8, midpoint Euler ODE mean"
+        },
+        "av_sync": {
+          "probe_acc": 0.51,
+          "n_examples": 6400,
+          "n_clips": 100,
+          "shift_ticks": 2,
+          "shift_seconds": 1.0,
+          "cosine_synced": 0.6843,
+          "cosine_shifted": 0.6834,
+          "cosine_margin": 0.0009,
+          "cosine_auc": 0.5034,
+          "cosine_acc_mid": 0.4998,
+          "cosine_pair_acc": 0.5047,
+          "protocol": "Out-of-fold GroupKFold(5) logistic regression on concat(pooled V_t, pooled A_t') (linear additive, cannot form V-A interaction); cosine AUC / midpoint-acc / paired-acc directly measure V_t\u00b7A_t' alignment. Balanced 1 synced + 1 shifted (+/-2 ticks) per tick."
+        },
+        "retrieval": {
+          "v2a_t0": {
+            "r@1": 0.0341,
+            "r@5": 0.1622,
+            "n_queries": 3200
+          },
+          "v2a_t+1": {
+            "r@1": 0.0368,
+            "r@5": 0.17,
+            "n_queries": 3100
+          },
+          "a2v_t0": {
+            "r@1": 0.0375,
+            "r@5": 0.1769,
+            "n_queries": 3200
+          },
+          "a2v_t+1": {
+            "r@1": 0.0335,
+            "r@5": 0.1642,
+            "n_queries": 3100
+          }
+        },
+        "effective_rank": {
+          "layer_0": {
+            "all": 443.74,
+            "vision": 370.71,
+            "audio": 385.2
+          },
+          "layer_4": {
+            "all": 407.09,
+            "vision": 363.72,
+            "audio": 367.55
+          },
+          "layer_8": {
+            "all": 399.6,
+            "vision": 366.14,
+            "audio": 360.29
+          }
+        }
+      }
+    }
+  }
+}

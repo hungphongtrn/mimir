@@ -359,6 +359,31 @@ def test_pilot_dataset_stream_l1_slices_last_layer_and_l6_batches(tmp_path):
     assert raw_feats.shape == (1, 2 * 768)  # raw baseline remains WavLM L12 dim
 
 
+def test_eval_raw_ml6_baseline_matches_phase2_raw_probe():
+    """Frozen eval raw ML6 baseline must be exactly SALMONN-2 LN+concat of raw a_ml6."""
+    sys.path.insert(0, str(ROOT / "scripts"))
+    import eval_av_nextvec_3060 as ev
+    torch.manual_seed(5)
+    T, L = 5, 6
+    a_raw = torch.randn(T, 4, L, 768)
+    v_raw = torch.randn(T, 4, 768)
+    stats = {
+        "v_mean": v_raw.mean((0, 1)), "v_std": v_raw.std((0, 1)).clamp(min=1e-3),
+        "a_ml6_mean": a_raw.mean((0, 1)), "a_ml6_std": a_raw.std((0, 1)).clamp(min=1e-3),
+        "a_mean": a_raw[:, :, -1, :].mean((0, 1)), "a_std": a_raw[:, :, -1, :].std((0, 1)).clamp(min=1e-3),
+    }
+    rec = {"v_2x2": v_raw.half(), "a_ml6": a_raw.half(), "num_ticks": T, "has_v": True, "has_a": True}
+    v, a, Tn = ev.normalize_clip(rec, stats, audio_num_layers=6)
+    feats = ev.baseline_raw_features([{"v": v, "a": a, "T": Tn}], "a_only", baseline_mode="raw_ml6", stats=stats)
+    bank = ml6.raw_audio_feature_bank([rec], stats)
+    assert feats.shape == (1, L * 768)
+    assert torch.allclose(feats, bank["raw_ml6"], atol=1e-5)
+    v1, a1, T1 = ev.normalize_clip(rec, stats, audio_num_layers=1)
+    f1 = ev.baseline_raw_features([{"v": v1, "a": a1, "T": T1}], "a_only", stats=stats)
+    assert f1.shape == (1, 768)
+    assert torch.allclose(f1, bank["raw_l12"], atol=1e-5)
+
+
 def test_legacy_features_a100_mt_dataset_still_loads(tmp_path):
     d = tmp_path / "legacy"
     d.mkdir()
