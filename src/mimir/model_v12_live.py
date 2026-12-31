@@ -388,6 +388,7 @@ class MimirV12Live(nn.Module):
         v_query_div_weight: float = 0.0,
         sensory_ticks: Optional[List[int]] = None,
         tick_text_label_ids: Optional[List[List[Optional[List[int]]]]] = None,
+        a_flow_horizon_ticks: int = 0,
     ) -> Dict[str, torch.Tensor]:
         """Apply Foveal Resampler + 24Hz Conv1D, pack [S x D], run Transformer & Flow.
 
@@ -522,6 +523,10 @@ class MimirV12Live(nn.Module):
         tgt_a = torch.zeros(B, S, 768, device=device, dtype=torch.float32)
         has_tgt_v = torch.zeros(B, S, device=device, dtype=torch.bool)
         has_tgt_a = torch.zeros(B, S, device=device, dtype=torch.bool)
+        a_horizon = max(0, int(a_flow_horizon_ticks))
+        # Auxiliary shifted-horizon audio flow targets (horizon=0 => disabled, legacy only).
+        tgt_a_h = torch.zeros(B, S, 768, device=device, dtype=torch.float32) if a_horizon > 0 else None
+        has_tgt_a_h = torch.zeros(B, S, device=device, dtype=torch.bool) if a_horizon > 0 else None
 
         m_vis = self.mask_tokens[CH_VISION].to(out_dtype)
         m_aud = self.mask_tokens[CH_AUDIO].to(out_dtype)
@@ -573,6 +578,9 @@ class MimirV12Live(nn.Module):
                     if t + 1 < n_sens_here:
                         tgt_a[bi, pos : pos + self.N_A] = a_tgt_all[bi, t + 1]
                         has_tgt_a[bi, pos : pos + self.N_A] = True
+                    if a_horizon > 0 and t + 1 + a_horizon < n_sens_here:
+                        tgt_a_h[bi, pos : pos + self.N_A] = a_tgt_all[bi, t + 1 + a_horizon]
+                        has_tgt_a_h[bi, pos : pos + self.N_A] = True
                 else:
                     x[bi, pos : pos + self.N_A] = m_aud
                 mod_type[bi, pos : pos + self.N_A] = CH_AUDIO
@@ -626,8 +634,21 @@ class MimirV12Live(nn.Module):
 
         l_v = self.flow_loss(self.vision_flow_head, h[has_tgt_v], tgt_v[has_tgt_v], huber_beta=v_flow_huber_beta) if has_tgt_v.any() else h.sum() * 0.0
         l_a = self.flow_loss(self.audio_flow_head, h[has_tgt_a], tgt_a[has_tgt_a], huber_beta=0.0) if has_tgt_a.any() else h.sum() * 0.0
+        if a_horizon > 0:
+            has_a_h_bool = has_tgt_a_h.any()
+            l_a_h = (
+                self.flow_loss(self.audio_flow_head, h[has_tgt_a_h], tgt_a_h[has_tgt_a_h], huber_beta=0.0)
+                if has_a_h_bool else h.sum() * 0.0
+            )
+        else:
+            has_a_h_bool = torch.zeros((), device=device, dtype=torch.bool)
+            l_a_h = torch.zeros((), device=device, dtype=torch.float32)
         v_cut_frac = torch.tensor(n_v_cuts / n_v_pairs if n_v_pairs > 0 else 0.0, device=device, dtype=torch.float32)
-        return {"h": h, "l_lm": l_lm, "l_v": l_v, "l_a": l_a, "l_v_div": l_v_div, "has_v": has_tgt_v.any(), "has_a": has_tgt_a.any(), "v_cut_frac": v_cut_frac, "lm_tokens": m_w.sum()}
+        return {
+            "h": h, "l_lm": l_lm, "l_v": l_v, "l_a": l_a, "l_a_horizon": l_a_h,
+            "l_v_div": l_v_div, "has_v": has_tgt_v.any(), "has_a": has_tgt_a.any(),
+            "has_a_horizon": has_a_h_bool, "v_cut_frac": v_cut_frac, "lm_tokens": m_w.sum(),
+        }
 
     def forward(self, *args, **kwargs) -> Dict[str, torch.Tensor]:
         """Alias for forward_batch so pre-extracted v_patches / a_feats work via model(...)."""

@@ -33,8 +33,11 @@ import os
 import random
 import re
 import sys
+import tarfile
 import threading
 import time
+import urllib.error
+import urllib.request
 from collections import OrderedDict, deque
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
@@ -65,6 +68,7 @@ def parse_args():
     ap.add_argument("--realtalk-dir", default="data/raw_realtalk")
     ap.add_argument("--finevideo-dir", default="data/raw_finevideo")
     ap.add_argument("--multidialog-dir", default="data/raw_multidialog")
+    ap.add_argument("--seamless-dir", default="data/raw_seamless_interaction")
     ap.add_argument("--datasets", default="finevideo,realtalk,multidialog,stress17k")
     ap.add_argument("--num-ticks", type=int, default=20, help="0.5s ticks per clip (default 20 = 10s)")
     ap.add_argument("--no-val", action="store_true", help="Skip Priority-0 held-out RealTalk val shard")
@@ -83,7 +87,18 @@ def parse_args():
     ap.add_argument("--finevideo-prefetch-window", type=int, default=10,
                     help="Rolling FineVideo: max raw parquet shards prefetched/kept on disk (default 10)")
     ap.add_argument("--delete-raw-after-extract", action="store_true",
-                    help="Rolling FineVideo: delete raw FineVideo parquet only after all clips are committed to index.json")
+                    help="Rolling FineVideo/Seamless: delete raw parquet/.tar only after all clips are committed to index.json")
+    ap.add_argument("--seamless-split", default="naturalistic", choices=["naturalistic", "improvised"],
+                    help="Seamless Interaction config/split (default naturalistic)")
+    ap.add_argument("--seamless-batch-range", default="0:10",
+                    help="Seamless batch range START:END (half-open, e.g. 0:10)")
+    ap.add_argument("--seamless-max-shards-per-batch", type=int, default=40,
+                    help="Seamless max archive_idx tars per batch (e.g. 40 -> 0000..0039.tar)")
+    ap.add_argument("--seamless-prefetch-window", type=int, default=2,
+                    help="Seamless rolling max raw .tar files kept on disk (~1GB each; default 2 keeps raw <10GB)")
+    ap.add_argument("--seamless-stride-s", type=float, default=10.0)
+    ap.add_argument("--seamless-windows-per-interaction", type=int, default=0,
+                    help="0=all non-overlapping speech windows; >0 caps deterministic windows per interaction")
     ap.add_argument("--realtalk-stride-s", type=float, default=10.0)
     ap.add_argument("--realtalk-windows-per-video", type=int, default=0, help="0=all non-overlapping windows")
     ap.add_argument("--max-clips-per-dataset", type=int, default=0, help="Debug/testing cap (0=unlimited)")
@@ -1022,6 +1037,621 @@ class FineVideoRollingSource:
             self._maintain_prefetch(pos + 1)
 
 
+# ---------------------------------------------------------------------------
+# Seamless Interaction rolling WebDataset .tar pipeline (facebook/seamless-interaction)
+# ---------------------------------------------------------------------------
+SEAMLESS_HF_REPO = "facebook/seamless-interaction"
+SEAMLESS_TAR_RE = re.compile(r"^(naturalistic|improvised)_train_(\d{4})_(\d{4})\.tar$")
+
+
+def _seamless_tar_key(split: str, batch: int, archive: int) -> str:
+    return f"{split}_train_{int(batch):04d}_{int(archive):04d}.tar"
+
+
+def seamless_tar_url(split: str, batch: int, archive: int) -> str:
+    return (
+        f"https://huggingface.co/datasets/{SEAMLESS_HF_REPO}/resolve/main/"
+        f"{split}/train/{int(batch):04d}/{int(archive):04d}.tar"
+    )
+
+
+def _parse_seamless_batch_range(spec: str) -> List[int]:
+    spec = str(spec or "").strip()
+    if ":" not in spec:
+        raise ValueError(f"--seamless-batch-range must be START:END (e.g. 0:10), got {spec!r}")
+    a, b = spec.split(":", 1)
+    start = int(a) if a.strip() else 0
+    end = int(b)
+    if start < 0 or end < start:
+        raise ValueError(f"Invalid --seamless-batch-range {spec!r}: need 0 <= START <= END")
+    return list(range(start, end))
+
+
+def _is_safe_seamless_raw_tar(path: Path, raw_dir: Path) -> bool:
+    try:
+        p = Path(path).resolve()
+        root = Path(raw_dir).resolve()
+        p.relative_to(root)
+    except Exception:
+        return False
+    if p.parent != root:
+        return False
+    if not SEAMLESS_TAR_RE.match(p.name):
+        return False
+    return p.is_file()
+
+
+def _list_raw_seamless_tars(raw_dir: Path) -> List[Path]:
+    raw_dir = Path(raw_dir)
+    if not raw_dir.exists():
+        return []
+    return sorted(
+        p for p in raw_dir.glob("*.tar")
+        if p.is_file() and SEAMLESS_TAR_RE.match(p.name)
+    )
+
+
+def _delete_raw_seamless_tar(path: Path, raw_dir: Path) -> bool:
+    p = Path(path)
+    if not _is_safe_seamless_raw_tar(p, raw_dir):
+        print(f"[produce] WARNING: refusing to delete non-Seamless raw file {p}", flush=True)
+        return False
+    try:
+        size_bytes = p.stat().st_size
+        os.unlink(p)
+    except FileNotFoundError:
+        return False
+    except Exception as e:
+        print(f"[produce] WARNING: failed to delete raw seamless tar {p}: {e}", flush=True)
+        return False
+    print(
+        f"[produce] CLEANUP deleted raw tar {p} (freed {size_bytes / (1024.0 * 1024.0):.1f} MB)",
+        flush=True,
+    )
+    return True
+
+
+class SeamlessNotFound(RuntimeError):
+    pass
+
+
+class SeamlessDownloadError(RuntimeError):
+    pass
+
+
+def _download_seamless_tar(
+    raw_dir: Path,
+    split: str,
+    batch: int,
+    archive: int,
+    timeout: float = 120.0,
+) -> Path:
+    """Public ungated HF WebDataset tar download with .part staging + atomic replace."""
+    raw_dir = Path(raw_dir)
+    raw_dir.mkdir(parents=True, exist_ok=True)
+    key = _seamless_tar_key(split, batch, archive)
+    dest = raw_dir / key
+    if dest.exists() and dest.stat().st_size > 0:
+        return dest
+    part = raw_dir / (key + ".part")
+    if part.exists():
+        try:
+            part.unlink()
+        except OSError:
+            pass
+    url = seamless_tar_url(split, batch, archive)
+    os.environ.setdefault("HF_HUB_DISABLE_IMPLICIT_TOKEN", "1")
+    req = urllib.request.Request(url, headers={"User-Agent": "mimir-v12-producer"})
+    print(f"[produce] SEAMLESS downloading {split} batch={batch:04d} archive={archive:04d} -> {dest}", flush=True)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp, open(part, "wb") as f:
+            total = 0
+            while True:
+                chunk = resp.read(1024 * 1024)
+                if not chunk:
+                    break
+                f.write(chunk)
+                total += len(chunk)
+    except urllib.error.HTTPError as e:
+        try:
+            part.unlink()
+        except OSError:
+            pass
+        if e.code in (401, 403, 404):
+            raise SeamlessNotFound(f"HTTP {e.code} for {url}") from e
+        raise SeamlessDownloadError(f"HTTP {e.code} for {url}") from e
+    except Exception as e:
+        try:
+            part.unlink()
+        except OSError:
+            pass
+        raise SeamlessDownloadError(f"download failed for {url}: {e}") from e
+    if part.stat().st_size <= 0:
+        try:
+            part.unlink()
+        except OSError:
+            pass
+        raise SeamlessDownloadError(f"empty download for {url}")
+    os.replace(part, dest)
+    print(f"[produce] SEAMLESS downloaded {key} ({total / (1024 * 1024):.1f} MB)", flush=True)
+    return dest
+
+
+def _seamless_metadata_words_and_vad(meta: dict) -> Tuple[List[dict], List[dict]]:
+    """Extract aligned word timestamps and VAD intervals from Seamless Interaction JSON."""
+    words: List[dict] = []
+    vad: List[dict] = []
+    tr = meta.get("metadata:transcript")
+    if isinstance(tr, dict):
+        tr = [tr]
+    if isinstance(tr, list):
+        for utt in tr:
+            if not isinstance(utt, dict):
+                continue
+            ws = utt.get("words")
+            if isinstance(ws, list) and ws:
+                for w in ws:
+                    if not isinstance(w, dict):
+                        continue
+                    text = str(w.get("word", w.get("text", "")) or "").strip()
+                    if not text:
+                        continue
+                    st = _safe_float(w.get("start"), _safe_float(utt.get("start"), 0.0))
+                    en = _safe_float(w.get("end"), st + 0.1)
+                    words.append({"word": text, "start": st, "end": max(st, en)})
+            else:
+                utt_words = str(utt.get("transcript", "") or "").strip().split()
+                s0 = _safe_float(utt.get("start"), 0.0)
+                s1 = _safe_float(utt.get("end"), s0 + 0.5)
+                if utt_words and s1 > s0:
+                    for wi, w in enumerate(utt_words):
+                        st = s0 + wi * (s1 - s0) / len(utt_words)
+                        en = s0 + (wi + 1) * (s1 - s0) / len(utt_words)
+                        words.append({"word": w, "start": st, "end": max(st, en)})
+    vad_raw = meta.get("metadata:vad")
+    if isinstance(vad_raw, dict):
+        vad_raw = [vad_raw]
+    if isinstance(vad_raw, list):
+        for seg in vad_raw:
+            if not isinstance(seg, dict):
+                continue
+            s0 = _safe_float(seg.get("start"), 0.0)
+            s1 = _safe_float(seg.get("end"), s0)
+            if s1 > s0:
+                vad.append({"start": s0, "end": s1})
+    return words, vad
+
+
+def _align_seamless_text(words: List[dict], start_s: float, T: int, tok) -> List[List[int]]:
+    tick_text: List[List[int]] = [[] for _ in range(T)]
+    end_s = start_s + T * 0.5
+    for w in words:
+        st = float(w["start"])
+        en = float(w["end"])
+        if en <= start_s or st >= end_s:
+            continue
+        wt = 0.5 * (st + en)
+        t_idx = int((wt - start_s) * 2.0)
+        if 0 <= t_idx < T:
+            tick_text[t_idx].extend(tok.encode(" " + w["word"], add_special_tokens=False))
+    return tick_text
+
+
+def _seamless_window_starts(
+    words: List[dict],
+    vad: List[dict],
+    dur_s: float,
+    clip_s: float,
+    stride_s: float,
+    windows_per_interaction: int = 0,
+) -> List[float]:
+    if dur_s <= 0.0:
+        return []
+    max_start = max(0.0, dur_s - clip_s - 0.05)
+    step = max(0.5, float(stride_s))
+    n = int(math.floor(max_start / step)) + 1 if max_start > 0.0 else 1
+    starts = sorted({round(min(max_start, wi * step), 3) for wi in range(max(1, n))})
+    if starts and dur_s >= clip_s and starts[-1] + clip_s < dur_s - 0.5:
+        starts = sorted(set(starts + [round(max_start, 3)]))
+    kept: List[float] = []
+    for s in starts:
+        e = s + clip_s
+        has_speech = any(not (w["end"] <= s or w["start"] >= e) for w in words)
+        if not has_speech:
+            has_speech = any(not (v["end"] <= s or v["start"] >= e) for v in vad)
+        if has_speech or (not words and not vad):
+            kept.append(float(s))
+    W = int(windows_per_interaction or 0)
+    if W > 0 and len(kept) > W:
+        if W == 1:
+            idxs = [len(kept) // 2]
+        else:
+            idxs = sorted({int(round(k * (len(kept) - 1) / (W - 1))) for k in range(W)})
+        kept = [kept[i] for i in idxs]
+    return kept
+
+
+def _seamless_interaction_windows(
+    stem: str,
+    meta: dict,
+    dur_hint_s: float,
+    num_ticks: int,
+    stride_s: float,
+    windows_per_interaction: int,
+    cid_prefix: str,
+) -> List[dict]:
+    clip_s = num_ticks * 0.5
+    words, vad = _seamless_metadata_words_and_vad(meta)
+    dur_s = max(
+        [dur_hint_s]
+        + [w["end"] for w in words]
+        + [v["end"] for v in vad]
+    )
+    starts = _seamless_window_starts(
+        words, vad, dur_s, clip_s, stride_s, windows_per_interaction
+    )
+    out = []
+    for start_s in starts:
+        cid = f"{cid_prefix}:{stem}:t{int(round(start_s * 2.0)):05d}"
+        out.append({
+            "clip_id": cid,
+            "start_s": start_s,
+            "words": words,
+            "transcript": " ".join(w["word"] for w in words).strip(),
+        })
+    return out
+
+
+def _iter_seamless_tar_tasks(
+    tar_path: Path,
+    tok,
+    num_ticks: int,
+    stride_s: float,
+    windows_per_interaction: int,
+    completed_fn: Callable[[str], bool],
+    cid_prefix: str,
+    expected_ids: Optional[List[str]] = None,
+    max_clips: int = 0,
+):
+    """Stream a downloaded Seamless .tar and yield 10s V+A clip tasks.
+
+    Each tar bundles ~4 files per interaction: .json (metadata:transcript words +
+    metadata:vad), .mp4 (1080x1920 H.264 + 48kHz AAC), .npz (ignored), .wav (ignored;
+    audio is decoded from mp4 by PyAV to stay synchronized with video).
+    """
+    emitted = 0
+    pending_json: Dict[str, dict] = {}
+    pending_mp4: Dict[str, bytes] = {}
+
+    def _make_tasks(stem: str, meta: dict, mp4_bytes: bytes):
+        dur_hint = 0.0
+        if mp4_bytes:
+            try:
+                with live.av.open(io.BytesIO(mp4_bytes)) as c:
+                    if c.duration:
+                        dur_hint = float(c.duration / live.av.time_base)
+            except Exception:
+                dur_hint = 0.0
+        return _seamless_interaction_windows(
+            stem, meta, dur_hint, num_ticks, stride_s, windows_per_interaction, cid_prefix
+        )
+
+    with tarfile.open(str(tar_path), mode="r:") as tf:
+        for member in tf:
+            if not member.isfile():
+                continue
+            name = Path(member.name).name
+            stem, ext = os.path.splitext(name)
+            ext = ext.lower()
+            if ext == ".json":
+                f = tf.extractfile(member)
+                meta = _parse_meta_dict(f.read() if f is not None else b"")
+                if stem in pending_mp4:
+                    mp4_bytes = pending_mp4.pop(stem)
+                    wins = _make_tasks(stem, meta, mp4_bytes)
+                    for w in wins:
+                        if expected_ids is not None:
+                            expected_ids.append(w["clip_id"])
+                        if completed_fn(w["clip_id"]):
+                            continue
+                        yield {
+                            "clip_id": w["clip_id"], "source": "seamless_interaction",
+                            "dataset": "seamless_interaction", "kind": "seamless",
+                            "mp4_bytes": mp4_bytes, "meta": meta, "words": w["words"],
+                            "start_s": w["start_s"], "num_ticks": num_ticks,
+                            "transcript": w["transcript"],
+                        }
+                        emitted += 1
+                        if max_clips and emitted >= max_clips:
+                            return
+                else:
+                    pending_json[stem] = meta
+            elif ext == ".mp4":
+                meta = pending_json.pop(stem, None)
+                f = tf.extractfile(member)
+                mp4_bytes = f.read() if f is not None else b""
+                if not mp4_bytes:
+                    continue
+                if meta is None:
+                    pending_mp4[stem] = mp4_bytes
+                    continue
+                wins = _make_tasks(stem, meta, mp4_bytes)
+                for w in wins:
+                    if expected_ids is not None:
+                        expected_ids.append(w["clip_id"])
+                    if completed_fn(w["clip_id"]):
+                        continue
+                    yield {
+                        "clip_id": w["clip_id"], "source": "seamless_interaction",
+                        "dataset": "seamless_interaction", "kind": "seamless",
+                        "mp4_bytes": mp4_bytes, "meta": meta, "words": w["words"],
+                        "start_s": w["start_s"], "num_ticks": num_ticks,
+                        "transcript": w["transcript"],
+                    }
+                    emitted += 1
+                    if max_clips and emitted >= max_clips:
+                        return
+
+
+def _compute_seamless_tar_clip_ids(
+    tar_path: Path,
+    num_ticks: int,
+    stride_s: float,
+    windows_per_interaction: int,
+    cid_prefix: str,
+) -> List[str]:
+    """Compute deterministic clip IDs from tar metadata only (no media decode)."""
+    ids: List[str] = []
+    pending_json: Dict[str, dict] = {}
+    with tarfile.open(str(tar_path), mode="r:") as tf:
+        for member in tf:
+            if not member.isfile():
+                continue
+            name = Path(member.name).name
+            stem, ext = os.path.splitext(name)
+            ext = ext.lower()
+            if ext == ".json":
+                f = tf.extractfile(member)
+                meta = _parse_meta_dict(f.read() if f is not None else b"")
+                pending_json[stem] = meta
+            elif ext == ".mp4":
+                meta = pending_json.pop(stem, None)
+                if meta is None:
+                    continue
+                wins = _seamless_interaction_windows(
+                    stem, meta, 0.0, num_ticks, stride_s, windows_per_interaction, cid_prefix
+                )
+                ids.extend(w["clip_id"] for w in wins)
+    return ids
+
+
+def _decode_seamless(task: dict, tok, num_ticks: int) -> Optional[dict]:
+    T = int(task["num_ticks"])
+    start_s = float(task["start_s"])
+    frames, wav, has_audio = live.decode_mp4_window_pyav(task["mp4_bytes"], start_s, T, 16000)
+    if frames is None and not has_audio:
+        return None
+    tick_text = _align_seamless_text(task.get("words") or [], start_s, T, tok)
+    return {
+        "clip_id": task["clip_id"], "source": "seamless_interaction", "video_id": None,
+        "frames": frames, "wav": wav, "has_vision": frames is not None,
+        "has_audio": bool(has_audio), "drop_a": not bool(has_audio),
+        "tick_text": tick_text, "num_ticks": T,
+        "transcript": str(task.get("transcript", "") or "").strip(),
+    }
+
+
+class SeamlessRollingSource:
+    """Rolling facebook/seamless-interaction tar download -> extract -> verify -> delete."""
+
+    def __init__(
+        self,
+        raw_dir: Path,
+        tok,
+        num_ticks: int,
+        stride_s: float,
+        windows_per_interaction: int,
+        writer: ShardWriter,
+        split: str = "naturalistic",
+        batch_range: str = "0:10",
+        max_shards_per_batch: int = 40,
+        prefetch_window: int = 2,
+        delete_raw: bool = False,
+        max_clips: int = 0,
+        download_fn: Optional[Callable[[Path, str, int, int], Path]] = None,
+    ):
+        self.raw_dir = Path(raw_dir)
+        self.tok = tok
+        self.num_ticks = int(num_ticks)
+        self.stride_s = float(stride_s)
+        self.windows_per_interaction = int(windows_per_interaction or 0)
+        self.writer = writer
+        self.split = str(split)
+        self.batches = _parse_seamless_batch_range(batch_range)
+        self.max_shards_per_batch = max(0, int(max_shards_per_batch))
+        self.selected: List[Tuple[int, int]] = [
+            (b, a) for b in self.batches for a in range(self.max_shards_per_batch)
+        ]
+        self._selected_keys = {
+            _seamless_tar_key(self.split, b, a) for b, a in self.selected
+        }
+        self.prefetch_window = max(1, int(prefetch_window))
+        self.delete_raw = bool(delete_raw)
+        self.max_clips = int(max_clips)
+        self._emitted = 0
+        self._dead_batches: set = set()
+        self._download_fn = download_fn or _download_seamless_tar
+        self._cleanup_completed_leftovers()
+        self._reconcile_existing()
+
+    def _cid_prefix(self, batch: int, archive: int) -> str:
+        return (
+            f"seamless_interaction:{self.split}_train_"
+            f"{int(batch):04d}_{int(archive):04d}"
+        )
+
+    def _parse_key(self, key: str) -> Optional[Tuple[int, int]]:
+        m = SEAMLESS_TAR_RE.match(Path(key).name)
+        if not m:
+            return None
+        return int(m.group(2)), int(m.group(3))
+
+    def _cleanup_completed_leftovers(self):
+        if not self.delete_raw:
+            return
+        by_name = {p.name: p for p in _list_raw_seamless_tars(self.raw_dir)}
+        for name in sorted(self.writer.completed_parquets):
+            p = by_name.get(name)
+            if p is not None:
+                _delete_raw_seamless_tar(p, self.raw_dir)
+
+    def _reconcile_existing(self):
+        if not self.raw_dir.exists():
+            return
+        for p in _list_raw_seamless_tars(self.raw_dir):
+            name = p.name
+            if name not in self._selected_keys:
+                continue
+            if self.writer.is_parquet_completed(name):
+                if self.delete_raw:
+                    _delete_raw_seamless_tar(p, self.raw_dir)
+                continue
+            ba = self._parse_key(name)
+            if ba is None:
+                continue
+            batch, archive = ba
+            try:
+                expected = _compute_seamless_tar_clip_ids(
+                    p, self.num_ticks, self.stride_s, self.windows_per_interaction,
+                    self._cid_prefix(batch, archive),
+                )
+            except Exception:
+                continue
+            if self.writer.verify_clips_committed(expected):
+                try:
+                    self.writer.mark_parquet_completed(name)
+                except Exception as e:
+                    print(f"[produce] WARNING: failed to record completed_parquets {name}: {e}", flush=True)
+                    continue
+                print(f"[produce] TAR already fully committed in index: {name}", flush=True)
+                if self.delete_raw:
+                    _delete_raw_seamless_tar(p, self.raw_dir)
+
+    def _raw_count(self) -> int:
+        return sum(
+            1 for p in _list_raw_seamless_tars(self.raw_dir)
+            if p.name in self._selected_keys
+        )
+
+    def _maintain_prefetch(self, start_pos: int):
+        N = self.prefetch_window
+        ahead = 0
+        for pos in range(start_pos, len(self.selected)):
+            batch, archive = self.selected[pos]
+            if batch in self._dead_batches:
+                continue
+            name = _seamless_tar_key(self.split, batch, archive)
+            if self.writer.is_parquet_completed(name):
+                continue
+            dest = self.raw_dir / name
+            if dest.exists() and dest.stat().st_size > 0:
+                ahead += 1
+            else:
+                if self.delete_raw:
+                    if self._raw_count() >= N:
+                        break
+                else:
+                    if ahead >= N:
+                        break
+                try:
+                    self._download_fn(self.raw_dir, self.split, batch, archive)
+                except SeamlessNotFound as e:
+                    print(f"[produce] SEAMLESS not found {name}: {e}; stopping this batch", flush=True)
+                    self._dead_batches.add(batch)
+                    continue
+                except Exception as e:
+                    print(f"[produce] WARNING: Seamless tar {name} download failed: {e}", flush=True)
+                    break
+                if not dest.exists() or dest.stat().st_size <= 0:
+                    print(f"[produce] WARNING: Seamless tar {name} missing after download", flush=True)
+                    break
+                ahead += 1
+            if ahead >= N:
+                break
+
+    def finalize_tar(self, event: dict) -> bool:
+        p = Path(event["path"])
+        name = p.name
+        expected = event.get("expected_ids", [])
+        if not self.writer.verify_clips_committed(expected):
+            print(
+                f"[produce] WARNING: Seamless tar {name} not fully committed "
+                f"(shards/index check failed); keeping raw file",
+                flush=True,
+            )
+            return False
+        try:
+            self.writer.mark_parquet_completed(name)
+        except Exception as e:
+            print(f"[produce] WARNING: failed to record completed_parquets {name}: {e}", flush=True)
+            return False
+        print(f"[produce] TAR completed {name} -> {self.writer.index_path}", flush=True)
+        if self.delete_raw:
+            _delete_raw_seamless_tar(p, self.raw_dir)
+        return True
+
+    def iter_tasks(self):
+        self._maintain_prefetch(0)
+        for pos, (batch, archive) in enumerate(self.selected):
+            if self.max_clips and self._emitted >= self.max_clips:
+                return
+            if batch in self._dead_batches:
+                continue
+            name = _seamless_tar_key(self.split, batch, archive)
+            if self.writer.is_parquet_completed(name):
+                continue
+            dest = self.raw_dir / name
+            if not (dest.exists() and dest.stat().st_size > 0):
+                self._maintain_prefetch(pos)
+                if not (dest.exists() and dest.stat().st_size > 0):
+                    try:
+                        self._download_fn(self.raw_dir, self.split, batch, archive)
+                    except SeamlessNotFound as e:
+                        print(f"[produce] SEAMLESS not found {name}: {e}", flush=True)
+                        self._dead_batches.add(batch)
+                        continue
+                    except Exception as e:
+                        print(f"[produce] WARNING: Seamless tar {name} download failed: {e}", flush=True)
+                        continue
+                if not (dest.exists() and dest.stat().st_size > 0):
+                    continue
+            if self.writer.is_parquet_completed(name):
+                if self.delete_raw:
+                    _delete_raw_seamless_tar(dest, self.raw_dir)
+                continue
+            expected: List[str] = []
+            rem = (self.max_clips - self._emitted) if self.max_clips else 0
+            cid_prefix = self._cid_prefix(batch, archive)
+            for task in _iter_seamless_tar_tasks(
+                dest, self.tok, self.num_ticks, self.stride_s,
+                self.windows_per_interaction, self.writer.is_done,
+                cid_prefix=cid_prefix, expected_ids=expected, max_clips=rem,
+            ):
+                yield task
+                self._emitted += 1
+                if self.max_clips and self._emitted >= self.max_clips:
+                    return
+            yield {
+                "_event": "seamless_tar_done",
+                "path": str(dest),
+                "name": name,
+                "batch": batch,
+                "archive": archive,
+                "expected_ids": expected,
+            }
+            self._maintain_prefetch(pos + 1)
+
+
 def _decode_finevideo(task: dict, tok, num_ticks: int) -> Optional[dict]:
     T = int(task["num_ticks"])
     start_s = float(task["start_s"])
@@ -1319,6 +1949,8 @@ def _decode_task(task: dict, tok, num_ticks: int, ctx: dict) -> Optional[dict]:
         return _decode_finevideo(task, tok, num_ticks)
     if kind == "multidialog":
         return _decode_multidialog(task, tok, num_ticks)
+    if kind == "seamless":
+        return _decode_seamless(task, tok, num_ticks)
     if kind == "stress":
         lock = ctx.get("st_ds_lock")
         if lock is None:
@@ -1585,7 +2217,7 @@ def main():
                              frame_batch=args.frame_batch, audio_batch=args.audio_batch)
 
     selected = [d.strip() for d in args.datasets.split(",") if d.strip()]
-    valid_known = {"finevideo", "realtalk", "multidialog", "stress17k"}
+    valid_known = {"finevideo", "realtalk", "multidialog", "stress17k", "seamless_interaction"}
     for d in selected:
         if d not in valid_known:
             raise ValueError(f"Unknown dataset in --datasets: {d} (valid: {sorted(valid_known)})")
@@ -1603,7 +2235,7 @@ def main():
         if args.clips_per_shard > 0:
             per = int(args.clips_per_shard)
         else:
-            per = int(args.clips_per_shard_va if ds in ("finevideo", "realtalk") else args.clips_per_shard_audio)
+            per = int(args.clips_per_shard_va if ds in ("finevideo", "realtalk", "seamless_interaction") else args.clips_per_shard_audio)
         writer = ShardWriter(cache_dir, ds, per)
         extra_state: dict = {}
         if ds == "finevideo":
@@ -1647,6 +2279,30 @@ def main():
                 max_clips=args.max_clips_per_dataset,
             )
             encode_batch = args.encode_batch_audio
+        elif ds == "seamless_interaction":
+            rolling = SeamlessRollingSource(
+                Path(args.seamless_dir), tok, args.num_ticks,
+                args.seamless_stride_s, args.seamless_windows_per_interaction,
+                writer,
+                split=args.seamless_split,
+                batch_range=args.seamless_batch_range,
+                max_shards_per_batch=args.seamless_max_shards_per_batch,
+                prefetch_window=args.seamless_prefetch_window,
+                delete_raw=args.delete_raw_after_extract,
+                max_clips=args.max_clips_per_dataset,
+            )
+            gen = rolling.iter_tasks()
+            extra_state["finalize_parquet"] = rolling.finalize_tar
+            print(
+                f"[produce] Seamless Interaction rolling pipeline: split={args.seamless_split} "
+                f"batch_range={args.seamless_batch_range} max_shards_per_batch={args.seamless_max_shards_per_batch} "
+                f"prefetch_window={args.seamless_prefetch_window} "
+                f"delete_raw_after_extract={args.delete_raw_after_extract} "
+                f"stride={args.seamless_stride_s}s windows_per_interaction={args.seamless_windows_per_interaction} "
+                f"completed_tars={len(writer.completed_parquets)}",
+                flush=True,
+            )
+            encode_batch = args.encode_batch_va
         elif ds == "stress17k":
             st_ds, st_pool = build_stress_zero_overlap()
             ctx["st_ds"] = st_ds

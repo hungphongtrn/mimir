@@ -811,8 +811,15 @@ def sample_modality_dropout(
     return drop_v, drop_a
 
 
+KNOWN_CACHE_DATASETS = ("finevideo", "realtalk", "multidialog", "stress17k", "seamless_interaction")
+
+
 def parse_mix(mix_str: str) -> "OrderedDict[str, float]":
-    """Parse --mix 'finevideo:0.35,realtalk:0.30,...' into ordered {dataset: weight}."""
+    """Parse --mix 'finevideo:0.35,realtalk:0.30,...' into ordered {dataset: weight}.
+
+    Supported cache datasets (produced by scripts/produce_v12_cache_a4000.py):
+    finevideo, realtalk, multidialog, stress17k, seamless_interaction.
+    """
     mix: "OrderedDict[str, float]" = OrderedDict()
     for part in (mix_str or "").split(","):
         part = part.strip()
@@ -825,6 +832,10 @@ def parse_mix(mix_str: str) -> "OrderedDict[str, float]":
         weight = float(w)
         if not name or weight < 0.0:
             raise ValueError(f"Invalid --mix entry: {part!r}")
+        if name not in KNOWN_CACHE_DATASETS:
+            raise ValueError(
+                f"Unknown dataset in --mix: {name!r} (known: {list(KNOWN_CACHE_DATASETS)})"
+            )
         mix[name] = weight
     if not mix or sum(v for v in mix.values() if v > 0.0) <= 0.0:
         raise ValueError(f"--mix must contain at least one positive weight: {mix_str!r}")
@@ -1161,9 +1172,15 @@ def main():
     ap.add_argument("--vision-resampler", choices=["v1", "v2"], default="v1", help="Vision resampler architecture: v1 (legacy default) or v2 (anchored anti-collapse)")
     ap.add_argument("--v-query-div-weight", type=float, default=None, help="Weight for v2 xattn2 query diversity regularizer (default 0.02 when --vision-resampler v2, else 0.0)")
     ap.add_argument("--warmup-adapter-steps", type=int, default=0, help="On resume, freeze llm.* for this many steps after start_step while new adapters warm up")
+    ap.add_argument("--a-flow-weight", type=float, default=1.0, help="Multiplies the audio flow-matching loss (a_flow) in total loss (default 1.0; 2.0 to prevent Layer-31 prosody stripping)")
+    ap.add_argument("--a-flow-horizon-ticks", type=int, default=0, help="Auxiliary audio flow horizon in extra ticks: 0=legacy next-tick only; 1=+0.5s shifted target (t+2) via existing audio flow head (zero new params)")
     args = ap.parse_args()
     if args.v_query_div_weight is None:
         args.v_query_div_weight = 0.02 if args.vision_resampler == "v2" else 0.0
+    if args.a_flow_weight < 0.0:
+        raise ValueError(f"--a-flow-weight must be >= 0.0, got {args.a_flow_weight}")
+    if args.a_flow_horizon_ticks < 0:
+        raise ValueError(f"--a-flow-horizon-ticks must be >= 0, got {args.a_flow_horizon_ticks}")
 
     rank, world_size, _, device = setup_ddp()
     is_main = rank == 0
@@ -1305,6 +1322,7 @@ def main():
     win_v_div = deque(maxlen=25)
     win_drop_a = deque(maxlen=25)
     win_drop_v = deque(maxlen=25)
+    win_a_h = deque(maxlen=25)
 
     for step in range(start_step + 1, args.steps + 1):
         model.train()
@@ -1332,8 +1350,8 @@ def main():
         opt.param_groups[1]["lr"] = args.lr * scale
 
         opt.zero_grad(set_to_none=True)
-        acc = {"lm": 0.0, "v": 0.0, "a": 0.0, "v_cut": 0.0, "v_div": 0.0}
-        n_lm = 0; n_v = 0; n_a = 0; n_v_cut = 0
+        acc = {"lm": 0.0, "v": 0.0, "a": 0.0, "a_h": 0.0, "v_cut": 0.0, "v_div": 0.0}
+        n_lm = 0; n_v = 0; n_a = 0; n_a_h = 0; n_v_cut = 0
         n_drop_a = 0; n_drop_v = 0; n_samples = 0
         for _ in range(args.grad_accum):
             try:
@@ -1362,6 +1380,7 @@ def main():
                         v_cut_cos_thresh=args.v_cut_cos_thresh,
                         v_flow_huber_beta=args.v_flow_huber_beta,
                         v_query_div_weight=args.v_query_div_weight,
+                        a_flow_horizon_ticks=args.a_flow_horizon_ticks,
                     )
                 else:
                     out = model.forward_batch(
@@ -1371,8 +1390,12 @@ def main():
                         v_cut_cos_thresh=args.v_cut_cos_thresh,
                         v_flow_huber_beta=args.v_flow_huber_beta,
                         v_query_div_weight=args.v_query_div_weight,
+                        a_flow_horizon_ticks=args.a_flow_horizon_ticks,
                     )
-                loss = 1.0 * out["l_lm"] + 0.5 * out["l_v"] + 0.5 * out["l_a"] + args.v_query_div_weight * out["l_v_div"]
+                a_flow_total = out["l_a"]
+                if args.a_flow_horizon_ticks > 0:
+                    a_flow_total = a_flow_total + out["l_a_horizon"]
+                loss = 1.0 * out["l_lm"] + 0.5 * out["l_v"] + 0.5 * args.a_flow_weight * a_flow_total + args.v_query_div_weight * out["l_v_div"]
                 # DDP unused-param safety guard
                 if world_size > 1:
                     loss = loss + 0.0 * sum(p.sum() for p in model.parameters() if p.requires_grad)
@@ -1382,6 +1405,8 @@ def main():
                 acc["v"] += float(out["l_v"].item()); n_v += 1
             if bool(out["has_a"].item()):
                 acc["a"] += float(out["l_a"].item()); n_a += 1
+            if args.a_flow_horizon_ticks > 0 and bool(out["has_a_horizon"].item()):
+                acc["a_h"] += float(out["l_a_horizon"].item()); n_a_h += 1
             acc["v_cut"] += float(out["v_cut_frac"].item()) if torch.is_tensor(out["v_cut_frac"]) else float(out["v_cut_frac"]); n_v_cut += 1
             if "l_v_div" in out:
                 acc["v_div"] += float(out["l_v_div"].item())
@@ -1402,6 +1427,8 @@ def main():
             win_v.append(acc["v"] / n_v)
         if n_a:
             win_a.append(acc["a"] / n_a)
+        if n_a_h:
+            win_a_h.append(acc["a_h"] / n_a_h)
         win_v_cut.append(acc["v_cut"] / max(1, n_v_cut))
         win_v_div.append(acc["v_div"] / max(1, n_lm))
         win_drop_a.append(n_drop_a / max(1, n_samples))
@@ -1411,13 +1438,18 @@ def main():
             log_lm = sum(win_lm) / max(1, len(win_lm))
             log_v = sum(win_v) / max(1, len(win_v))
             log_a = sum(win_a) / max(1, len(win_a))
+            log_a_h = sum(win_a_h) / max(1, len(win_a_h)) if win_a_h else 0.0
             log_v_cut = sum(win_v_cut) / max(1, len(win_v_cut))
             log_v_div = sum(win_v_div) / max(1, len(win_v_div))
             log_drop_a = sum(win_drop_a) / max(1, len(win_drop_a))
             log_drop_v = sum(win_drop_v) / max(1, len(win_drop_v))
-            print(f"[v12] step={step:4d}/{args.steps} | lm={log_lm:.4f} | v_flow={log_v:.4f} | a_flow={log_a:.4f} | v_cut={log_v_cut:.4f} | v_div={log_v_div:.4f} | drop_a={log_drop_a:.3f} | drop_v={log_drop_v:.3f} | bb={bb_status} | {el:.1f}s ({el/max(1, step - steps_at_start):.2f}s/st)", flush=True)
+            horizon_s = f" | a_flow_h={log_a_h:.4f}" if args.a_flow_horizon_ticks > 0 else ""
+            print(f"[v12] step={step:4d}/{args.steps} | lm={log_lm:.4f} | v_flow={log_v:.4f} | a_flow={log_a:.4f}{horizon_s} | v_cut={log_v_cut:.4f} | v_div={log_v_div:.4f} | drop_a={log_drop_a:.3f} | drop_v={log_drop_v:.3f} | bb={bb_status} | {el:.1f}s ({el/max(1, step - steps_at_start):.2f}s/st)", flush=True)
             if wb is not None:
-                wb.log({"train/lm_loss": log_lm, "train/v_flow": log_v, "train/a_flow": log_a, "train/v_cut_frac": log_v_cut, "train/v_query_div": log_v_div, "train/drop_audio_frac": log_drop_a, "train/drop_vision_frac": log_drop_v, "train/lr": args.lr * scale}, step=step)
+                log_obj = {"train/lm_loss": log_lm, "train/v_flow": log_v, "train/a_flow": log_a, "train/v_cut_frac": log_v_cut, "train/v_query_div": log_v_div, "train/drop_audio_frac": log_drop_a, "train/drop_vision_frac": log_drop_v, "train/lr": args.lr * scale}
+                if args.a_flow_horizon_ticks > 0:
+                    log_obj["train/a_flow_horizon"] = log_a_h
+                wb.log(log_obj, step=step)
 
         if (step % args.eval_every == 0 or step == args.steps):
             ev = None
