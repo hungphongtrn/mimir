@@ -1136,6 +1136,41 @@ def eval_heldout_realtalk(model: MimirV12Live, loader: DataLoader, eot_id: int, 
     return results
 
 
+def compute_lr_scale(
+    step: int,
+    total_steps: int,
+    start_step: int = 0,
+    reset_lr_schedule: bool = False,
+    warmup_steps: int = 200,
+    resume_warmup_steps: int = 100,
+) -> float:
+    """LR multiplier schedule.
+
+    Legacy behavior (reset_lr_schedule=False) is preserved exactly:
+      warm up linearly 0 -> 1 over steps [0..warmup_steps], then cosine decay 1 -> 0.1.
+    On resume with reset_lr_schedule=True, the schedule is re-anchored at start_step:
+      fast linear warmup 0.1 -> 1.0 over rel in [1..wu], then cosine decay 1.0 -> 0.1
+      over rel in [wu..span], where rel = step - start_step, span = total_steps - start_step.
+    """
+    if not reset_lr_schedule:
+        if step <= warmup_steps:
+            return step / float(warmup_steps)
+        return 0.1 + 0.9 * 0.5 * (
+            1.0 + math.cos(math.pi * (step - warmup_steps) / max(1, total_steps - warmup_steps))
+        )
+    rel = step - start_step
+    span = max(1, total_steps - start_step)
+    wu = min(resume_warmup_steps, max(1, span // 4))
+    if rel <= 0:
+        return 0.1
+    if rel >= span:
+        return 0.1
+    if rel <= wu:
+        return 0.1 + 0.9 * (rel / float(max(1, wu)))
+    frac = (rel - wu) / float(max(1, span - wu))
+    return 0.1 + 0.9 * 0.5 * (1.0 + math.cos(math.pi * frac))
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--llm", default="HuggingFaceTB/SmolLM2-360M")
@@ -1174,6 +1209,8 @@ def main():
     ap.add_argument("--warmup-adapter-steps", type=int, default=0, help="On resume, freeze llm.* for this many steps after start_step while new adapters warm up")
     ap.add_argument("--a-flow-weight", type=float, default=1.0, help="Multiplies the audio flow-matching loss (a_flow) in total loss (default 1.0; 2.0 to prevent Layer-31 prosody stripping)")
     ap.add_argument("--a-flow-horizon-ticks", type=int, default=0, help="Auxiliary audio flow horizon in extra ticks: 0=legacy next-tick only; 1=+0.5s shifted target (t+2) via existing audio flow head (zero new params)")
+    ap.add_argument("--reset-lr-schedule", action="store_true", default=False, help="On resume, re-anchor LR schedule at start_step (0.1->1.0 resume warmup, then cosine 1.0->0.1)")
+    ap.add_argument("--resume-warmup-steps", type=int, default=100, help="Steps for resume LR warmup when --reset-lr-schedule is set")
     args = ap.parse_args()
     if args.v_query_div_weight is None:
         args.v_query_div_weight = 0.02 if args.vision_resampler == "v2" else 0.0
@@ -1345,9 +1382,18 @@ def main():
         for p in llm_p:
             p.requires_grad = bb_active
 
-        scale = (step / 200.0) if step <= 200 else (0.1 + 0.9 * 0.5 * (1.0 + math.cos(math.pi * (step - 200) / max(1, args.steps - 200))))
-        opt.param_groups[0]["lr"] = (args.lr * 0.3 * scale) if bb_active else 0.0
-        opt.param_groups[1]["lr"] = args.lr * scale
+        scale = compute_lr_scale(
+            step,
+            args.steps,
+            start_step=start_step,
+            reset_lr_schedule=args.reset_lr_schedule,
+            warmup_steps=200,
+            resume_warmup_steps=args.resume_warmup_steps,
+        )
+        lr_bb = (args.lr * 0.3 * scale) if bb_active else 0.0
+        lr_adapter = args.lr * scale
+        opt.param_groups[0]["lr"] = lr_bb
+        opt.param_groups[1]["lr"] = lr_adapter
 
         opt.zero_grad(set_to_none=True)
         acc = {"lm": 0.0, "v": 0.0, "a": 0.0, "a_h": 0.0, "v_cut": 0.0, "v_div": 0.0}
@@ -1444,9 +1490,9 @@ def main():
             log_drop_a = sum(win_drop_a) / max(1, len(win_drop_a))
             log_drop_v = sum(win_drop_v) / max(1, len(win_drop_v))
             horizon_s = f" | a_flow_h={log_a_h:.4f}" if args.a_flow_horizon_ticks > 0 else ""
-            print(f"[v12] step={step:4d}/{args.steps} | lm={log_lm:.4f} | v_flow={log_v:.4f} | a_flow={log_a:.4f}{horizon_s} | v_cut={log_v_cut:.4f} | v_div={log_v_div:.4f} | drop_a={log_drop_a:.3f} | drop_v={log_drop_v:.3f} | bb={bb_status} | {el:.1f}s ({el/max(1, step - steps_at_start):.2f}s/st)", flush=True)
+            print(f"[v12] step={step:4d}/{args.steps} | lm={log_lm:.4f} | v_flow={log_v:.4f} | a_flow={log_a:.4f}{horizon_s} | v_cut={log_v_cut:.4f} | v_div={log_v_div:.4f} | drop_a={log_drop_a:.3f} | drop_v={log_drop_v:.3f} | lr_bb={lr_bb:.2e} | lr_adapter={lr_adapter:.2e} | bb={bb_status} | {el:.1f}s ({el/max(1, step - steps_at_start):.2f}s/st)", flush=True)
             if wb is not None:
-                log_obj = {"train/lm_loss": log_lm, "train/v_flow": log_v, "train/a_flow": log_a, "train/v_cut_frac": log_v_cut, "train/v_query_div": log_v_div, "train/drop_audio_frac": log_drop_a, "train/drop_vision_frac": log_drop_v, "train/lr": args.lr * scale}
+                log_obj = {"train/lm_loss": log_lm, "train/v_flow": log_v, "train/a_flow": log_a, "train/v_cut_frac": log_v_cut, "train/v_query_div": log_v_div, "train/drop_audio_frac": log_drop_a, "train/drop_vision_frac": log_drop_v, "train/lr": lr_adapter, "train/lr_bb": lr_bb, "train/lr_adapter": lr_adapter}
                 if args.a_flow_horizon_ticks > 0:
                     log_obj["train/a_flow_horizon"] = log_a_h
                 wb.log(log_obj, step=step)

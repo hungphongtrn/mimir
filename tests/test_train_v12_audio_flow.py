@@ -143,6 +143,8 @@ class TestAudioFlowProsodyFix(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertIn("--a-flow-weight", proc.stdout)
         self.assertIn("--a-flow-horizon-ticks", proc.stdout)
+        self.assertIn("--reset-lr-schedule", proc.stdout)
+        self.assertIn("--resume-warmup-steps", proc.stdout)
 
     def test_v2_step15000_style_checkpoint_loads_cleanly_zero_new_params(self):
         v2_model = MimirV12Live(
@@ -181,6 +183,68 @@ class TestAudioFlowProsodyFix(unittest.TestCase):
             self.assertEqual(resolve_resampler_version(real), "v2")
             self.assertIn("audio_flow_head.out_proj.weight", real["state"])
             self.assertIn("vision_flow_head.out_proj.weight", real["state"])
+
+
+class TestLRResetSchedule(unittest.TestCase):
+    def test_legacy_formula_exact(self):
+        import math
+
+        total = 17500
+        for step in (0, 1, 100, 200, 201, 5000, 15500, 15600, 17500):
+            expected = (
+                step / 200.0
+                if step <= 200
+                else 0.1 + 0.9 * 0.5 * (1.0 + math.cos(math.pi * (step - 200) / max(1, total - 200)))
+            )
+            got = train.compute_lr_scale(step, total)
+            self.assertAlmostEqual(got, expected, places=12, msg=f"step={step}")
+            # Explicit reset=False must be identical to the default.
+            self.assertEqual(got, train.compute_lr_scale(step, total, start_step=15500, reset_lr_schedule=False))
+
+    def test_reset_schedule_resumes_warmup_and_decays_smoothly(self):
+        start, total = 15500, 17500
+        # First resumed step starts just above 0.1.
+        self.assertAlmostEqual(
+            train.compute_lr_scale(start + 1, total, start_step=start, reset_lr_schedule=True),
+            0.1 + 0.9 / 100.0,
+            places=12,
+        )
+        # Warmup reaches full 1.0 at step 15600 (100 resume warmup steps).
+        self.assertAlmostEqual(
+            train.compute_lr_scale(15600, total, start_step=start, reset_lr_schedule=True),
+            1.0,
+            places=12,
+        )
+        # Legacy schedule at 15600 would be crushed near ~0.11, confirming the reset fix.
+        legacy_at_15600 = train.compute_lr_scale(15600, total)
+        self.assertLess(legacy_at_15600, 0.15)
+
+        # Smooth decay from 1.0 at 15600 to 0.1 at 17500, monotonically decreasing.
+        prev = train.compute_lr_scale(15600, total, start_step=start, reset_lr_schedule=True)
+        for step in range(15601, 17501):
+            cur = train.compute_lr_scale(step, total, start_step=start, reset_lr_schedule=True)
+            self.assertLessEqual(cur, prev + 1e-12, f"non-monotonic at {step}")
+            self.assertGreaterEqual(cur, 0.099999999999, f"below floor at {step}")
+            self.assertLessEqual(cur, 1.0 + 1e-12, f"above 1.0 at {step}")
+            prev = cur
+        self.assertAlmostEqual(
+            train.compute_lr_scale(17500, total, start_step=start, reset_lr_schedule=True),
+            0.1,
+            places=12,
+        )
+
+    def test_reset_schedule_custom_warmup_clamped_to_quarter_span(self):
+        # span = 400 -> wu = min(1000, 100) = 100
+        s = train.compute_lr_scale(100, 400, start_step=0, reset_lr_schedule=True, resume_warmup_steps=1000)
+        self.assertAlmostEqual(s, 1.0, places=12)
+        # Small span: span = 20 -> wu = max(1, 5) = 5
+        s2 = train.compute_lr_scale(5, 20, start_step=0, reset_lr_schedule=True, resume_warmup_steps=100)
+        self.assertAlmostEqual(s2, 1.0, places=12)
+        # At/past span clamps to floor 0.1.
+        self.assertAlmostEqual(
+            train.compute_lr_scale(20, 20, start_step=0, reset_lr_schedule=True),
+            0.1, places=12,
+        )
 
 
 if __name__ == "__main__":
