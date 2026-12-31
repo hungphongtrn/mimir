@@ -215,8 +215,15 @@ def encode_batch(
         ctx = torch.amp.autocast("cuda", dtype=torch.bfloat16)
     else:
         ctx = torch.amp.autocast("cpu", enabled=False)
+    a_skip = None
     with ctx:
-        h50 = model.wavlm(wav_t).last_hidden_state.float()
+        if int(getattr(model, "audio_num_layers", 1)) > 1:
+            wout = model.wavlm(wav_t, output_hidden_states=True)
+            h50 = wout.hidden_states[-1].float()
+            a_ml = model.audio_ml13_from_hidden_states(wout.hidden_states, T)
+            a_in, a_skip = model.audio_tokens_from_ml13(a_ml, T)
+        else:
+            h50 = model.wavlm(wav_t).last_hidden_state.float()
     raw_list = []
     T50 = h50.shape[1]
     for i in range(B):
@@ -224,11 +231,12 @@ def encode_batch(
         raw_list.append(h50[i, :n_valid].mean(dim=0).cpu().numpy())
     raw_wavlm = np.stack(raw_list, axis=0)
 
-    # Mimir v12 live audio front-end: WavLM -> 48 Hz -> Conv1D stride 2 -> 12 tokens/tick.
-    h48 = F.interpolate(
-        h50.transpose(1, 2), size=T * 24, mode="linear", align_corners=False
-    ).transpose(1, 2)
-    a_in = model.audio_tokens_from_h48(h48, T)
+    # Mimir v12/v14 live audio front-end.
+    if a_skip is None:
+        h48 = F.interpolate(
+            h50.transpose(1, 2), size=T * 24, mode="linear", align_corners=False
+        ).transpose(1, 2)
+        a_in = model.audio_tokens_from_h48(h48, T)
 
     D = model.d_model
     out_dtype = model.llm.get_input_embeddings().weight.dtype
@@ -238,6 +246,7 @@ def encode_batch(
 
     S = T * (model.N_SENSORY + 1)
     x = torch.zeros(B, S, D, device=device, dtype=out_dtype)
+    skip_seq = torch.zeros(B, S, D, device=device, dtype=out_dtype) if a_skip is not None else None
     mod_type = torch.zeros(B, S, device=device, dtype=torch.long)
     slot_ids = torch.zeros(B, S, device=device, dtype=torch.long)
     tick_ids = torch.zeros(B, S, device=device, dtype=torch.long)
@@ -253,6 +262,8 @@ def encode_batch(
         pos += model.N_V
 
         x[:, pos : pos + model.N_A] = a_in[:, t]
+        if skip_seq is not None:
+            skip_seq[:, pos : pos + model.N_A] = a_skip[:, t].to(out_dtype)
         mod_type[:, pos : pos + model.N_A] = CH_AUDIO
         slot_ids[:, pos : pos + model.N_A] = torch.arange(model.N_V, model.N_SENSORY, device=device)
         tick_ids[:, pos : pos + model.N_A] = t
@@ -295,6 +306,8 @@ def encode_batch(
     aud_layers: Dict[int, np.ndarray] = {}
     bot_layers: Dict[int, np.ndarray] = {}
     last_h = hidden_states[-1]
+    if skip_seq is not None:
+        last_h = last_h + skip_seq
     for layer in layers:
         hs = hidden_states[layer + 1]
         aud_layers[layer] = hs[:, aud_idxs].float().mean(dim=1).cpu().numpy()
@@ -446,6 +459,11 @@ def main():
         vision_pool_mode=mcfg["vision_pool_mode"],
         modality_decoupled_norm=mcfg["modality_decoupled_norm"],
         modality_lora_rank=mcfg["modality_lora_rank"],
+        audio_num_layers=mcfg.get("audio_num_layers", 1),
+        audio_ml_target_mode=mcfg.get("audio_ml_target_mode", "l12"),
+        audio_ml_sample_layers=mcfg.get("audio_ml_sample_layers", 3),
+        audio_ml_recon_weight=mcfg.get("audio_ml_recon_weight", 0.0),
+        audio_ml_residual_skip=mcfg.get("audio_ml_residual_skip", False),
     ).to(device)
     load_info = load_checkpoint_state_safe(model, ck.get("state", ck), ckpt_resampler_version=resampler_version)
     missing = list(load_info.get("missing_required_keys", []))

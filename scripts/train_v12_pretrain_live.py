@@ -17,6 +17,7 @@ and logs everything natively to W&B (project="mimir").
 from __future__ import annotations
 
 import argparse
+import functools
 import io
 import json
 import math
@@ -852,16 +853,20 @@ def _cache_clip_to_sample(clip: dict) -> dict:
     af = clip.get("a_feats")
     if af is not None and (not torch.is_tensor(af) or af.numel() == 0):
         af = None
+    aml = clip.get("a_ml13_12hz")
+    if aml is not None and (not torch.is_tensor(aml) or aml.numel() == 0):
+        aml = None
     tick_text = clip.get("tick_text") or []
     T = int(clip.get("num_ticks", len(tick_text)) or 1)
     if len(tick_text) < T:
         tick_text = list(tick_text) + [[] for _ in range(T - len(tick_text))]
     has_vision = bool(clip.get("has_vision", vp is not None))
-    has_audio = bool(clip.get("has_audio", af is not None)) and af is not None
-    drop_a = bool(clip.get("drop_a", not has_audio)) or (af is None)
+    has_audio = bool(clip.get("has_audio", (af is not None) or (aml is not None))) and ((af is not None) or (aml is not None))
+    drop_a = bool(clip.get("drop_a", not has_audio)) or ((af is None) and (aml is None))
     return {
         "v_patches": vp,
         "a_feats": af,
+        "a_ml13": aml,
         "num_ticks": T,
         "tick_text": tick_text,
         "is_rt": has_vision,
@@ -1266,7 +1271,7 @@ class CacheValDataset(Dataset):
         return _cache_clip_to_sample(clip)
 
 
-def collate_cache(batch: List[dict]) -> dict:
+def collate_cache(batch: List[dict], audio_num_layers: int = 1, n_a: int = 6) -> dict:
     max_t = max(b["num_ticks"] for b in batch)
     max_wav = max_t * 24
     a_feats = torch.zeros(len(batch), max_wav, 768, dtype=torch.float16)
@@ -1279,7 +1284,7 @@ def collate_cache(batch: List[dict]) -> dict:
     for b in batch:
         vp = b.get("v_patches")
         v_patches_list.append(vp.to(torch.float16) if (vp is not None and vp.numel() > 0) else None)
-    return {
+    out = {
         "v_patches_list": v_patches_list,
         "a_feats": a_feats,
         "ticks_per_clip": [b["num_ticks"] for b in batch],
@@ -1288,6 +1293,24 @@ def collate_cache(batch: List[dict]) -> dict:
         "drop_a": torch.tensor([bool(b.get("drop_a", False)) for b in batch], dtype=torch.bool),
         "pure_text_mask": [bool(b.get("pure_text", False)) for b in batch],
     }
+    if int(audio_num_layers) > 1:
+        L = int(audio_num_layers)
+        n_a = max(1, int(n_a))
+        max_frames = max_t * n_a
+        a_ml13 = torch.zeros(len(batch), max_frames, L, 768, dtype=torch.float16)
+        for i, b in enumerate(batch):
+            aml = b.get("a_ml13")
+            if aml is None or (not torch.is_tensor(aml)) or aml.numel() == 0:
+                continue
+            aml = aml.to(torch.float16)
+            if aml.ndim == 2 and aml.shape[1] == L * 768:
+                aml = aml.reshape(aml.shape[0], L, 768)
+            if aml.ndim != 3 or aml.shape[1] != L or aml.shape[2] != 768:
+                continue
+            n = min(int(aml.shape[0]), max_frames)
+            a_ml13[i, :n] = aml[:n]
+        out["a_ml13"] = a_ml13
+    return out
 
 
 @torch.inference_mode()
@@ -1296,17 +1319,18 @@ def eval_heldout_realtalk(model: MimirV12Live, loader: DataLoader, eot_id: int, 
     results = {}
     for name, drop_v, drop_a in [("full_VA", False, False), ("blind_A", True, False), ("deaf_V", False, True), ("text_only", True, True)]:
         sum_lm = 0.0; sum_v = 0.0; sum_a = 0.0
-        sum_vc = 0.0; sum_ac = 0.0; nb = 0; nv = 0; na = 0
+        sum_vc = 0.0; sum_ac = 0.0; sum_ar = 0.0; nb = 0; nv = 0; na = 0; nar = 0
         for b in loader:
             B = len(b["ticks_per_clip"])
             dv = torch.full((B,), drop_v, dtype=torch.bool, device=device)
             da = torch.full((B,), drop_a, dtype=torch.bool, device=device)
-            with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+            with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=(device.type == "cuda")):
                 if "v_patches_list" in b:
                     out = model.forward_batch(
                         None, None, b["ticks_per_clip"], b["tick_text_ids"], eot_id,
                         drop_v_mask=dv, drop_a_mask=da, max_seq_len=max_seq_len,
                         v_patches_list=b["v_patches_list"], a_feats=b["a_feats"].to(device),
+                        a_ml13=b.get("a_ml13").to(device) if b.get("a_ml13") is not None else None,
                         v_cut_cos_thresh=v_cut_cos_thresh, v_flow_huber_beta=v_flow_huber_beta,
                         pure_text_mask=b.get("pure_text_mask"),
                     )
@@ -1319,11 +1343,14 @@ def eval_heldout_realtalk(model: MimirV12Live, loader: DataLoader, eot_id: int, 
             if bool(out["has_a"].item()):
                 sum_a += float(out["l_a"].item()); na += 1
                 sum_ac += float(out.get("l_a_copy", torch.zeros((), device=device)).item())
+                if "l_a_recon" in out:
+                    sum_ar += float(out["l_a_recon"].item()); nar += 1
         avg_lm = sum_lm / max(1, nb)
         avg_v = sum_v / max(1, nv) if nv else 0.0
         avg_a = sum_a / max(1, na) if na else 0.0
         avg_vc = sum_vc / max(1, nv) if nv else 0.0
         avg_ac = sum_ac / max(1, na) if na else 0.0
+        avg_ar = sum_ar / max(1, nar) if nar else 0.0
         v_skill = (1.0 - avg_v / max(avg_vc, 1e-8)) if (nv and avg_vc > 0.0) else 0.0
         a_skill = (1.0 - avg_a / max(avg_ac, 1e-8)) if (na and avg_ac > 0.0) else 0.0
         results[name] = {
@@ -1331,6 +1358,7 @@ def eval_heldout_realtalk(model: MimirV12Live, loader: DataLoader, eot_id: int, 
             "lm_loss": round(avg_lm, 4),
             "v_flow": round(avg_v, 4),
             "a_flow": round(avg_a, 4),
+            "a_recon": round(avg_ar, 4),
             "v_skill": round(float(v_skill), 4),
             "a_skill": round(float(a_skill), 4),
         }
@@ -1424,6 +1452,13 @@ def main():
     ap.add_argument("--text-jsonl", "--text-path", dest="text_jsonl", default=None, help="Path to text .jsonl, .parquet file, or directory of parquet/jsonl (e.g. smol-smoltalk data dir)")
     ap.add_argument("--modality-decoupled-norm", action="store_true", default=False, help="Per-modality input LayerNorm pathways (V/A/W separate; default OFF)")
     ap.add_argument("--modality-lora-rank", type=int, default=0, help="Lightweight per-modality input LoRA rank (0=off)")
+    ap.add_argument("--audio-num-layers", type=int, default=1, help="WavLM hidden-state layers: 1=legacy L12; 13=all L0..L12 (SALMONN-2 MLF)")
+    ap.add_argument("--audio-ml-target-mode", choices=["l12", "all"], default="l12", help="Audio delta-flow target: l12 (legacy) or all layers via layer-conditioned flow head")
+    ap.add_argument("--audio-ml-sample-layers", type=int, default=3, help="Layers sampled per step for --audio-ml-target-mode all (default 3)")
+    ap.add_argument("--audio-ml-recon-weight", type=float, default=0.0, help="Weight for current-tick 13-layer WavLM reconstruction MSE (0=off)")
+    ap.add_argument("--audio-ml-residual-skip", action="store_true", default=False, help="Learned residual skip wire around LLM for audio tokens")
+    ap.add_argument("--log-every", type=int, default=25, help="Log train running averages every N steps (default 25)")
+    ap.add_argument("--save-every", type=int, default=0, help="Also save checkpoint every N steps (0=save only on --eval-every / final step)")
     args = ap.parse_args()
     if args.v_query_div_weight is None:
         args.v_query_div_weight = 0.02 if args.vision_resampler == "v2" else 0.0
@@ -1450,6 +1485,22 @@ def main():
             raise FileNotFoundError(f"--text-jsonl path does not exist: {args.text_jsonl}")
     if args.modality_lora_rank < 0:
         raise ValueError("--modality-lora-rank must be >= 0")
+    if args.audio_num_layers < 1:
+        raise ValueError("--audio-num-layers must be >= 1")
+    if args.audio_ml_target_mode == "all" and args.audio_num_layers < 2:
+        raise ValueError("--audio-ml-target-mode all requires --audio-num-layers >= 2")
+    if args.audio_ml_sample_layers < 1:
+        raise ValueError("--audio-ml-sample-layers must be >= 1")
+    if args.audio_ml_recon_weight < 0.0:
+        raise ValueError("--audio-ml-recon-weight must be >= 0")
+    if args.audio_ml_residual_skip and args.audio_num_layers < 2:
+        raise ValueError("--audio-ml-residual-skip requires --audio-num-layers >= 2")
+    if args.log_every < 1:
+        raise ValueError("--log-every must be >= 1")
+    if args.save_every < 0:
+        raise ValueError("--save-every must be >= 0")
+    if args.eval_every < 1:
+        raise ValueError("--eval-every must be >= 1")
     try:
         flow_horizons_list = sorted(set(int(x.strip()) for x in args.flow_horizons.split(",") if x.strip()))
     except Exception as e:
@@ -1472,6 +1523,11 @@ def main():
 
     cache_mode = bool(args.cache_dir)
     cache_root = Path(args.cache_dir) if cache_mode else None
+    effective_audio_hz = args.audio_target_hz if args.audio_target_hz > 0.0 else (12.0 if args.audio_num_layers > 1 else 24.0)
+    n_a_per_tick = max(1, int(round(effective_audio_hz * 0.5)))
+    cache_collate = functools.partial(
+        collate_cache, audio_num_layers=args.audio_num_layers, n_a=n_a_per_tick
+    )
     train_ds = None
     val_ds = None
     train_loader = None
@@ -1501,7 +1557,7 @@ def main():
             train_ds = MixedTextDataset(train_ds, text_ds, args.text_mix_ratio)
             if is_main:
                 print(f"[MIMIR v12 LIVE] text retention ON: ratio={args.text_mix_ratio:.2f} source={args.text_jsonl}", flush=True)
-        train_loader = DataLoader(train_ds, batch_size=args.micro_bs, shuffle=True, num_workers=args.num_workers, pin_memory=True, collate_fn=collate_cache, persistent_workers=(args.num_workers > 0), prefetch_factor=(4 if args.num_workers > 0 else None))
+        train_loader = DataLoader(train_ds, batch_size=args.micro_bs, shuffle=True, num_workers=args.num_workers, pin_memory=True, collate_fn=cache_collate, persistent_workers=(args.num_workers > 0), prefetch_factor=(4 if args.num_workers > 0 else None))
     else:
         # Build strict zero-leakage train/eval datasets
         rt_train = build_realtalk_index(Path(args.realtalk_dir), heldout_only=False)
@@ -1552,7 +1608,14 @@ def main():
         pair_swap_weight=args.pair_swap_weight,
         delta_flow_target=args.delta_flow_target,
         flow_horizons=args.flow_horizons,
+        audio_num_layers=args.audio_num_layers,
+        audio_ml_target_mode=args.audio_ml_target_mode,
+        audio_ml_sample_layers=args.audio_ml_sample_layers,
+        audio_ml_recon_weight=args.audio_ml_recon_weight,
+        audio_ml_residual_skip=args.audio_ml_residual_skip,
     ).to(device)
+    if device.type == "cpu":
+        model.float()
     if world_size > 1:
         for p in model.parameters():
             if p.requires_grad:
@@ -1626,6 +1689,8 @@ def main():
     win_a_h = deque(maxlen=25)
     win_inf = deque(maxlen=25)
     win_pair = deque(maxlen=25)
+    win_ar = deque(maxlen=25)
+    last_ev = None
 
     for step in range(start_step + 1, args.steps + 1):
         model.train()
@@ -1662,8 +1727,8 @@ def main():
         opt.param_groups[1]["lr"] = lr_adapter
 
         opt.zero_grad(set_to_none=True)
-        acc = {"lm": 0.0, "v": 0.0, "a": 0.0, "a_h": 0.0, "v_cut": 0.0, "v_div": 0.0, "inf": 0.0, "pair": 0.0}
-        n_lm = 0; n_v = 0; n_a = 0; n_a_h = 0; n_v_cut = 0
+        acc = {"lm": 0.0, "v": 0.0, "a": 0.0, "a_h": 0.0, "a_recon": 0.0, "v_cut": 0.0, "v_div": 0.0, "inf": 0.0, "pair": 0.0}
+        n_lm = 0; n_v = 0; n_a = 0; n_a_h = 0; n_a_recon = 0; n_v_cut = 0
         n_drop_a = 0; n_drop_v = 0; n_samples = 0
         for _ in range(args.grad_accum):
             try:
@@ -1682,13 +1747,14 @@ def main():
             n_drop_v += int(drop_v.sum().item())
             n_samples += B
 
-            with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+            with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=(device.type == "cuda")):
                 if cache_mode:
                     out = model.forward_batch(
                         None, None, b["ticks_per_clip"], b["tick_text_ids"], eot_id,
                         drop_v_mask=drop_v, drop_a_mask=drop_a, max_seq_len=args.max_seq_len,
                         v_patches_list=b["v_patches_list"],
                         a_feats=b["a_feats"].to(device, non_blocking=True),
+                        a_ml13=b.get("a_ml13").to(device, non_blocking=True) if b.get("a_ml13") is not None else None,
                         v_cut_cos_thresh=args.v_cut_cos_thresh,
                         v_flow_huber_beta=args.v_flow_huber_beta,
                         v_query_div_weight=args.v_query_div_weight,
@@ -1710,6 +1776,8 @@ def main():
                 if args.a_flow_horizon_ticks > 0:
                     a_flow_total = a_flow_total + out["l_a_horizon"]
                 loss = 1.0 * out["l_lm"] + 0.5 * out["l_v"] + 0.5 * args.a_flow_weight * a_flow_total + args.v_query_div_weight * out["l_v_div"]
+                if args.audio_ml_recon_weight > 0.0:
+                    loss = loss + args.audio_ml_recon_weight * out["l_a_recon"]
                 if args.cross_modal_infonce_weight > 0.0:
                     loss = loss + args.cross_modal_infonce_weight * out["l_infonce"]
                 if args.pair_swap_weight > 0.0:
@@ -1725,6 +1793,8 @@ def main():
                 acc["a"] += float(out["l_a"].item()); n_a += 1
             if args.a_flow_horizon_ticks > 0 and bool(out["has_a_horizon"].item()):
                 acc["a_h"] += float(out["l_a_horizon"].item()); n_a_h += 1
+            if args.audio_ml_recon_weight > 0.0 and bool(out["has_a"].item()):
+                acc["a_recon"] += float(out["l_a_recon"].item()); n_a_recon += 1
             acc["v_cut"] += float(out["v_cut_frac"].item()) if torch.is_tensor(out["v_cut_frac"]) else float(out["v_cut_frac"]); n_v_cut += 1
             if "l_v_div" in out:
                 acc["v_div"] += float(out["l_v_div"].item())
@@ -1751,18 +1821,21 @@ def main():
             win_a.append(acc["a"] / n_a)
         if n_a_h:
             win_a_h.append(acc["a_h"] / n_a_h)
+        if n_a_recon:
+            win_ar.append(acc["a_recon"] / n_a_recon)
         win_v_cut.append(acc["v_cut"] / max(1, n_v_cut))
         win_v_div.append(acc["v_div"] / max(1, n_lm))
         win_drop_a.append(n_drop_a / max(1, n_samples))
         win_drop_v.append(n_drop_v / max(1, n_samples))
         win_inf.append(acc["inf"] / max(1, n_lm))
         win_pair.append(acc["pair"] / max(1, n_lm))
-        if is_main and step % 25 == 0:
+        if is_main and args.log_every > 0 and step % args.log_every == 0:
             el = time.time() - t0
             log_lm = sum(win_lm) / max(1, len(win_lm))
             log_v = sum(win_v) / max(1, len(win_v))
             log_a = sum(win_a) / max(1, len(win_a))
             log_a_h = sum(win_a_h) / max(1, len(win_a_h)) if win_a_h else 0.0
+            log_a_recon = sum(win_ar) / max(1, len(win_ar)) if win_ar else 0.0
             log_v_cut = sum(win_v_cut) / max(1, len(win_v_cut))
             log_v_div = sum(win_v_div) / max(1, len(win_v_div))
             log_drop_a = sum(win_drop_a) / max(1, len(win_drop_a))
@@ -1770,80 +1843,94 @@ def main():
             log_inf = sum(win_inf) / max(1, len(win_inf))
             log_pair = sum(win_pair) / max(1, len(win_pair))
             horizon_s = f" | a_flow_h={log_a_h:.4f}" if args.a_flow_horizon_ticks > 0 else ""
+            recon_s = f" | a_recon={log_a_recon:.4f}" if args.audio_ml_recon_weight > 0.0 else ""
             aux_s = ""
             if args.cross_modal_infonce_weight > 0.0:
                 aux_s += f" | infonce={log_inf:.4f}"
             if args.pair_swap_weight > 0.0:
                 aux_s += f" | pair_swap={log_pair:.4f}"
-            print(f"[v12] step={step:4d}/{args.steps} | lm={log_lm:.4f} | v_flow={log_v:.4f} | a_flow={log_a:.4f}{horizon_s} | v_cut={log_v_cut:.4f} | v_div={log_v_div:.4f}{aux_s} | drop_a={log_drop_a:.3f} | drop_v={log_drop_v:.3f} | lr_bb={lr_bb:.2e} | lr_adapter={lr_adapter:.2e} | bb={bb_status} | {el:.1f}s ({el/max(1, step - steps_at_start):.2f}s/st)", flush=True)
+            print(f"[v12] step={step:4d}/{args.steps} | lm={log_lm:.4f} | v_flow={log_v:.4f} | a_flow={log_a:.4f}{horizon_s}{recon_s} | v_cut={log_v_cut:.4f} | v_div={log_v_div:.4f}{aux_s} | drop_a={log_drop_a:.3f} | drop_v={log_drop_v:.3f} | lr_bb={lr_bb:.2e} | lr_adapter={lr_adapter:.2e} | bb={bb_status} | {el:.1f}s ({el/max(1, step - steps_at_start):.2f}s/st)", flush=True)
             if wb is not None:
                 log_obj = {"train/lm_loss": log_lm, "train/v_flow": log_v, "train/a_flow": log_a, "train/v_cut_frac": log_v_cut, "train/v_query_div": log_v_div, "train/drop_audio_frac": log_drop_a, "train/drop_vision_frac": log_drop_v, "train/lr": lr_adapter, "train/lr_bb": lr_bb, "train/lr_adapter": lr_adapter}
                 if args.a_flow_horizon_ticks > 0:
                     log_obj["train/a_flow_horizon"] = log_a_h
+                if args.audio_ml_recon_weight > 0.0:
+                    log_obj["train/a_recon"] = log_a_recon
                 if args.cross_modal_infonce_weight > 0.0:
                     log_obj["train/infonce"] = log_inf
                 if args.pair_swap_weight > 0.0:
                     log_obj["train/pair_swap"] = log_pair
                 wb.log(log_obj, step=step)
 
-        if (step % args.eval_every == 0 or step == args.steps):
-            ev = None
-            if is_main:
-                if cache_mode:
-                    val_root = cache_root / "realtalk_val"
-                    vds = CacheValDataset(val_root, num_ticks=args.num_ticks)
-                    if len(vds) > 0:
-                        vloader = DataLoader(vds, batch_size=args.micro_bs, shuffle=False, num_workers=0, pin_memory=True, collate_fn=collate_cache)
-                        ev = eval_heldout_realtalk(model, vloader, eot_id, device, args.max_seq_len, v_cut_cos_thresh=args.v_cut_cos_thresh, v_flow_huber_beta=args.v_flow_huber_beta)
-                    else:
-                        print(f"[v12 VAL step={step}] WARNING: no realtalk_val shards in {val_root} yet; skipping validation", flush=True)
-                elif val_ds is not None and len(val_ds) > 0:
-                    ev = eval_heldout_realtalk(model, val_loader, eot_id, device, args.max_seq_len, v_cut_cos_thresh=args.v_cut_cos_thresh, v_flow_huber_beta=args.v_flow_huber_beta)
-            if is_main and ev is not None:
-                print(f"\n[v12 VAL step={step}] Full={ev['full_VA']} | Blind={ev['blind_A']} | Deaf={ev['deaf_V']} | Text={ev['text_only']}\n", flush=True)
-                if wb is not None:
-                    wb.log({
-                        "val/realtalk_full_ppl": ev["full_VA"]["ppl"],
-                        "val/realtalk_blind_ppl": ev["blind_A"]["ppl"],
-                        "val/realtalk_deaf_ppl": ev["deaf_V"]["ppl"],
-                        "val/realtalk_text_ppl": ev["text_only"]["ppl"],
-                        "val/v_flow": ev["full_VA"]["v_flow"],
-                        "val/a_flow": ev["full_VA"]["a_flow"],
-                        "val/v_skill": ev["full_VA"]["v_skill"],
-                        "val/a_skill": ev["full_VA"]["a_skill"],
-                    }, step=step)
-                out_dir.mkdir(parents=True, exist_ok=True)
-                # Save trainable weights only (skip frozen DINOv2 + WavLM to keep ckpt compact ~800 MB!)
-                trainable_state = {k: v.cpu() for k, v in model.state_dict().items() if not k.startswith(("dino.", "wavlm."))}
-                ckpt_obj = {
-                    "step": step,
-                    "args": vars(args),
-                    "config": {
-                        "llm": args.llm,
-                        "vision_resampler": args.vision_resampler,
-                        "audio_target_hz": args.audio_target_hz,
-                        "vision_num_queries": args.vision_num_queries,
-                        "vision_pool_mode": args.vision_pool_mode,
-                        "delta_flow_target": args.delta_flow_target,
-                        "flow_horizons": args.flow_horizons,
-                        "modality_decoupled_norm": args.modality_decoupled_norm,
-                        "modality_lora_rank": args.modality_lora_rank,
-                        "cross_modal_infonce_weight": args.cross_modal_infonce_weight,
-                        "pair_swap_weight": args.pair_swap_weight,
-                        "audio_tokens_per_tick": model.N_A,
-                        "vision_tokens_per_tick": model.N_V,
-                        "sensory_tokens_per_tick": model.N_SENSORY,
-                    },
-                    "val": ev,
-                    "resampler_version": args.vision_resampler,
-                    "state": trainable_state,
+        do_eval = (step % args.eval_every == 0 or step == args.steps)
+        do_save = do_eval or (args.save_every > 0 and step % args.save_every == 0)
+        ev = None
+        if do_eval and is_main:
+            if cache_mode:
+                val_root = cache_root / "realtalk_val"
+                vds = CacheValDataset(val_root, num_ticks=args.num_ticks)
+                if len(vds) > 0:
+                    vloader = DataLoader(vds, batch_size=args.micro_bs, shuffle=False, num_workers=0, pin_memory=True, collate_fn=cache_collate)
+                    ev = eval_heldout_realtalk(model, vloader, eot_id, device, args.max_seq_len, v_cut_cos_thresh=args.v_cut_cos_thresh, v_flow_huber_beta=args.v_flow_huber_beta)
+                else:
+                    print(f"[v12 VAL step={step}] WARNING: no realtalk_val shards in {val_root} yet; skipping validation", flush=True)
+            elif val_ds is not None and len(val_ds) > 0:
+                ev = eval_heldout_realtalk(model, val_loader, eot_id, device, args.max_seq_len, v_cut_cos_thresh=args.v_cut_cos_thresh, v_flow_huber_beta=args.v_flow_huber_beta)
+        if is_main and ev is not None:
+            last_ev = ev
+            print(f"\n[v12 VAL step={step}] Full={ev['full_VA']} | Blind={ev['blind_A']} | Deaf={ev['deaf_V']} | Text={ev['text_only']}\n", flush=True)
+            if wb is not None:
+                val_log = {
+                    "val/realtalk_full_ppl": ev["full_VA"]["ppl"],
+                    "val/realtalk_blind_ppl": ev["blind_A"]["ppl"],
+                    "val/realtalk_deaf_ppl": ev["deaf_V"]["ppl"],
+                    "val/realtalk_text_ppl": ev["text_only"]["ppl"],
+                    "val/v_flow": ev["full_VA"]["v_flow"],
+                    "val/a_flow": ev["full_VA"]["a_flow"],
+                    "val/v_skill": ev["full_VA"]["v_skill"],
+                    "val/a_skill": ev["full_VA"]["a_skill"],
                 }
-                torch.save(ckpt_obj, out_dir / f"step_{step:05d}.pt")
-                if ev["full_VA"]["ppl"] < best_val_ppl:
-                    best_val_ppl = ev["full_VA"]["ppl"]
-                    torch.save(ckpt_obj, out_dir / "best.pt")
-            if world_size > 1:
-                dist.barrier()
+                if "a_recon" in ev["full_VA"]:
+                    val_log["val/a_recon"] = ev["full_VA"]["a_recon"]
+                wb.log(val_log, step=step)
+        if is_main and do_save:
+            out_dir.mkdir(parents=True, exist_ok=True)
+            # Save trainable weights only (skip frozen DINOv2 + WavLM to keep ckpt compact ~800 MB!)
+            trainable_state = {k: v.cpu() for k, v in model.state_dict().items() if not k.startswith(("dino.", "wavlm."))}
+            ckpt_obj = {
+                "step": step,
+                "args": vars(args),
+                "config": {
+                    "llm": args.llm,
+                    "vision_resampler": args.vision_resampler,
+                    "audio_target_hz": args.audio_target_hz,
+                    "vision_num_queries": args.vision_num_queries,
+                    "vision_pool_mode": args.vision_pool_mode,
+                    "delta_flow_target": args.delta_flow_target,
+                    "flow_horizons": args.flow_horizons,
+                    "modality_decoupled_norm": args.modality_decoupled_norm,
+                    "modality_lora_rank": args.modality_lora_rank,
+                    "cross_modal_infonce_weight": args.cross_modal_infonce_weight,
+                    "pair_swap_weight": args.pair_swap_weight,
+                    "audio_num_layers": args.audio_num_layers,
+                    "audio_ml_target_mode": args.audio_ml_target_mode,
+                    "audio_ml_sample_layers": args.audio_ml_sample_layers,
+                    "audio_ml_recon_weight": args.audio_ml_recon_weight,
+                    "audio_ml_residual_skip": args.audio_ml_residual_skip,
+                    "audio_tokens_per_tick": model.N_A,
+                    "vision_tokens_per_tick": model.N_V,
+                    "sensory_tokens_per_tick": model.N_SENSORY,
+                },
+                "val": ev if ev is not None else last_ev,
+                "resampler_version": args.vision_resampler,
+                "state": trainable_state,
+            }
+            torch.save(ckpt_obj, out_dir / f"step_{step:05d}.pt")
+            if ev is not None and ev["full_VA"]["ppl"] < best_val_ppl:
+                best_val_ppl = ev["full_VA"]["ppl"]
+                torch.save(ckpt_obj, out_dir / "best.pt")
+        if world_size > 1 and (do_eval or do_save):
+            dist.barrier()
 
     if is_main and wb is not None:
         wb.finish()

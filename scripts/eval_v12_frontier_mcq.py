@@ -621,7 +621,7 @@ def _pad_or_trim_audio(arr: np.ndarray, T: int) -> np.ndarray:
 def encode_media_tokens(model: MimirV12Live, media: dict, device: torch.device, precision: str) -> dict:
     T = int(media["T"])
     D = model.d_model
-    out = {"T": T, "v_tokens": None, "a_tokens": None, "has_vision": bool(media.get("has_vision")), "has_audio": bool(media.get("has_audio"))}
+    out = {"T": T, "v_tokens": None, "a_tokens": None, "a_skip": None, "has_vision": bool(media.get("has_vision")), "has_audio": bool(media.get("has_audio"))}
 
     if media.get("frames") is not None:
         frames = media["frames"].to(device)
@@ -637,14 +637,23 @@ def encode_media_tokens(model: MimirV12Live, media: dict, device: torch.device, 
     if media.get("wav") is not None:
         wav_np = media["wav"]
         wav_t = torch.from_numpy(wav_np).unsqueeze(0).to(device)
-        with _amp_ctx(device, precision):
-            if precision == "bf16":
-                h50 = model.wavlm(wav_t).last_hidden_state
-            else:
-                h50 = model.wavlm(wav_t).last_hidden_state.float()
-            h48 = F.interpolate(h50.float().transpose(1, 2), size=T * 24, mode="linear", align_corners=False).transpose(1, 2)
-            a_in = model.audio_tokens_from_h48(h48, T)[0]
-        out["a_tokens"] = a_in.float()
+        if int(getattr(model, "audio_num_layers", 1)) > 1:
+            with _amp_ctx(device, precision):
+                wout = model.wavlm(wav_t, output_hidden_states=True)
+            a_ml = model.audio_ml13_from_hidden_states(wout.hidden_states, T)
+            a_tok_b, a_skip_b = model.audio_tokens_from_ml13(a_ml, T)
+            out["a_tokens"] = a_tok_b[0].float()
+            if a_skip_b is not None:
+                out["a_skip"] = a_skip_b[0].float()
+        else:
+            with _amp_ctx(device, precision):
+                if precision == "bf16":
+                    h50 = model.wavlm(wav_t).last_hidden_state
+                else:
+                    h50 = model.wavlm(wav_t).last_hidden_state.float()
+                h48 = F.interpolate(h50.float().transpose(1, 2), size=T * 24, mode="linear", align_corners=False).transpose(1, 2)
+                a_in = model.audio_tokens_from_h48(h48, T)[0]
+            out["a_tokens"] = a_in.float()
     return out
 
 
@@ -711,8 +720,10 @@ def score_rows_batch(
     use_a = bool(allow_a and media_tokens and media_tokens.get("a_tokens") is not None)
     v_tokens = media_tokens["v_tokens"] if use_v else None
     a_tokens = media_tokens["a_tokens"] if use_a else None
+    a_skip = media_tokens.get("a_skip") if use_a else None
     if T_media == 0:
         use_v = use_a = False
+        a_skip = None
 
     # Compute per-row sequence lengths.
     seq_lens = []
@@ -732,6 +743,7 @@ def score_rows_batch(
     valid_tok = torch.zeros(B, S, device=device, dtype=torch.bool)
     tgt_w_ids = torch.full((B, S), -100, device=device, dtype=torch.long)
     score_mask = torch.zeros(B, S, device=device, dtype=torch.bool)
+    skip_seq = torch.zeros(B, S, D, device=device, dtype=out_dtype) if a_skip is not None else None
 
     m_vis = model.mask_tokens[CH_VISION].to(out_dtype)
     m_aud = model.mask_tokens[CH_AUDIO].to(out_dtype)
@@ -758,6 +770,8 @@ def score_rows_batch(
             # Audio slots
             if t < T_media and use_a:
                 x[bi, pos : pos + N_A] = a_tokens[t].to(device=device, dtype=out_dtype)
+                if skip_seq is not None and t < a_skip.shape[0]:
+                    skip_seq[bi, pos : pos + N_A] = a_skip[t].to(device=device, dtype=out_dtype)
             else:
                 x[bi, pos : pos + N_A] = m_aud
             mod_type[bi, pos : pos + N_A] = CH_AUDIO
@@ -815,6 +829,8 @@ def score_rows_batch(
             use_cache=False,
             return_dict=True,
         ).last_hidden_state
+        if skip_seq is not None:
+            h = h + skip_seq
 
     out_scores: List[Tuple[float, float, int]] = []
     for bi in range(B):
@@ -1083,6 +1099,11 @@ def main() -> None:
         vision_pool_mode=mcfg["vision_pool_mode"],
         modality_decoupled_norm=mcfg["modality_decoupled_norm"],
         modality_lora_rank=mcfg["modality_lora_rank"],
+        audio_num_layers=mcfg.get("audio_num_layers", 1),
+        audio_ml_target_mode=mcfg.get("audio_ml_target_mode", "l12"),
+        audio_ml_sample_layers=mcfg.get("audio_ml_sample_layers", 3),
+        audio_ml_recon_weight=mcfg.get("audio_ml_recon_weight", 0.0),
+        audio_ml_residual_skip=mcfg.get("audio_ml_residual_skip", False),
     ).to(device)
     state = ck.get("state", ck)
     load_info = load_checkpoint_state_safe(model, state, ckpt_resampler_version=resampler_version)

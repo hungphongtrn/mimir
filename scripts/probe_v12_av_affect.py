@@ -632,6 +632,11 @@ def load_v12_model(ckpt_path: str, device: torch.device):
         vision_pool_mode=mcfg["vision_pool_mode"],
         modality_decoupled_norm=mcfg["modality_decoupled_norm"],
         modality_lora_rank=mcfg["modality_lora_rank"],
+        audio_num_layers=mcfg.get("audio_num_layers", 1),
+        audio_ml_target_mode=mcfg.get("audio_ml_target_mode", "l12"),
+        audio_ml_sample_layers=mcfg.get("audio_ml_sample_layers", 3),
+        audio_ml_recon_weight=mcfg.get("audio_ml_recon_weight", 0.0),
+        audio_ml_residual_skip=mcfg.get("audio_ml_residual_skip", False),
     ).to(device)
     load_info = load_checkpoint_state_safe(
         model, ck.get("state", ck), ckpt_resampler_version=resampler_version
@@ -661,15 +666,23 @@ def pack_and_extract_hidden(
     drop_v: List[bool],
     drop_a: List[bool],
     max_seq_len: int = 768,
+    a_ml13: Optional[torch.Tensor] = None,
 ) -> Dict[str, np.ndarray]:
     """Exact replica of MimirV12Live.forward_batch packing + hidden-state pooling."""
     B = len(ticks_per_clip)
     D = model.d_model
     T_max = max(ticks_per_clip)
 
-    # 1. Audio front-end (WavLM h48 -> v13 target-Hz pooling/Conv1D -> N_A tokens/tick).
-    h48 = a_feats.to(device, non_blocking=True).float()
-    a_in_all = model.audio_tokens_from_h48(h48, T_max)
+    # 1. Audio front-end (single-layer h48 or all-13-layer MLF).
+    a_skip_flat = None
+    if int(getattr(model, "audio_num_layers", 1)) > 1:
+        raw_ml = a_ml13.to(device, non_blocking=True).float() if a_ml13 is not None else None
+        if raw_ml is None:
+            raise ValueError("multi-layer v14 model requires a_ml13 in pack_and_extract_hidden")
+        a_in_all, a_skip_flat = model.audio_tokens_from_ml13(raw_ml, T_max)
+    else:
+        h48 = a_feats.to(device, non_blocking=True).float()
+        a_in_all = model.audio_tokens_from_h48(h48, T_max)
 
     # 2. Vision front-end (frozen DINOv2 patches -> foveal resampler v1/v2).
     flat_patches = []
@@ -721,6 +734,10 @@ def pack_and_extract_hidden(
     m_vis = model.mask_tokens[CH_VISION].to(out_dtype)
     m_aud = model.mask_tokens[CH_AUDIO].to(out_dtype)
     bot_e = model.bot_token[0].to(out_dtype)
+    skip_seq = (
+        torch.zeros(B, S, D, device=device, dtype=out_dtype)
+        if a_skip_flat is not None else None
+    )
 
     bot_idxs: List[List[int]] = [[] for _ in range(B)]
     v_idxs: List[List[int]] = [[] for _ in range(B)]
@@ -747,9 +764,11 @@ def pack_and_extract_hidden(
             v_idxs[bi].extend(range(pos, pos + model.N_V))
             pos += model.N_V
 
-            # 12 Audio slots
+            # N_A Audio slots
             if has_a and t < n_sens_here and t < a_in_all.shape[1]:
                 x[bi, pos : pos + model.N_A] = a_in_all[bi, t]
+                if skip_seq is not None:
+                    skip_seq[bi, pos : pos + model.N_A] = a_skip_flat[bi, t].to(out_dtype)
             else:
                 x[bi, pos : pos + model.N_A] = m_aud
             mod_type[bi, pos : pos + model.N_A] = CH_AUDIO
@@ -797,6 +816,8 @@ def pack_and_extract_hidden(
         return_dict=True,
     )
     h = out.last_hidden_state.float()
+    if skip_seq is not None:
+        h = h + skip_seq.float()
 
     bot_mean = np.zeros((B, D), dtype=np.float32)
     bot_last = np.zeros((B, D), dtype=np.float32)
@@ -841,9 +862,15 @@ def encode_batch(
     raw_dino = patches_flat.view(B, T, 256, 768).mean(dim=(1, 2)).cpu().numpy()
     patches_clip = patches_flat.view(B, T, 256, 768)
 
-    # Frozen WavLM L12 raw mean-pool + h48 for Mimir audio front-end.
+    # Frozen WavLM raw mean-pool + single/multi-layer features for Mimir audio front-end.
     wav_t = torch.from_numpy(wavs.astype(np.float32)).to(device)
-    h50 = model.wavlm(wav_t).last_hidden_state.float()  # [B, T50, 768]
+    a_ml = None
+    if int(getattr(model, "audio_num_layers", 1)) > 1:
+        wout = model.wavlm(wav_t, output_hidden_states=True)
+        h50 = wout.hidden_states[-1].float()
+        a_ml = model.audio_ml13_from_hidden_states(wout.hidden_states, T)
+    else:
+        h50 = model.wavlm(wav_t).last_hidden_state.float()  # [B, T50, 768]
     T50 = h50.shape[1]
     raw_wavlm = np.zeros((B, 768), dtype=np.float32)
     for i in range(B):
@@ -860,15 +887,15 @@ def encode_batch(
 
     res_full = pack_and_extract_hidden(
         model, device, v_list, a_feats, tick_text_ids, ticks,
-        drop_v=[False] * n, drop_a=[False] * n, max_seq_len=max_seq_len,
+        drop_v=[False] * n, drop_a=[False] * n, max_seq_len=max_seq_len, a_ml13=a_ml,
     )
     res_blind = pack_and_extract_hidden(
         model, device, v_list, a_feats, tick_text_ids, ticks,
-        drop_v=[True] * n, drop_a=[False] * n, max_seq_len=max_seq_len,
+        drop_v=[True] * n, drop_a=[False] * n, max_seq_len=max_seq_len, a_ml13=a_ml,
     )
     res_deaf = pack_and_extract_hidden(
         model, device, v_list, a_feats, tick_text_ids, ticks,
-        drop_v=[False] * n, drop_a=[True] * n, max_seq_len=max_seq_len,
+        drop_v=[False] * n, drop_a=[True] * n, max_seq_len=max_seq_len, a_ml13=a_ml,
     )
 
     out: Dict[str, np.ndarray] = {"raw_dino": raw_dino, "raw_wavlm": raw_wavlm}

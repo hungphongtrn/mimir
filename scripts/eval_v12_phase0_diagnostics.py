@@ -186,6 +186,11 @@ def load_model_from_ckpt(ckpt_path: str, device: torch.device, precision: str = 
         flow_horizons=cfg["flow_horizons"],
         cross_modal_infonce_weight=cfg["cross_modal_infonce_weight"],
         pair_swap_weight=cfg["pair_swap_weight"],
+        audio_num_layers=cfg.get("audio_num_layers", 1),
+        audio_ml_target_mode=cfg.get("audio_ml_target_mode", "l12"),
+        audio_ml_sample_layers=cfg.get("audio_ml_sample_layers", 3),
+        audio_ml_recon_weight=cfg.get("audio_ml_recon_weight", 0.0),
+        audio_ml_residual_skip=cfg.get("audio_ml_residual_skip", False),
     ).to(device)
     load_info = load_checkpoint_state_safe(model, ck.get("state", ck), ckpt_resampler_version=cfg["vision_resampler"])
     if precision == "fp32":
@@ -269,15 +274,33 @@ def audit_forward(model: MimirV12Live, batch_clips: List[dict], device: torch.de
     S_max = max(ticks)
 
     # Audio
-    a_feats = torch.zeros(B, S_max * 24, 768, dtype=torch.float32, device=device)
-    for i, c in enumerate(batch_clips):
-        af = c.get("a_feats")
-        if af is not None and torch.is_tensor(af) and af.numel() > 0:
-            n = min(int(af.shape[0]), S_max * 24)
-            a_feats[i, :n] = af[:n].float().to(device)
-    h48 = a_feats
-    a_in_all = model.audio_tokens_from_h48(h48, S_max).float()
-    a_tgt_all = model.audio_target_from_h48(h48, S_max).float()  # [B,S,N_A,768]
+    skip_flat = None
+    if int(getattr(model, "audio_num_layers", 1)) > 1:
+        L = int(model.audio_num_layers)
+        raw_ml = torch.zeros(B, S_max * model.N_A, L, 768, dtype=torch.float32, device=device)
+        for i, c in enumerate(batch_clips):
+            aml = c.get("a_ml13_12hz")
+            if aml is not None and torch.is_tensor(aml) and aml.numel() > 0:
+                aml = aml.float()
+                if aml.ndim == 2 and aml.shape[1] == L * 768:
+                    aml = aml.reshape(aml.shape[0], L, 768)
+                n = min(int(aml.shape[0]), S_max * model.N_A)
+                if aml.ndim == 3 and aml.shape[1] == L and aml.shape[2] == 768:
+                    raw_ml[i, :n] = aml[:n].to(device)
+        a_in_all, skip_flat = model.audio_tokens_from_ml13(raw_ml, S_max)
+        a_in_all = a_in_all.float()
+        a_norm_ml = model.normalize_audio_ml13(raw_ml, S_max)
+        a_tgt_all = a_norm_ml[..., -1, :].float()  # [B,S,N_A,768] (L12 default)
+    else:
+        a_feats = torch.zeros(B, S_max * 24, 768, dtype=torch.float32, device=device)
+        for i, c in enumerate(batch_clips):
+            af = c.get("a_feats")
+            if af is not None and torch.is_tensor(af) and af.numel() > 0:
+                n = min(int(af.shape[0]), S_max * 24)
+                a_feats[i, :n] = af[:n].float().to(device)
+        h48 = a_feats
+        a_in_all = model.audio_tokens_from_h48(h48, S_max).float()
+        a_tgt_all = model.audio_target_from_h48(h48, S_max).float()  # [B,S,N_A,768]
     a_tgt_frames = a_tgt_all.reshape(B, S_max * model.N_A, 768)
 
     # Vision
@@ -323,6 +346,10 @@ def audit_forward(model: MimirV12Live, batch_clips: List[dict], device: torch.de
     m_vis = model.mask_tokens[CH_VISION].to(out_dtype)
     m_aud = model.mask_tokens[CH_AUDIO].to(out_dtype)
     bot_e = model.bot_token[0].to(out_dtype)
+    skip_seq = (
+        torch.zeros(B, S, D, device=device, dtype=out_dtype)
+        if skip_flat is not None else None
+    )
 
     v_pos: List[Dict[int, Tuple[int, int]]] = []
     a_pos: List[Dict[int, Tuple[int, int]]] = []
@@ -345,6 +372,8 @@ def audit_forward(model: MimirV12Live, batch_clips: List[dict], device: torch.de
             pos += model.N_V
             if t < a_in_all.shape[1]:
                 x[bi, pos:pos + model.N_A] = a_in_all[bi, t].to(out_dtype)
+                if skip_seq is not None:
+                    skip_seq[bi, pos:pos + model.N_A] = skip_flat[bi, t].to(out_dtype)
                 bi_a[t] = (pos, pos + model.N_A)
             else:
                 x[bi, pos:pos + model.N_A] = m_aud
@@ -394,6 +423,8 @@ def audit_forward(model: MimirV12Live, batch_clips: List[dict], device: torch.de
                 inputs_embeds=x, attention_mask=attn_mask_4d, position_ids=pos_ids,
                 use_cache=False, return_dict=True,
             ).last_hidden_state
+            if skip_seq is not None:
+                h = h + skip_seq
     finally:
         for hd in handles:
             hd.remove()
@@ -410,7 +441,7 @@ def audit_forward(model: MimirV12Live, batch_clips: List[dict], device: torch.de
     }
 
 
-def _accumulate_flow_pair(model, head, cond_chunks, target_chunks, baseline_chunks, stats, key):
+def _accumulate_flow_pair(model, head, cond_chunks, target_chunks, baseline_chunks, stats, key, normalize_delta: bool = False):
     """Accumulate flow matching MSE and copy-baseline MSE over token chunks."""
     if not cond_chunks:
         return
@@ -422,6 +453,10 @@ def _accumulate_flow_pair(model, head, cond_chunks, target_chunks, baseline_chun
     n = int(cond.shape[0])
     if n <= 0:
         return
+    if normalize_delta:
+        # Match training's per-token unit-RMS delta target normalization when active.
+        tgt = model.normalize_delta(tgt)
+        base = model.normalize_delta(base)
     l_model = float(model.flow_loss(head, cond, tgt, num_samples=2, huber_beta=0.0).item())
     l_copy = float(F.mse_loss(tgt.float(), base.float()).item())
     rec = stats.setdefault(key, {"model_sum": 0.0, "copy_sum": 0.0, "n": 0})
@@ -472,7 +507,7 @@ def run_persistence_audit(model: MimirV12Live, clips: List[dict], device: torch.
                     delta_chunks.append(delta)
                     delta_base.append(torch.zeros_like(delta))
                 _accumulate_flow_pair(model, model.vision_flow_head, cond_chunks, raw_chunks, raw_base, stats, f"v_h{hz}_raw")
-                _accumulate_flow_pair(model, model.vision_flow_head, cond_chunks, delta_chunks, delta_base, stats, f"v_h{hz}_delta")
+                _accumulate_flow_pair(model, model.vision_flow_head, cond_chunks, delta_chunks, delta_base, stats, f"v_h{hz}_delta", normalize_delta=bool(getattr(model, "delta_flow_target", False)))
             # ---- Audio horizons 1,2 ticks + 1-frame 41ms ----
             for hz in (1, 2):
                 cond_chunks, raw_chunks, raw_base, delta_chunks, delta_base = [], [], [], [], []
@@ -488,7 +523,7 @@ def run_persistence_audit(model: MimirV12Live, clips: List[dict], device: torch.
                     delta_chunks.append(delta)
                     delta_base.append(torch.zeros_like(delta))
                 _accumulate_flow_pair(model, model.audio_flow_head, cond_chunks, raw_chunks, raw_base, stats, f"a_h{hz}_raw")
-                _accumulate_flow_pair(model, model.audio_flow_head, cond_chunks, delta_chunks, delta_base, stats, f"a_h{hz}_delta")
+                _accumulate_flow_pair(model, model.audio_flow_head, cond_chunks, delta_chunks, delta_base, stats, f"a_h{hz}_delta", normalize_delta=bool(getattr(model, "delta_flow_target", False)) or (int(getattr(model, "audio_num_layers", 1)) > 1 and str(getattr(model, "audio_ml_target_mode", "l12")).lower() == "all"))
             # audio 1-frame (41ms) horizon
             cond_chunks, raw_chunks, raw_base, delta_chunks, delta_base = [], [], [], [], []
             n_a = model.N_A
@@ -507,7 +542,7 @@ def run_persistence_audit(model: MimirV12Live, clips: List[dict], device: torch.
                     delta_chunks.append(delta)
                     delta_base.append(torch.zeros_like(delta))
             _accumulate_flow_pair(model, model.audio_flow_head, cond_chunks, raw_chunks, raw_base, stats, "a_frame1_raw")
-            _accumulate_flow_pair(model, model.audio_flow_head, cond_chunks, delta_chunks, delta_base, stats, "a_frame1_delta")
+            _accumulate_flow_pair(model, model.audio_flow_head, cond_chunks, delta_chunks, delta_base, stats, "a_frame1_delta", normalize_delta=bool(getattr(model, "delta_flow_target", False)) or (int(getattr(model, "audio_num_layers", 1)) > 1 and str(getattr(model, "audio_ml_target_mode", "l12")).lower() == "all"))
 
             # ---- Pooled hidden states for in-clip retrieval ----
             if uT >= 2:
@@ -771,18 +806,27 @@ def encode_media_tokens(model: MimirV12Live, item: dict, device: torch.device, p
     else:
         v_tokens = None
     # Audio
+    a_skip = None
     if wav is not None and model.wavlm is not None:
         wav_t = torch.from_numpy(np.asarray(wav, dtype=np.float32)).unsqueeze(0).to(device)
-        with _amp_ctx(device, precision):
-            h50 = model.wavlm(wav_t).last_hidden_state.float()
-        h48 = F.interpolate(h50.transpose(1, 2), size=T * 24, mode="linear", align_corners=False).transpose(1, 2)
-        a_tokens = model.audio_tokens_from_h48(h48, T)[0].to(out_dtype)
+        if int(getattr(model, "audio_num_layers", 1)) > 1:
+            with _amp_ctx(device, precision):
+                wout = model.wavlm(wav_t, output_hidden_states=True)
+            a_ml = model.audio_ml13_from_hidden_states(wout.hidden_states, T)
+            a_tok_b, a_skip_b = model.audio_tokens_from_ml13(a_ml, T)
+            a_tokens = a_tok_b[0].to(out_dtype)
+            a_skip = a_skip_b[0].to(out_dtype) if a_skip_b is not None else None
+        else:
+            with _amp_ctx(device, precision):
+                h50 = model.wavlm(wav_t).last_hidden_state.float()
+            h48 = F.interpolate(h50.transpose(1, 2), size=T * 24, mode="linear", align_corners=False).transpose(1, 2)
+            a_tokens = model.audio_tokens_from_h48(h48, T)[0].to(out_dtype)
     elif wav is not None:
         gen = torch.Generator(device="cpu").manual_seed(4321 + T)
         a_tokens = torch.rand(T, model.N_A, model.d_model, generator=gen).to(device=device, dtype=out_dtype)
     else:
         a_tokens = None
-    return {"v_tokens": v_tokens, "a_tokens": a_tokens, "T": int(T)}, mode
+    return {"v_tokens": v_tokens, "a_tokens": a_tokens, "a_skip": a_skip, "T": int(T)}, mode
 
 
 def _resize_time_tokens(tok_tensor: Optional[torch.Tensor], T: int) -> Optional[torch.Tensor]:
@@ -800,7 +844,16 @@ def _shift_time_tokens(tok_tensor: Optional[torch.Tensor], delta_ticks: int, pad
     if tok_tensor is None:
         return None
     T = tok_tensor.shape[0]
-    out = pad_token.view(1, pad_token.shape[0]).expand(T, -1).clone()
+    tail = tuple(tok_tensor.shape[1:])
+    pad = pad_token
+    if tuple(pad.shape) != tail:
+        if pad.ndim == len(tail):
+            pad = pad.reshape(tail).expand(tail)
+        elif pad.ndim == 1 and len(tail) >= 1 and tail[-1] == pad.shape[0]:
+            pad = pad.reshape(*([1] * (len(tail) - 1)), -1).expand(tail)
+        else:
+            pad = pad.reshape(-1).expand(tail)
+    out = pad.unsqueeze(0).expand(T, *tail).clone()
     if delta_ticks > 0:
         keep = max(0, T - delta_ticks)
         if keep > 0:
@@ -873,6 +926,10 @@ def score_rows_logits(
         valid_tok = torch.zeros(B, S, device=device, dtype=torch.bool)
         tgt_w_ids = torch.full((B, S), -100, device=device, dtype=torch.long)
         score_mask = torch.zeros(B, S, device=device, dtype=torch.bool)
+        has_skip = any(
+            (r.get("media_tokens") or {}).get("a_skip") is not None for r in sub
+        )
+        skip_seq = torch.zeros(B, S, D, device=device, dtype=out_dtype) if has_skip else None
 
         for bi, r in enumerate(sub):
             prompt_chunks = r["prompt_chunks"]
@@ -883,6 +940,7 @@ def score_rows_logits(
             T_media = int(r.get("T_media", 0))
             v_tokens = media.get("v_tokens") if T_media > 0 else None
             a_tokens = media.get("a_tokens") if T_media > 0 else None
+            a_skip = media.get("a_skip") if T_media > 0 else None
             T_total = T_media + len(text_chunks)
             pos = 0
             for t in range(T_total):
@@ -897,6 +955,8 @@ def score_rows_logits(
                 pos += N_V
                 if t < T_media and a_tokens is not None:
                     x[bi, pos:pos + N_A] = a_tokens[t].to(device=device, dtype=out_dtype)
+                    if skip_seq is not None and a_skip is not None and t < a_skip.shape[0]:
+                        skip_seq[bi, pos:pos + N_A] = a_skip[t].to(device=device, dtype=out_dtype)
                 else:
                     x[bi, pos:pos + N_A] = m_aud
                 mod_type[bi, pos:pos + N_A] = CH_AUDIO
@@ -944,6 +1004,8 @@ def score_rows_logits(
                 use_cache=False,
                 return_dict=True,
             ).last_hidden_state
+            if skip_seq is not None:
+                h = h + skip_seq
 
         for bi in range(B):
             mask = score_mask[bi]
@@ -986,22 +1048,29 @@ def _build_condition_media(media: dict, condition: str, partner_media: Optional[
     T = int(media.get("T", 0))
     v = media.get("v_tokens")
     a = media.get("a_tokens")
+    askip = media.get("a_skip")
+    pskip = partner_media.get("a_skip") if partner_media else None
     if condition == "full":
-        return {"v_tokens": v, "a_tokens": a, "T": T}, T
+        return {"v_tokens": v, "a_tokens": a, "a_skip": askip, "T": T}, T
     if condition == "blind":
-        return {"v_tokens": None, "a_tokens": a, "T": T}, T
+        return {"v_tokens": None, "a_tokens": a, "a_skip": askip, "T": T}, T
     if condition == "deaf":
-        return {"v_tokens": v, "a_tokens": None, "T": T}, T
+        return {"v_tokens": v, "a_tokens": None, "a_skip": None, "T": T}, T
     if condition == "text_only":
-        return {"v_tokens": None, "a_tokens": None, "T": 0}, 0
+        return {"v_tokens": None, "a_tokens": None, "a_skip": None, "T": 0}, 0
     if condition == "pair_swapped":
         pa = partner_media.get("a_tokens") if partner_media else None
         pa = _resize_time_tokens(pa, T)
-        return {"v_tokens": v, "a_tokens": pa, "T": T}, T
+        ps = _resize_time_tokens(pskip, T) if pskip is not None else None
+        return {"v_tokens": v, "a_tokens": pa, "a_skip": ps, "T": T}, T
     if condition == "time_shifted":
         pad = model.mask_tokens[CH_AUDIO]
         shifted = _shift_time_tokens(a, 4, pad)  # +2.0s = 4 ticks @ 2Hz
-        return {"v_tokens": v, "a_tokens": shifted, "T": T}, T
+        sskip = None
+        if askip is not None:
+            zero_pad = torch.zeros(askip.shape[-1], device=askip.device, dtype=askip.dtype)
+            sskip = _shift_time_tokens(askip, 4, zero_pad)
+        return {"v_tokens": v, "a_tokens": shifted, "a_skip": sskip, "T": T}, T
     raise ValueError(condition)
 
 

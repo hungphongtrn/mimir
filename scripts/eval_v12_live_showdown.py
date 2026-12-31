@@ -69,6 +69,17 @@ def _live_wavlm_h48(model: MimirV12Live, wav_t: torch.Tensor, T: int) -> torch.T
     return F.interpolate(h50.float().transpose(1, 2), size=T * 24, mode="linear", align_corners=False).transpose(1, 2)
 
 
+def _live_audio_frontend(model: MimirV12Live, wav_t: torch.Tensor, T: int):
+    """Return (a_in [B,T,N_A,D], skip [B,T,N_A,D] or None) for v12 L12 or v14 all-13-layer."""
+    if int(getattr(model, "audio_num_layers", 1)) > 1:
+        out = model.wavlm(wav_t, output_hidden_states=True)
+        a_ml = model.audio_ml13_from_hidden_states(out.hidden_states, T)
+        a_in, skip = model.audio_tokens_from_ml13(a_ml, T)
+        return a_in, skip
+    h48 = _live_wavlm_h48(model, wav_t, T)
+    return model.audio_tokens_from_h48(h48, T), None
+
+
 def decode_wav_16k(aud) -> np.ndarray:
     if isinstance(aud, dict) and aud.get("array") is not None:
         arr = np.asarray(aud["array"], dtype=np.float32)
@@ -98,8 +109,7 @@ def encode_audio_only_hidden(model: MimirV12Live, wav: np.ndarray, device: torch
     wav_t = torch.from_numpy(w).unsqueeze(0).to(device)
 
     with _amp_ctx(device):
-        h48 = _live_wavlm_h48(model, wav_t, T)
-        a_in = model.audio_tokens_from_h48(h48, T)
+        a_in, a_skip = _live_audio_frontend(model, wav_t, T)
         D = model.d_model
         out_dtype = model.llm.get_input_embeddings().weight.dtype
         a_in = a_in.to(out_dtype)
@@ -108,6 +118,7 @@ def encode_audio_only_hidden(model: MimirV12Live, wav: np.ndarray, device: torch
 
         S = T * (model.N_SENSORY + 1)
         x = torch.zeros(1, S, D, device=device, dtype=out_dtype)
+        skip_seq = torch.zeros(1, S, D, device=device, dtype=out_dtype) if a_skip is not None else None
         mod_type = torch.zeros(1, S, device=device, dtype=torch.long)
         slot_ids = torch.zeros(1, S, device=device, dtype=torch.long)
         tick_ids = torch.zeros(1, S, device=device, dtype=torch.long)
@@ -122,6 +133,8 @@ def encode_audio_only_hidden(model: MimirV12Live, wav: np.ndarray, device: torch
             pos += model.N_V
 
             x[0, pos : pos + model.N_A] = a_in[0, t]
+            if skip_seq is not None:
+                skip_seq[0, pos : pos + model.N_A] = a_skip[0, t].to(out_dtype)
             mod_type[0, pos : pos + model.N_A] = CH_AUDIO
             slot_ids[0, pos : pos + model.N_A] = torch.arange(model.N_V, model.N_SENSORY, device=device)
             tick_ids[0, pos : pos + model.N_A] = t
@@ -145,6 +158,8 @@ def encode_audio_only_hidden(model: MimirV12Live, wav: np.ndarray, device: torch
         attn_mask_4d = torch.where(allowed, torch.zeros(1, device=device, dtype=out_dtype), torch.tensor(neg_inf, device=device, dtype=out_dtype))
         pos_ids = torch.arange(S, device=device, dtype=torch.long).unsqueeze(0)
         h = model.llm.model(inputs_embeds=x, attention_mask=attn_mask_4d, position_ids=pos_ids, use_cache=False, return_dict=True).last_hidden_state
+        if skip_seq is not None:
+            h = h + skip_seq
 
     bot_f = torch.cat([h[0, bot_idxs].float().mean(0), h[0, -1].float()], dim=-1).cpu().numpy()
     aud_f = h[0, aud_idxs].float().mean(0).cpu().numpy()
@@ -176,8 +191,7 @@ def encode_audio_only_hidden_batch(
     wav_t = torch.from_numpy(wav_np).to(device)
 
     with _amp_ctx(device):
-        h48 = _live_wavlm_h48(model, wav_t, T)
-        a_in = model.audio_tokens_from_h48(h48, T)
+        a_in, a_skip = _live_audio_frontend(model, wav_t, T)
         D = model.d_model
         out_dtype = model.llm.get_input_embeddings().weight.dtype
         a_in = a_in.to(out_dtype)
@@ -186,6 +200,7 @@ def encode_audio_only_hidden_batch(
 
         S = T * (model.N_SENSORY + 1)
         x = torch.zeros(B, S, D, device=device, dtype=out_dtype)
+        skip_seq = torch.zeros(B, S, D, device=device, dtype=out_dtype) if a_skip is not None else None
         mod_type = torch.zeros(B, S, device=device, dtype=torch.long)
         slot_ids = torch.zeros(B, S, device=device, dtype=torch.long)
         tick_ids = torch.zeros(B, S, device=device, dtype=torch.long)
@@ -200,6 +215,8 @@ def encode_audio_only_hidden_batch(
             pos += model.N_V
 
             x[:, pos : pos + model.N_A] = a_in[:, t]
+            if skip_seq is not None:
+                skip_seq[:, pos : pos + model.N_A] = a_skip[:, t].to(out_dtype)
             mod_type[:, pos : pos + model.N_A] = CH_AUDIO
             slot_ids[:, pos : pos + model.N_A] = torch.arange(model.N_V, model.N_SENSORY, device=device)
             tick_ids[:, pos : pos + model.N_A] = t
@@ -233,6 +250,8 @@ def encode_audio_only_hidden_batch(
             use_cache=False,
             return_dict=True,
         ).last_hidden_state
+        if skip_seq is not None:
+            h = h + skip_seq
 
     bot_all = torch.cat([h[:, bot_idxs].float().mean(1), h[:, -1].float()], dim=-1).cpu().numpy()
     aud_all = h[:, aud_idxs].float().mean(1).cpu().numpy()
@@ -390,12 +409,13 @@ def _prepare_ssd_rows(ds, tok, max_n: int = 0, n_tick_base: int = 29) -> List[di
 
 @torch.inference_mode()
 def _extract_ssd_audio(model: MimirV12Live, rows: List[dict], device: torch.device, batch_size: int, deaf: bool):
-    """Length-bucketed batched WavLM+Conv1D audio extraction per T_tot (None when deaf)."""
+    """Length-bucketed batched WavLM audio extraction per T_tot (None when deaf)."""
     if deaf:
-        return [None] * len(rows)
+        return [None] * len(rows), [None] * len(rows)
     Bsz = max(1, int(batch_size))
     out_dtype = model.llm.get_input_embeddings().weight.dtype
     out: List[Optional[torch.Tensor]] = [None] * len(rows)
+    out_skip: List[Optional[torch.Tensor]] = [None] * len(rows)
     groups: Dict[int, List[int]] = {}
     for ri, r in enumerate(rows):
         groups.setdefault(int(r["T_tot"]), []).append(ri)
@@ -411,12 +431,14 @@ def _extract_ssd_audio(model: MimirV12Live, rows: List[dict], device: torch.devi
                 wav_np[k, :m] = w[:m]
             wav_t = torch.from_numpy(wav_np).to(device)
             with _amp_ctx(device):
-                h48 = _live_wavlm_h48(model, wav_t, T_tot)
-                a_in = model.audio_tokens_from_h48(h48, T_tot)
+                a_in, a_skip = _live_audio_frontend(model, wav_t, T_tot)
             a_in = a_in.to(out_dtype)
+            if a_skip is not None:
+                a_skip = a_skip.to(out_dtype)
             for k, ri in enumerate(sub):
                 out[ri] = a_in[k]
-    return out
+                out_skip[ri] = a_skip[k] if a_skip is not None else None
+    return out, out_skip
 
 
 @torch.inference_mode()
@@ -428,6 +450,7 @@ def _score_ssd_candidates(
     device: torch.device,
     batch_size: int,
     deaf: bool,
+    a_skip_feats: Optional[List[Optional[torch.Tensor]]] = None,
 ) -> List[List[float]]:
     emb_layer = model.llm.get_input_embeddings()
     out_dtype = emb_layer.weight.dtype
@@ -449,6 +472,10 @@ def _score_ssd_candidates(
         B = len(group)
         S = max(g[0] for g in group)
         x = torch.zeros(B, S, model.d_model, device=device, dtype=out_dtype)
+        has_skip = (not deaf) and a_skip_feats is not None and any(
+            a_skip_feats[ri] is not None for _sl, ri, _ci in group
+        )
+        skip_seq = torch.zeros(B, S, model.d_model, device=device, dtype=out_dtype) if has_skip else None
         mod_type = torch.zeros(B, S, device=device, dtype=torch.long)
         slot_ids = torch.zeros(B, S, device=device, dtype=torch.long)
         tick_ids = torch.zeros(B, S, device=device, dtype=torch.long)
@@ -462,6 +489,7 @@ def _score_ssd_candidates(
             T_tot = int(r["T_tot"])
             t_start = int(r["t_start"])
             a_in = None if deaf else a_feats[ri]
+            a_sk = None if deaf or a_skip_feats is None else a_skip_feats[ri]
             pos = 0
             for t in range(T_tot):
                 x[bi, pos : pos + N_V] = m_vis
@@ -474,6 +502,8 @@ def _score_ssd_candidates(
                 # Match training (_sample_stress): padded prompt/target ticks carry silence audio
                 # embeddings from the zero-padded waveform, not the audio mask token.
                 x[bi, pos : pos + N_A] = m_aud if deaf else a_in[t]
+                if skip_seq is not None and a_sk is not None:
+                    skip_seq[bi, pos : pos + N_A] = a_sk[t].to(out_dtype)
                 mod_type[bi, pos : pos + N_A] = CH_AUDIO
                 slot_ids[bi, pos : pos + N_A] = torch.arange(N_V, N_SENSORY, device=device)
                 tick_ids[bi, pos : pos + N_A] = t
@@ -516,6 +546,8 @@ def _score_ssd_candidates(
                 use_cache=False,
                 return_dict=True,
             ).last_hidden_state
+            if skip_seq is not None:
+                h = h + skip_seq
             logits = model.decode_lm_logits(h[score_mask]).float()
             tok_nll = F.cross_entropy(logits, tgt_w_ids[score_mask], reduction="none")
 
@@ -562,8 +594,8 @@ def _eval_ssd_rows(
     model: MimirV12Live, rows: List[dict], eot_id: int, device: torch.device,
     deaf: bool, batch_size: int,
 ) -> dict:
-    a_feats = _extract_ssd_audio(model, rows, device, batch_size, deaf)
-    scores = _score_ssd_candidates(model, rows, a_feats, eot_id, device, batch_size, deaf)
+    a_feats, a_skips = _extract_ssd_audio(model, rows, device, batch_size, deaf)
+    scores = _score_ssd_candidates(model, rows, a_feats, eot_id, device, batch_size, deaf, a_skip_feats=a_skips)
     return _ssd_metrics(rows, scores)
 
 
@@ -623,6 +655,11 @@ def main():
         vision_pool_mode=mcfg["vision_pool_mode"],
         modality_decoupled_norm=mcfg["modality_decoupled_norm"],
         modality_lora_rank=mcfg["modality_lora_rank"],
+        audio_num_layers=mcfg.get("audio_num_layers", 1),
+        audio_ml_target_mode=mcfg.get("audio_ml_target_mode", "l12"),
+        audio_ml_sample_layers=mcfg.get("audio_ml_sample_layers", 3),
+        audio_ml_recon_weight=mcfg.get("audio_ml_recon_weight", 0.0),
+        audio_ml_residual_skip=mcfg.get("audio_ml_residual_skip", False),
     ).to(device)
     load_info = load_checkpoint_state_safe(model, ck["state"], ckpt_resampler_version=resampler_version)
     print(

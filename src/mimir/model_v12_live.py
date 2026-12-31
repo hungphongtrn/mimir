@@ -23,6 +23,7 @@ import torch.nn.functional as F
 from transformers import AutoModel, AutoModelForCausalLM, WavLMModel
 
 from mimir.model import CH_AUDIO, CH_TEXT, CH_VISION, FlowMatchingHead
+from mimir.model_v3 import RMSNorm
 from mimir.model_v9 import build_overclock_attn_mask
 
 
@@ -204,10 +205,15 @@ def resolve_model_config(ckpt: dict) -> dict:
         or pick("backbone")
         or "HuggingFaceTB/SmolLM2-360M"
     )
+    audio_num_layers = int(pick("audio_num_layers", 1) or 1)
+    raw_audio_hz = float(pick("audio_target_hz", 0.0) or 0.0)
+    # v14 multi-layer parity default: all-13-layer checkpoints run at 12 Hz (6 tokens/tick)
+    # even when legacy checkpoints never stored audio_target_hz explicitly.
+    effective_audio_hz = 12.0 if (audio_num_layers > 1 and raw_audio_hz <= 0.0) else raw_audio_hz
     return {
         "llm": str(llm),
         "vision_resampler": resolve_resampler_version(ck),
-        "audio_target_hz": float(pick("audio_target_hz", 0.0) or 0.0),
+        "audio_target_hz": effective_audio_hz,
         "vision_num_queries": int(pick("vision_num_queries", 16) or 16),
         "vision_pool_mode": str(pick("vision_pool_mode", "fovea") or "fovea").lower(),
         "delta_flow_target": bool(pick("delta_flow_target", False)),
@@ -216,6 +222,11 @@ def resolve_model_config(ckpt: dict) -> dict:
         "modality_lora_rank": int(pick("modality_lora_rank", 0) or 0),
         "cross_modal_infonce_weight": float(pick("cross_modal_infonce_weight", 0.0) or 0.0),
         "pair_swap_weight": float(pick("pair_swap_weight", 0.0) or 0.0),
+        "audio_num_layers": audio_num_layers,
+        "audio_ml_target_mode": str(pick("audio_ml_target_mode", "l12") or "l12").lower(),
+        "audio_ml_sample_layers": int(pick("audio_ml_sample_layers", 3) or 3),
+        "audio_ml_recon_weight": float(pick("audio_ml_recon_weight", 0.0) or 0.0),
+        "audio_ml_residual_skip": bool(pick("audio_ml_residual_skip", False)),
     }
 
 
@@ -322,6 +333,11 @@ class MimirV12Live(nn.Module):
         pair_swap_weight: float = 0.0,
         delta_flow_target: bool = False,
         flow_horizons: str = "1",
+        audio_num_layers: int = 1,
+        audio_ml_target_mode: str = "l12",
+        audio_ml_sample_layers: int = 3,
+        audio_ml_recon_weight: float = 0.0,
+        audio_ml_residual_skip: bool = False,
     ):
         super().__init__()
         self.hf_model_name = hf_model_name
@@ -331,8 +347,29 @@ class MimirV12Live(nn.Module):
         if self.vision_resampler_version not in ("v1", "v2"):
             raise ValueError(f"Unsupported vision_resampler version: {vision_resampler!r} (expected 'v1' or 'v2')")
 
+        # v14 all-layer WavLM + SALMONN-2 MLF (defaults preserve v12/v13 1-layer behavior)
+        self.audio_num_layers = int(audio_num_layers or 1)
+        if self.audio_num_layers < 1:
+            raise ValueError(f"audio_num_layers must be >= 1, got {audio_num_layers}")
+        self.audio_ml_target_mode = str(audio_ml_target_mode or "l12").lower()
+        if self.audio_ml_target_mode not in ("l12", "all"):
+            raise ValueError(f"Unsupported audio_ml_target_mode: {audio_ml_target_mode!r} (expected 'l12' or 'all')")
+        if self.audio_ml_target_mode == "all" and self.audio_num_layers < 2:
+            raise ValueError("audio_ml_target_mode='all' requires audio_num_layers >= 2")
+        self.audio_ml_sample_layers = max(1, int(audio_ml_sample_layers or 3))
+        self.audio_ml_recon_weight = float(audio_ml_recon_weight or 0.0)
+        if self.audio_ml_recon_weight < 0.0:
+            raise ValueError(f"audio_ml_recon_weight must be >= 0, got {audio_ml_recon_weight}")
+        self.audio_ml_residual_skip = bool(audio_ml_residual_skip)
+        if self.audio_ml_residual_skip and self.audio_num_layers < 2:
+            raise ValueError("audio_ml_residual_skip requires audio_num_layers >= 2")
+        if self.audio_ml_recon_weight > 0.0 and self.audio_num_layers < 2:
+            raise ValueError("audio_ml_recon_weight > 0 requires audio_num_layers >= 2")
+
         # v13 on-the-fly sensory rate compression (100% backward-compatible defaults)
         self.audio_target_hz = float(audio_target_hz or 0.0)
+        if self.audio_num_layers > 1 and self.audio_target_hz <= 0.0:
+            self.audio_target_hz = 12.0
         self.effective_audio_hz = 24.0 if self.audio_target_hz <= 0.0 else self.audio_target_hz
         if not (0.0 < self.effective_audio_hz <= 24.0):
             raise ValueError(f"--audio-target-hz must be in (0, 24], got {audio_target_hz}")
@@ -391,8 +428,40 @@ class MimirV12Live(nn.Module):
                 self.vision_resampler = FovealAttentionResamplerV2(n_queries=self.N_V, in_dim=768, d_model=self.d_model, n_heads=8)
             else:
                 self.vision_resampler = FovealAttentionResampler(n_queries=self.N_V, in_dim=768, d_model=self.d_model, n_heads=8)
-        self.audio_conv = nn.Conv1d(768, 768, kernel_size=3, stride=2, padding=1)
-        self.audio_proj = nn.Sequential(nn.LayerNorm(768), nn.SiLU(), nn.Linear(768, self.d_model))
+        # v14 SALMONN-2 MLF (multi-layer WavLM L0..L12) replaces the 1-layer Conv1D projector.
+        self.audio_layer_norms = None
+        self.audio_mlf = None
+        self.audio_mlf_norm = None
+        self.audio_layer_emb = None
+        self.audio_horizon_emb = None
+        self.audio_ml_recon_head = None
+        self.audio_skip_proj = None
+        self.audio_skip_norm = None
+        self.audio_skip_gate = None
+        if self.audio_num_layers > 1:
+            self.audio_conv = None
+            self.audio_proj = None
+            L = self.audio_num_layers
+            self.audio_layer_norms = nn.ModuleList([nn.LayerNorm(768) for _ in range(L)])
+            self.audio_mlf = nn.Sequential(
+                nn.Linear(L * 768, 1536),
+                nn.GELU(),
+                nn.Linear(1536, self.d_model),
+            )
+            self.audio_mlf_norm = RMSNorm(self.d_model)
+            if self.audio_ml_target_mode == "all":
+                self.audio_layer_emb = nn.Embedding(L, self.d_model)
+                horizons = self.parse_flow_horizons()
+                self.audio_horizon_emb = nn.Embedding(max(horizons), self.d_model)
+            if self.audio_ml_recon_weight > 0.0:
+                self.audio_ml_recon_head = nn.Linear(self.d_model, L * 768)
+            if self.audio_ml_residual_skip:
+                self.audio_skip_proj = nn.Linear(L * 768, self.d_model)
+                self.audio_skip_norm = RMSNorm(self.d_model)
+                self.audio_skip_gate = nn.Parameter(torch.full((1,), 0.1))
+        else:
+            self.audio_conv = nn.Conv1d(768, 768, kernel_size=3, stride=2, padding=1)
+            self.audio_proj = nn.Sequential(nn.LayerNorm(768), nn.SiLU(), nn.Linear(768, self.d_model))
 
         # 4. Slot / mask / BOT embeddings
         self.sensory_slot_emb = nn.Parameter(torch.randn(self.N_SENSORY, self.d_model) * 0.02)
@@ -498,6 +567,101 @@ class MimirV12Live(nn.Module):
         tgt = self.audio_target_from_h48(h48, S_max)
         return tgt.reshape(h48.shape[0], S_max * self.N_A, 768)
 
+    # ------------------------------------------------------------------
+    # v14 All-layer WavLM (L0..L12) @ target Hz + SALMONN-2 MLF helpers
+    # ------------------------------------------------------------------
+    def audio_ml13_from_hidden_states(self, hidden_states, num_ticks: int) -> torch.Tensor:
+        """WavLM output_hidden_states (13 x [B,T50,768]) -> [B, T*N_A, L, 768] raw pooled frames.
+
+        Matches the A4000 cache producer exactly: stack over layers, interpolate time
+        to T*24 (48 Hz), then avg-pool by 24/N_A (4x for 12 Hz -> 6 frames/tick).
+        """
+        if hidden_states is None:
+            raise RuntimeError("WavLM did not return hidden_states")
+        hs = list(hidden_states)
+        L = self.audio_num_layers
+        if len(hs) != L:
+            raise ValueError(f"WavLM returned {len(hs)} hidden states but audio_num_layers={L}")
+        st = torch.stack([h.float() for h in hs], dim=-2)  # [B, T50, L, 768]
+        B, T50, L2, D = st.shape
+        h48 = F.interpolate(
+            st.reshape(B, T50, L2 * D).transpose(1, 2),
+            size=int(num_ticks) * 24,
+            mode="linear",
+            align_corners=False,
+        ).transpose(1, 2)  # [B, T*24, L*768]
+        pooled = self._pool_h48_time(h48, 24.0 / float(self.N_A), int(num_ticks) * self.N_A)
+        return pooled.reshape(B, int(num_ticks) * self.N_A, L2, D)
+
+    @torch.no_grad()
+    def extract_live_audio_ml13(self, wav: torch.Tensor, num_ticks: int) -> torch.Tensor:
+        """wav [B, L] @16kHz -> raw pooled all-layer frames [B, T*N_A, L, 768] (float32)."""
+        if self.wavlm is None:
+            raise RuntimeError("WavLM is not loaded (load_frozen_encoders=False); pass a_ml13 instead.")
+        ctx = torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=(wav.is_cuda))
+        with ctx:
+            out = self.wavlm(wav, output_hidden_states=True)
+        return self.audio_ml13_from_hidden_states(out.hidden_states, num_ticks)
+
+    def _coerce_ml13_frames(self, a_ml_raw: torch.Tensor, need_frames: int) -> torch.Tensor:
+        """Normalize accepted multi-layer layouts to [B, >=need_frames, L, 768] float."""
+        L = self.audio_num_layers
+        x = a_ml_raw.float()
+        if x.ndim == 5:
+            x = x.reshape(x.shape[0], x.shape[1] * x.shape[2], x.shape[3], x.shape[4])
+        elif x.ndim == 4 and x.shape[-1] == L * 768 and x.shape[-2] != L:
+            x = x.reshape(x.shape[0], x.shape[1] * x.shape[2], L, 768)
+        elif x.ndim == 3 and x.shape[-1] == L * 768:
+            x = x.reshape(x.shape[0], x.shape[1], L, 768)
+        elif x.ndim == 2:
+            x = x.reshape(x.shape[0], x.shape[1], L, 768)
+        if x.ndim != 4:
+            raise ValueError(f"Unsupported multi-layer audio shape {tuple(a_ml_raw.shape)}; expected [B,T,L,768] or [B,S,N_A,L,768]")
+        return x[:, : int(need_frames)]
+
+    def normalize_audio_ml13(self, a_ml_raw: torch.Tensor, S_max: int) -> torch.Tensor:
+        """Raw [B, >=S*N_A, L, 768] -> per-layer-LN current frames [B, S, N_A, L, 768]."""
+        L = self.audio_num_layers
+        B = a_ml_raw.shape[0]
+        frames = self._coerce_ml13_frames(a_ml_raw, int(S_max) * self.N_A)
+        frames = frames.reshape(B, int(S_max), self.N_A, L, 768)
+        normed = torch.stack(
+            [F.layer_norm(frames[..., l, :], (768,)) for l in range(L)], dim=-2
+        )
+        return normed
+
+    def audio_tokens_from_ml13(self, a_ml_raw: torch.Tensor, S_max: int):
+        """Raw [B, >=S*N_A, L, 768] -> (a_in [B,S,N_A,D], skip [B,S,N_A,D] or None).
+
+        SALMONN-2 MLF: independent per-layer LayerNorm(768) -> concat -> bottleneck
+        MLP -> RMSNorm. Produces the exact same N_A tokens/tick (0 extra tokens).
+        """
+        if self.audio_num_layers <= 1:
+            raise RuntimeError("audio_tokens_from_ml13 requires audio_num_layers > 1")
+        L = self.audio_num_layers
+        B = a_ml_raw.shape[0]
+        frames = self._coerce_ml13_frames(a_ml_raw, int(S_max) * self.N_A)
+        frames = frames.reshape(B, int(S_max), self.N_A, L, 768)
+        per_layer = [self.audio_layer_norms[i](frames[..., i, :]) for i in range(L)]
+        a_cat = torch.stack(per_layer, dim=-2).flatten(-2)  # [B,S,N_A,L*768]
+        a_in = self.audio_mlf_norm(self.audio_mlf(a_cat))
+        skip = None
+        if self.audio_skip_proj is not None:
+            skip = self.audio_skip_gate * self.audio_skip_norm(self.audio_skip_proj(a_cat))
+        return a_in, skip
+
+    def select_audio_ml_layers(self, device) -> List[int]:
+        """Layer subset for delta flow: random k in training, deterministic k in eval."""
+        L = self.audio_num_layers
+        k = min(self.audio_ml_sample_layers, L)
+        if k >= L:
+            return list(range(L))
+        if self.training:
+            return torch.randperm(L, device=device)[:k].tolist()
+        if k == 1:
+            return [L - 1]
+        return sorted(set(int(round(i * (L - 1) / (k - 1))) for i in range(k)))
+
     def apply_input_adapters(self, x: torch.Tensor, mod_type: torch.Tensor) -> torch.Tensor:
         """Apply optional modality-decoupled LayerNorm + per-modality input LoRA."""
         if not self.modality_decoupled_norm and self.modality_lora_rank <= 0:
@@ -557,9 +721,11 @@ class MimirV12Live(nn.Module):
         return self.llm.lm_head(h.to(self.llm.lm_head.weight.dtype))
 
     @staticmethod
-    def flow_loss(head: FlowMatchingHead, cond: torch.Tensor, target: torch.Tensor, num_samples: int = 2, huber_beta: float = 0.0) -> torch.Tensor:
+    def flow_loss(head: FlowMatchingHead, cond: torch.Tensor, target: torch.Tensor, num_samples: int = 2, huber_beta: float = 0.0, cond_add: Optional[torch.Tensor] = None) -> torch.Tensor:
         if cond.numel() == 0:
             return cond.sum() * 0.0
+        if cond_add is not None:
+            cond = cond + cond_add
         n = cond.shape[0]
         c = cond.unsqueeze(1).expand(n, num_samples, -1).reshape(-1, cond.shape[-1])
         x1 = target.unsqueeze(1).expand(n, num_samples, -1).reshape(-1, target.shape[-1])
@@ -680,6 +846,8 @@ class MimirV12Live(nn.Module):
         tick_text_label_ids: Optional[List[List[Optional[List[int]]]]] = None,
         a_flow_horizon_ticks: int = 0,
         pure_text_mask: Optional[List[bool]] = None,
+        a_ml13: Optional[torch.Tensor] = None,
+        a_ml13_12hz: Optional[torch.Tensor] = None,
     ) -> Dict[str, torch.Tensor]:
         """Apply Foveal Resampler + Conv1D, pack [S x D], run Transformer & Flow.
 
@@ -691,7 +859,11 @@ class MimirV12Live(nn.Module):
           - pure_text_mask: clips packed with ONLY text slots (true zero sensory tokens)
           - modality_decoupled_norm / modality_lora_rank input adapters
         """
-        if a_feats is not None:
+        if a_ml13 is None and a_ml13_12hz is not None:
+            a_ml13 = a_ml13_12hz
+        if a_ml13 is not None:
+            device = a_ml13.device
+        elif a_feats is not None:
             device = a_feats.device
         elif wavs is not None:
             device = wavs.device
@@ -717,10 +889,31 @@ class MimirV12Live(nn.Module):
         )
         l_v_div = torch.zeros((), device=device, dtype=torch.float32)
 
-        # 1. Audio encoding: live WavLM (all clips in 1 batched forward) OR pre-extracted h48.
+        # 1. Audio encoding: live WavLM (single or all-13 layers) OR pre-extracted features.
+        audio_ml_norm_all = None
+        a_skip_flat = None
         if S_max <= 0:
             a_in_all = torch.zeros((B, 0, self.N_A, D), device=device, dtype=torch.float32)
             a_tgt_all = torch.zeros((B, 0, self.N_A, 768), device=device, dtype=torch.float32)
+        elif self.audio_num_layers > 1:
+            need_frames = S_max * self.N_A
+            if a_ml13 is not None:
+                raw_ml = self._coerce_ml13_frames(a_ml13.to(device, non_blocking=True), need_frames)
+            elif a_feats is not None:
+                raw_ml = self._coerce_ml13_frames(a_feats.to(device, non_blocking=True), need_frames)
+            else:
+                if wavs is None:
+                    raise ValueError("audio_num_layers > 1 requires a_ml13, a_feats or live wavs")
+                wavs_s = wavs[:, : S_max * 8000]
+                raw_ml = self.extract_live_audio_ml13(wavs_s, S_max)
+            if raw_ml.shape[1] < need_frames:
+                raise ValueError(
+                    f"multi-layer audio has {raw_ml.shape[1]} frames, need {need_frames} for {S_max} sensory ticks"
+                )
+            a_in_all, a_skip_flat = self.audio_tokens_from_ml13(raw_ml, S_max)
+            audio_ml_norm_all = self.normalize_audio_ml13(raw_ml, S_max)
+            # Backward-compatible default L12 target (used for l12 mode / aux horizon).
+            a_tgt_all = audio_ml_norm_all[..., -1, :]
         elif a_feats is not None:
             need_a = S_max * 24
             if a_feats.shape[1] < need_a:
@@ -815,6 +1008,16 @@ class MimirV12Live(nn.Module):
         a_tgts = {hz: torch.zeros(B, S, 768, device=device, dtype=torch.float32) for hz in horizons}
         a_prev = {hz: torch.zeros(B, S, 768, device=device, dtype=torch.float32) for hz in horizons}
         a_masks = {hz: torch.zeros(B, S, device=device, dtype=torch.bool) for hz in horizons}
+        ml_all_mode = (self.audio_num_layers > 1 and self.audio_ml_target_mode == "all")
+        sel_ml_layers = self.select_audio_ml_layers(device) if ml_all_mode else []
+        a_tgts_ml = {
+            hz: {int(l): torch.zeros(B, S, 768, device=device, dtype=torch.float32) for l in sel_ml_layers}
+            for hz in horizons
+        }
+        skip_seq = (
+            torch.zeros(B, S, D, device=device, dtype=out_dtype)
+            if a_skip_flat is not None else None
+        )
         a_horizon = max(0, int(a_flow_horizon_ticks))
         tgt_a_h = torch.zeros(B, S, 768, device=device, dtype=torch.float32) if a_horizon > 0 else None
         has_tgt_a_h = torch.zeros(B, S, device=device, dtype=torch.bool) if a_horizon > 0 else None
@@ -881,22 +1084,31 @@ class MimirV12Live(nn.Module):
                     if has_a and t < n_sens_here and t < a_in_all.shape[1]:
                         a_start = pos
                         x[bi, pos : pos + self.N_A] = a_in_all[bi, t]
+                        if skip_seq is not None:
+                            skip_seq[bi, pos : pos + self.N_A] = a_skip_flat[bi, t].to(out_dtype)
                         a_tick_pos.append((bi, t, a_start))
                         for hz in horizons:
                             tt = t + hz
                             if tt < n_sens_here:
-                                if self.delta_flow_target:
-                                    tval = self.normalize_delta(a_tgt_all[bi, tt] - a_tgt_all[bi, t])
-                                    base = torch.zeros_like(tval)
+                                if ml_all_mode:
+                                    for l in sel_ml_layers:
+                                        cur = audio_ml_norm_all[bi, t, :, l, :]
+                                        fut = audio_ml_norm_all[bi, tt, :, l, :]
+                                        tval = self.normalize_delta(fut - cur)
+                                        a_tgts_ml[hz][int(l)][bi, pos : pos + self.N_A] = tval
                                 else:
-                                    tval = a_tgt_all[bi, tt]
-                                    base = a_tgt_all[bi, t]
-                                a_tgts[hz][bi, pos : pos + self.N_A] = tval
-                                a_prev[hz][bi, pos : pos + self.N_A] = base
+                                    if self.delta_flow_target:
+                                        tval = self.normalize_delta(a_tgt_all[bi, tt] - a_tgt_all[bi, t])
+                                        base = torch.zeros_like(tval)
+                                    else:
+                                        tval = a_tgt_all[bi, tt]
+                                        base = a_tgt_all[bi, t]
+                                    a_tgts[hz][bi, pos : pos + self.N_A] = tval
+                                    a_prev[hz][bi, pos : pos + self.N_A] = base
                                 a_masks[hz][bi, pos : pos + self.N_A] = True
                         if a_horizon > 0 and t + 1 + a_horizon < n_sens_here:
                             tt = t + 1 + a_horizon
-                            if self.delta_flow_target:
+                            if self.delta_flow_target or ml_all_mode:
                                 tgt_a_h[bi, pos : pos + self.N_A] = self.normalize_delta(a_tgt_all[bi, tt] - a_tgt_all[bi, t])
                             else:
                                 tgt_a_h[bi, pos : pos + self.N_A] = a_tgt_all[bi, tt]
@@ -945,6 +1157,10 @@ class MimirV12Live(nn.Module):
         attn_mask_4d = torch.where(allowed, torch.zeros(1, device=device, dtype=out_dtype), torch.tensor(neg_inf, device=device, dtype=out_dtype))
         pos_ids = torch.arange(S, device=device, dtype=torch.long).unsqueeze(0).expand(B, S)
         h = self.llm.model(inputs_embeds=x, attention_mask=attn_mask_4d, position_ids=pos_ids, use_cache=False, return_dict=True).last_hidden_state
+        # v14 residual skip wire: add learned skip strictly on live audio tokens,
+        # right after the LLM backbone and before flow/recon/downstream probes.
+        if skip_seq is not None:
+            h = h + skip_seq
 
         # Losses
         m_w = tgt_w_ids != -100
@@ -968,19 +1184,51 @@ class MimirV12Live(nn.Module):
                 v_copy_losses.append((tv * tv).mean())
             if a_masks[hz].any():
                 has_a_any = True
-                a_losses.append(self.flow_loss(self.audio_flow_head, h[a_masks[hz]], a_tgts[hz][a_masks[hz]], huber_beta=0.0))
-                diff = a_tgts[hz][a_masks[hz]].float() - a_prev[hz][a_masks[hz]].float()
-                a_copy_losses.append((diff * diff).mean())
+                if ml_all_mode:
+                    m = a_masks[hz]
+                    layer_losses = []
+                    layer_copies = []
+                    for l in sel_ml_layers:
+                        tgt_l = a_tgts_ml[hz][int(l)][m]
+                        emb = (
+                            self.audio_layer_emb.weight[int(l)]
+                            + self.audio_horizon_emb.weight[hz - 1]
+                        ).unsqueeze(0)
+                        layer_losses.append(
+                            self.flow_loss(
+                                self.audio_flow_head, h[m], tgt_l,
+                                huber_beta=0.0, cond_add=emb,
+                            )
+                        )
+                        layer_copies.append((tgt_l.float() * tgt_l.float()).mean())
+                    a_losses.append(torch.stack(layer_losses).mean())
+                    a_copy_losses.append(torch.stack(layer_copies).mean())
+                else:
+                    a_losses.append(self.flow_loss(self.audio_flow_head, h[a_masks[hz]], a_tgts[hz][a_masks[hz]], huber_beta=0.0))
+                    diff = a_tgts[hz][a_masks[hz]].float() - a_prev[hz][a_masks[hz]].float()
+                    a_copy_losses.append((diff * diff).mean())
         l_v = torch.stack(v_losses).mean() if v_losses else h.sum() * 0.0
         l_a = torch.stack(a_losses).mean() if a_losses else h.sum() * 0.0
         l_v_copy = torch.stack(v_copy_losses).mean() if v_copy_losses else h.sum() * 0.0
         l_a_copy = torch.stack(a_copy_losses).mean() if a_copy_losses else h.sum() * 0.0
+        # Current-tick multi-layer reconstruction (masked out on dropped audio / pure text).
+        l_a_recon = h.sum() * 0.0
+        if self.audio_ml_recon_head is not None and audio_ml_norm_all is not None and a_tick_pos:
+            recon_cond = torch.cat([h[bi, st : st + self.N_A] for bi, _t, st in a_tick_pos], dim=0)
+            recon_tgt = torch.cat(
+                [audio_ml_norm_all[bi, t].reshape(self.N_A, self.audio_num_layers * 768) for bi, t, _st in a_tick_pos],
+                dim=0,
+            ).detach()
+            l_a_recon = F.mse_loss(self.audio_ml_recon_head(recon_cond.float()), recon_tgt.float())
         if a_horizon > 0:
             has_a_h_bool = has_tgt_a_h.any()
-            l_a_h = (
-                self.flow_loss(self.audio_flow_head, h[has_tgt_a_h], tgt_a_h[has_tgt_a_h], huber_beta=0.0)
-                if has_a_h_bool else h.sum() * 0.0
-            )
+            if has_a_h_bool and ml_all_mode:
+                emb_h = self.audio_layer_emb.weight[self.audio_num_layers - 1].unsqueeze(0)
+                l_a_h = self.flow_loss(self.audio_flow_head, h[has_tgt_a_h], tgt_a_h[has_tgt_a_h], huber_beta=0.0, cond_add=emb_h)
+            elif has_a_h_bool:
+                l_a_h = self.flow_loss(self.audio_flow_head, h[has_tgt_a_h], tgt_a_h[has_tgt_a_h], huber_beta=0.0)
+            else:
+                l_a_h = h.sum() * 0.0
         else:
             has_a_h_bool = torch.zeros((), device=device, dtype=torch.bool)
             l_a_h = torch.zeros((), device=device, dtype=torch.float32)
@@ -994,6 +1242,7 @@ class MimirV12Live(nn.Module):
         v_cut_frac = torch.tensor(n_v_cuts / n_v_pairs if n_v_pairs > 0 else 0.0, device=device, dtype=torch.float32)
         return {
             "h": h, "l_lm": l_lm, "l_v": l_v, "l_a": l_a, "l_a_horizon": l_a_h,
+            "l_a_recon": l_a_recon,
             "l_v_div": l_v_div, "has_v": torch.tensor(has_v_any, device=device),
             "has_a": torch.tensor(has_a_any, device=device),
             "has_a_horizon": has_a_h_bool, "v_cut_frac": v_cut_frac, "lm_tokens": m_w.sum(),
