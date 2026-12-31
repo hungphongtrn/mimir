@@ -706,7 +706,18 @@ def eval_val_diagnostics(model, is_baseline: bool, objective: Optional[str], cli
                     if cond_chunks:
                         cond_all = torch.cat(cond_chunks, 0).to(device)
                         hz_arg = None if objective == "raw_flow" else hz
-                        pred_slots = model.sample_flow(cond_all, mod, horizon=hz_arg, num_steps=8, num_samples=4, seed=42)
+                        if mod == "a" and getattr(model, "audio_target_mode", None) == "all6" and objective != "raw_flow":
+                            layer_preds = []
+                            for li in model.audio_target_layers:
+                                layer_preds.append(
+                                    model.sample_flow(
+                                        cond_all, "a", horizon=hz_arg, num_steps=8,
+                                        num_samples=4, seed=42, layer_idx=int(li),
+                                    )
+                                )
+                            pred_slots = torch.cat(layer_preds, dim=-1)
+                        else:
+                            pred_slots = model.sample_flow(cond_all, mod, horizon=hz_arg, num_steps=8, num_samples=4, seed=42)
                         pred_slots = pred_slots.float().cpu()
                         # split by clip in same order as cond_chunks
                         valid_clips = [c for c in clips if c["T"] > hz]
@@ -938,7 +949,7 @@ def main():
     ap.add_argument("--device", default="cuda:0")
     ap.add_argument("--data-dir", default=str(DATA_DIR))
     ap.add_argument("--audio-num-layers", type=int, default=None)
-    ap.add_argument("--ml6-target-mode", choices=["l12", "l4_l12"], default=None)
+    ap.add_argument("--ml6-target-mode", choices=["l12", "l4_l12", "all6"], default=None)
     ap.add_argument("--out-json", default=str(ROOT / "docs" / "results" / "av_nextvec_3060_bakeoff.json"))
     ap.add_argument("--ckpt-dir", default=str(ROOT / "runs" / "av_nextvec_3060"))
     ap.add_argument("--batch-size", type=int, default=24)

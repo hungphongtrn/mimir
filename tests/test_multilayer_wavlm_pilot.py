@@ -35,7 +35,11 @@ import extract_multilayer_wavlm_pilot as ml6  # noqa: E402
 ML6_RMS = {
     "v_h1": 0.4, "v_h2": 0.5,
     "a_h1": 1.0, "a_h2": 1.1,
+    "a_l2_h1": 0.7, "a_l2_h2": 0.75,
     "a_l4_h1": 0.8, "a_l4_h2": 0.9,
+    "a_l6_h1": 0.9, "a_l6_h2": 0.95,
+    "a_l8_h1": 1.0, "a_l8_h2": 1.05,
+    "a_l10_h1": 1.1, "a_l10_h2": 1.15,
     "a_l12_h1": 1.2, "a_l12_h2": 1.3,
 }
 OLD_RMS = {"v_h1": 0.4, "v_h2": 0.5, "a_h1": 1.0, "a_h2": 1.1}
@@ -327,7 +331,10 @@ def test_pilot_dataset_stream_l1_slices_last_layer_and_l6_batches(tmp_path):
     assert a6.shape == (6, 4, 6, 768)
 
     rms = compute_delta_rms(d, stats, max_clips=10)
-    for k in ("v_h1", "v_h2", "a_h1", "a_h2", "a_l4_h1", "a_l4_h2", "a_l12_h1", "a_l12_h2"):
+    for k in (
+        "v_h1", "v_h2", "a_h1", "a_h2", "a_l4_h1", "a_l4_h2", "a_l12_h1", "a_l12_h2",
+        "a_l2_h1", "a_l2_h2", "a_l6_h1", "a_l6_h2", "a_l8_h1", "a_l8_h2", "a_l10_h1", "a_l10_h2",
+    ):
         assert k in rms and rms[k] > 0
 
     stream1 = AVPairStream(d, stats, max_ram_gb=0.5, seed=42, max_ticks=4, audio_num_layers=1)
@@ -421,3 +428,171 @@ def test_legacy_features_a100_mt_dataset_still_loads(tmp_path):
     # Requesting multi-layer on legacy a_sub4 data fails clearly
     with pytest.raises(ValueError):
         collate_val_clips(d, stats, max_clips=2, max_ticks=6, audio_num_layers=6)
+
+
+def test_all6_layer_conditioned_delta_flow_loss_and_sampling():
+    torch.manual_seed(11)
+    model = AVNextVecModel(
+        cfg=tiny_cfg(audio_num_layers=6),
+        objective="delta_flow",
+        flow_hidden=64,
+        flow_layers=2,
+        flow_num_samples=2,
+        delta_rms=ML6_RMS,
+        audio_target_mode="all6",
+    )
+    assert model.audio_target_dim == 768
+    assert model.a_flow.out_proj.out_features == 768
+    assert model.audio_target_layers == [0, 1, 2, 3, 4, 5]
+    assert model.audio_target_names == ["l2", "l4", "l6", "l8", "l10", "l12"]
+    assert isinstance(model.flow_layer_emb, torch.nn.Embedding)
+    assert model.flow_layer_emb.num_embeddings == 6
+    assert model.audio_rms_tensor(1).shape == (6 * 768,)
+
+    batch = make_batch(B=2, T=8, L=6)
+    loss, metrics = compute_losses(
+        model, batch, torch.device("cpu"), training=True,
+        p_drop_v=0.0, p_drop_a=0.0, df_noise_p=0.5, use_df_noise=True, num_samples=2,
+    )
+    assert torch.isfinite(loss), metrics
+    assert "l_flow" in metrics and "flow_a_h1" in metrics and "flow_a_h2" in metrics
+    loss.backward()
+    assert model.flow_layer_emb.weight.grad is not None
+    assert torch.isfinite(model.flow_layer_emb.weight.grad).all()
+    assert model.flow_layer_emb.weight.grad.abs().sum() > 0
+    assert all(torch.isfinite(p.grad).all() for p in model.parameters() if p.grad is not None)
+
+    # Validation (training=False) evaluates all 6 layers deterministically and stays finite.
+    loss_v, metrics_v = compute_losses(
+        model, batch, torch.device("cpu"), training=False,
+        p_drop_v=0.0, p_drop_a=0.0, df_noise_p=0.0, use_df_noise=False, num_samples=2,
+    )
+    assert torch.isfinite(loss_v) and "l_flow" in metrics_v
+
+    # Flow sampling per layer is deterministic and layer-conditioned.
+    model.eval()
+    cond = torch.randn(5, model.cfg.d_model)
+    with torch.no_grad():
+        s0a = model.sample_flow(cond, "a", horizon=1, num_steps=8, num_samples=2, seed=42, layer_idx=0)
+        s0b = model.sample_flow(cond, "a", horizon=1, num_steps=8, num_samples=2, seed=42, layer_idx=0)
+        s5 = model.sample_flow(cond, "a", horizon=1, num_steps=8, num_samples=2, seed=42, layer_idx=5)
+    assert s0a.shape == (5, 768) and torch.isfinite(s0a).all()
+    assert torch.allclose(s0a, s0b)
+    assert not torch.allclose(s0a, s5)
+
+
+def test_all6_rejects_single_layer_config():
+    with pytest.raises(ValueError):
+        AVNextVecModel(cfg=tiny_cfg(audio_num_layers=1), objective="delta_flow", audio_target_mode="all6")
+
+
+def test_ml6_recon_head_loss_backward_and_masked_on_audio_drop():
+    torch.manual_seed(12)
+    model = AVNextVecModel(
+        cfg=tiny_cfg(audio_num_layers=6),
+        objective="delta_flow",
+        flow_hidden=64,
+        flow_layers=2,
+        flow_num_samples=2,
+        delta_rms=ML6_RMS,
+        audio_target_mode="all6",
+        ml6_recon_weight=0.25,
+    )
+    assert model.ml6_recon_head is not None
+    assert model.ml6_recon_head.in_features == 64
+    assert model.ml6_recon_head.out_features == 6 * 768
+    batch = make_batch(B=2, T=8, L=6)
+    loss, metrics = compute_losses(
+        model, batch, torch.device("cpu"), training=True,
+        p_drop_v=0.0, p_drop_a=0.0, df_noise_p=0.5, use_df_noise=True, num_samples=2,
+    )
+    assert torch.isfinite(loss) and "l_recon" in metrics
+    assert metrics["l_recon"] > 0.0
+    loss.backward()
+    g = model.ml6_recon_head.weight.grad
+    assert g is not None and torch.isfinite(g).all() and g.abs().sum() > 0
+
+    # When audio is fully dropped by modality dropout, recon loss is masked to zero.
+    loss_drop, metrics_drop = compute_losses(
+        model, batch, torch.device("cpu"), training=True,
+        p_drop_v=0.0, p_drop_a=1.0, df_noise_p=0.5, use_df_noise=True, num_samples=2,
+    )
+    assert torch.isfinite(loss_drop)
+    assert metrics_drop["l_recon"] == pytest.approx(0.0, abs=1e-8)
+    assert metrics_drop.get("flow_a_h1", 0.0) == pytest.approx(0.0, abs=1e-8)
+    loss_drop.backward()
+
+
+def test_ml6_residual_skip_shape_masking_and_checkpoint_roundtrip(tmp_path):
+    torch.manual_seed(13)
+    cfg = tiny_cfg(audio_num_layers=6)
+    model = AVNextVecModel(
+        cfg=cfg,
+        objective="delta_flow",
+        flow_hidden=64,
+        flow_layers=2,
+        flow_num_samples=2,
+        delta_rms=ML6_RMS,
+        audio_target_mode="all6",
+        ml6_recon_weight=0.25,
+        ml6_residual_skip=True,
+    )
+    assert model.ml6_residual_skip is True
+    assert model.cfg.residual_skip is True
+    enc = model.encoder
+    assert isinstance(enc.audio_skip_proj, torch.nn.Linear)
+    assert enc.audio_skip_proj.in_features == 6 * 768
+    assert enc.audio_skip_proj.out_features == cfg.d_model
+    assert enc.audio_skip_gate is not None
+
+    B, T = 2, 5
+    v = torch.randn(B, T, 4, 768)
+    a = torch.randn(B, T, 4, 6, 768)
+    h = enc.encode(v, a)
+    # Output remains strictly 512-d (d_model), never raw 4608-d.
+    assert h.shape == (B, T, 8, cfg.d_model)
+    assert torch.isfinite(h).all()
+    hs = enc.encode(v, a, return_all_layers=True)
+    assert len(hs) == cfg.n_layers + 1
+    assert hs[-1].shape == (B, T, 8, cfg.d_model)
+
+    # Skip wire is masked to 0 when audio is dropped: output independent of audio values.
+    vm = torch.ones(B, T, dtype=torch.bool)
+    am_zero = torch.zeros(B, T, dtype=torch.bool)
+    h_drop1 = enc.encode(v, a, v_mask=vm, a_mask=am_zero)
+    h_drop2 = enc.encode(v, torch.randn_like(a) * 3.0, v_mask=vm, a_mask=am_zero)
+    assert torch.allclose(h_drop1, h_drop2, atol=1e-5)
+
+    # With audio present, skip wire receives gradients and produces finite grads.
+    loss = h.pow(2).mean()
+    loss.backward()
+    assert enc.audio_skip_proj.weight.grad is not None
+    assert torch.isfinite(enc.audio_skip_proj.weight.grad).all()
+    assert enc.audio_skip_gate.grad is not None and torch.isfinite(enc.audio_skip_gate.grad).all()
+
+    # Full training loss (all6 + recon + skip) finite/backward.
+    model.zero_grad(set_to_none=True)
+    batch = make_batch(B=2, T=8, L=6)
+    loss_m, metrics = compute_losses(
+        model, batch, torch.device("cpu"), training=True,
+        p_drop_v=0.5, p_drop_a=0.5, df_noise_p=0.5, use_df_noise=True, num_samples=2,
+    )
+    assert torch.isfinite(loss_m)
+    assert all(math.isfinite(float(x)) for x in metrics.values())
+    loss_m.backward()
+
+    # Checkpoint round-trip preserves all new config/head/skip weights.
+    p = tmp_path / "all6_recon_skip.pt"
+    save_av_checkpoint(model, str(p))
+    m2, payload = load_av_checkpoint(str(p))
+    assert m2.audio_target_mode == "all6"
+    assert m2.ml6_recon_weight == pytest.approx(0.25)
+    assert m2.ml6_residual_skip is True
+    assert m2.cfg.residual_skip is True
+    assert m2.ml6_recon_head is not None
+    assert m2.encoder.audio_skip_proj is not None
+    assert m2.flow_layer_emb is not None
+    assert m2.a_flow.out_proj.out_features == 768
+    for (k1, v1), (k2, v2) in zip(model.state_dict().items(), m2.state_dict().items()):
+        assert k1 == k2 and torch.equal(v1, v2)
+

@@ -36,6 +36,7 @@ from mimir.model_av_encoder import (  # noqa: E402
     LATENT_DIM,
     N_A,
     N_V,
+    audio_layer_name,
     save_av_checkpoint,
 )
 
@@ -162,18 +163,18 @@ def compute_delta_rms(data_dir: Path = DATA_DIR, stats: Optional[dict] = None, m
             _acc("v", v)
             a_all = normalize_audio_all_layers(r, stats, 0, T)  # [T,4,L,768]
             _acc("a", a_all[:, :, -1, :])
-            if a_all.shape[2] >= 2:
+            L_layers = int(a_all.shape[2])
+            if L_layers >= 2:
+                for li in range(L_layers):
+                    _acc(f"a_{audio_layer_name(L_layers, li)}", a_all[:, :, li, :])
                 _acc("a_l12", a_all[:, :, -1, :])
                 _acc("a_l4", a_all[:, :, 1, :])
         del d
     out: Dict[str, float] = {}
-    for k in ("v_h1", "v_h2", "a_h1", "a_h2"):
+    for k in ss:
         out[k] = math.sqrt(ss.get(k, 0.0) / max(nn_.get(k, 0), 1))
-    for nm in ("l4", "l12"):
-        if nn_.get(f"a_{nm}_h1", 0) > 0:
-            for h in (1, 2):
-                k = f"a_{nm}_h{h}"
-                out[k] = math.sqrt(ss.get(k, 0.0) / max(nn_.get(k, 0), 1))
+    for k in ("v_h1", "v_h2", "a_h1", "a_h2"):
+        out.setdefault(k, 0.0)
     return out
 
 
@@ -441,33 +442,59 @@ def compute_losses(
                 if bidx.numel() == 0:
                     continue
                 cond = h_mod[bidx, tidx].reshape(-1, model.cfg.d_model).float()
-                if mod == "a":
-                    if x_clean.ndim == 5:
-                        layer_items = list(zip(model.audio_target_layers, model.audio_target_names))
-                    else:
-                        layer_items = [(None, "l12")]
-                    target_parts = []
-                    for l_idx, l_name in layer_items:
-                        xi = x_clean[..., l_idx, :] if l_idx is not None else x_clean
-                        target_raw = xi[bidx, tidx + hz].reshape(-1, LATENT_DIM).float()
-                        if objective == "raw_flow":
-                            target_parts.append(target_raw)
-                        else:
-                            x_t = xi[bidx, tidx].reshape(-1, LATENT_DIM).float()
-                            key = f"a_{l_name}_h{hz}"
-                            rms = float(model.delta_rms.get(key, model.delta_rms.get(f"a_h{hz}", 1.0)))
-                            target_parts.append((target_raw - x_t) / (rms + 1e-4))
-                    target = torch.cat(target_parts, dim=-1)
-                else:
-                    target_raw = x_clean[bidx, tidx + hz].reshape(-1, LATENT_DIM).float()
-                    if objective == "raw_flow":
-                        target = target_raw
-                    else:
-                        x_t = x_clean[bidx, tidx].reshape(-1, LATENT_DIM).float()
-                        rms = float(model.delta_rms.get(f"v_h{hz}", 1.0))
-                        target = (target_raw - x_t) / (rms + 1e-4)
                 hz_arg = None if objective == "raw_flow" else hz
-                lh = model.flow_loss(cond, target, mod, horizon=hz_arg, num_samples=num_samples)
+                if mod == "a" and x_clean.ndim == 5 and model.audio_target_mode == "all6":
+                    # Layer-conditioned all-6-layer delta flow: one shared 768-d Flow head,
+                    # conditioned on learned layer_emb[l] + horizon_emb[h]. Train on 2
+                    # uniformly sampled layers per batch for speed; validate on all 6.
+                    L_layers = int(x_clean.shape[3])
+                    if training:
+                        n_sel = min(2, L_layers)
+                        sel_layers = torch.randperm(L_layers, device=device)[:n_sel].tolist()
+                    else:
+                        sel_layers = list(range(L_layers))
+                    layer_losses = []
+                    for l_idx in sel_layers:
+                        l_name = audio_layer_name(L_layers, int(l_idx))
+                        xi = x_clean[..., int(l_idx), :]
+                        target_raw = xi[bidx, tidx + hz].reshape(-1, LATENT_DIM).float()
+                        x_t = xi[bidx, tidx].reshape(-1, LATENT_DIM).float()
+                        key = f"a_{l_name}_h{hz}"
+                        rms = float(model.delta_rms.get(key, model.delta_rms.get(f"a_h{hz}", 1.0)))
+                        target = (target_raw - x_t) / (rms + 1e-4) if objective != "raw_flow" else target_raw
+                        lh_l = model.flow_loss(
+                            cond, target, "a", horizon=hz_arg, num_samples=num_samples,
+                            layer_idx=int(l_idx),
+                        )
+                        layer_losses.append(lh_l)
+                    lh = torch.stack(layer_losses).mean() if layer_losses else zero
+                else:
+                    if mod == "a":
+                        if x_clean.ndim == 5:
+                            layer_items = list(zip(model.audio_target_layers, model.audio_target_names))
+                        else:
+                            layer_items = [(None, "l12")]
+                        target_parts = []
+                        for l_idx, l_name in layer_items:
+                            xi = x_clean[..., l_idx, :] if l_idx is not None else x_clean
+                            target_raw = xi[bidx, tidx + hz].reshape(-1, LATENT_DIM).float()
+                            if objective == "raw_flow":
+                                target_parts.append(target_raw)
+                            else:
+                                x_t = xi[bidx, tidx].reshape(-1, LATENT_DIM).float()
+                                key = f"a_{l_name}_h{hz}"
+                                rms = float(model.delta_rms.get(key, model.delta_rms.get(f"a_h{hz}", 1.0)))
+                                target_parts.append((target_raw - x_t) / (rms + 1e-4))
+                        target = torch.cat(target_parts, dim=-1)
+                    else:
+                        target_raw = x_clean[bidx, tidx + hz].reshape(-1, LATENT_DIM).float()
+                        if objective == "raw_flow":
+                            target = target_raw
+                        else:
+                            x_t = x_clean[bidx, tidx].reshape(-1, LATENT_DIM).float()
+                            rms = float(model.delta_rms.get(f"v_h{hz}", 1.0))
+                            target = (target_raw - x_t) / (rms + 1e-4)
+                    lh = model.flow_loss(cond, target, mod, horizon=hz_arg, num_samples=num_samples)
                 losses_h.append(lh)
                 metrics[f"flow_{mod}_h{hz}"] = float(lh.detach().item())
             if losses_h:
@@ -607,6 +634,20 @@ def compute_losses(
         loss = l_jepa + model.sigreg_lambda * l_sig
         metrics["l_sigreg"] = float(l_sig.detach().item())
 
+    # ---- Current-tick multi-layer WavLM preservation recon head (masked on audio drop)
+    if model.ml6_recon_head is not None and model.ml6_recon_weight > 0.0:
+        pred_recon = model.ml6_recon_head(h_a.float())  # [B,T,4,L*768]
+        target_a = a if a.ndim == 5 else a.unsqueeze(2)  # [B,T,4,L,768]
+        L_layers = int(target_a.shape[3])
+        pred_recon = pred_recon.view(B, T, N_A, L_layers, LATENT_DIM)
+        recon_mask = a_present.view(B, T, 1, 1, 1).expand_as(pred_recon)
+        if bool(recon_mask.any()):
+            l_recon = F.mse_loss(pred_recon[recon_mask], target_a.float()[recon_mask])
+        else:
+            l_recon = zero + 0.0 * sum(p.sum() for p in model.ml6_recon_head.parameters())
+        loss = loss + model.ml6_recon_weight * l_recon
+        metrics["l_recon"] = float(l_recon.detach().item())
+
     if not torch.isfinite(loss):
         raise FloatingPointError(f"Non-finite loss: {loss.item()} metrics={metrics}")
     return loss, metrics
@@ -642,6 +683,9 @@ def setup_wandb(args, param_count: dict, delta_rms: dict):
                 "delta_rms": delta_rms,
                 "audio_num_layers": args.audio_num_layers,
                 "ml6_target_mode": args.ml6_target_mode,
+                "ml6_recon_weight": args.ml6_recon_weight,
+                "ml6_residual_skip": args.ml6_residual_skip,
+                "num_samples": args.num_samples,
                 "data_dir": args.data_dir,
             },
         )
@@ -672,7 +716,9 @@ def main():
     ap.add_argument("--objective", required=True, choices=list(AVNextVecModel.OBJECTIVES))
     ap.add_argument("--data-dir", default=str(DATA_DIR))
     ap.add_argument("--audio-num-layers", type=int, default=1)
-    ap.add_argument("--ml6-target-mode", choices=["l12", "l4_l12"], default=None)
+    ap.add_argument("--ml6-target-mode", choices=["l12", "l4_l12", "all6"], default=None)
+    ap.add_argument("--ml6-recon-weight", type=float, default=0.0)
+    ap.add_argument("--ml6-residual-skip", action="store_true")
     ap.add_argument("--steps", type=int, default=5000)
     ap.add_argument("--micro-bs", type=int, default=16)
     ap.add_argument("--grad-accum", type=int, default=2)
@@ -712,8 +758,10 @@ def main():
     data_dir = Path(args.data_dir)
     if args.ml6_target_mode is None:
         args.ml6_target_mode = "l4_l12" if args.audio_num_layers > 1 else "l12"
-    if args.ml6_target_mode == "l4_l12" and args.audio_num_layers < 2:
-        raise ValueError("--ml6-target-mode l4_l12 requires --audio-num-layers >= 2")
+    if args.ml6_target_mode in ("l4_l12", "all6") and args.audio_num_layers < 2:
+        raise ValueError(f"--ml6-target-mode {args.ml6_target_mode} requires --audio-num-layers >= 2")
+    if args.ml6_residual_skip and args.audio_num_layers < 2:
+        raise ValueError("--ml6-residual-skip requires --audio-num-layers >= 2")
 
     out_dir = Path(args.out_dir) if args.out_dir else (ROOT / "runs" / "av_nextvec_3060" / args.objective)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -728,9 +776,11 @@ def main():
         flow_num_samples=args.num_samples,
         delta_rms=delta_rms,
         audio_target_mode=args.ml6_target_mode,
+        ml6_recon_weight=args.ml6_recon_weight,
+        ml6_residual_skip=args.ml6_residual_skip,
     ).to(device)
     param_count = model.parameter_count()
-    log(f"[model] objective={args.objective} params={param_count} audio_layers={args.audio_num_layers} target={args.ml6_target_mode} delta_rms={delta_rms}")
+    log(f"[model] objective={args.objective} params={param_count} audio_layers={args.audio_num_layers} target={args.ml6_target_mode} recon_w={args.ml6_recon_weight} skip={args.ml6_residual_skip} delta_rms={delta_rms}")
     if device.type == "cuda":
         log(f"[cuda] {torch.cuda.get_device_name(device)} VRAM={torch.cuda.get_device_properties(device).total_memory/1e9:.2f}GB")
 
@@ -835,6 +885,11 @@ def main():
         "param_count": param_count,
         "best_val_loss": best_val,
         "best_step": best_step,
+        "audio_num_layers": args.audio_num_layers,
+        "audio_target_mode": model.audio_target_mode,
+        "ml6_recon_weight": args.ml6_recon_weight,
+        "ml6_residual_skip": args.ml6_residual_skip,
+        "num_samples": args.num_samples,
         "delta_rms": delta_rms,
         "out_dir": str(out_dir),
     }
