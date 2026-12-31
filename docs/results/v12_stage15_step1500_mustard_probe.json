@@ -1,0 +1,496 @@
+{
+  "probe": "v12_av_affect_linear_probe",
+  "ckpt": "checkpoints/v12_stage15_sft_step01500.pt",
+  "step": 1500,
+  "llm": "HuggingFaceTB/SmolLM2-360M",
+  "resampler_version": "v2",
+  "load_info": {
+    "loaded": 418,
+    "missing_required_count": 0,
+    "skipped_shape_count": 0,
+    "skipped_unexpected_count": 0,
+    "resampler_changed": false
+  },
+  "device": "cuda",
+  "dataset": {
+    "name": "MUStARD",
+    "n": 690,
+    "n_pos": 345,
+    "n_neg": 345,
+    "n_groups_show_speaker": 23,
+    "n_speakers": 21,
+    "n_shows": 4,
+    "n_ticks_distribution": {
+      "2": 15,
+      "3": 30,
+      "4": 34,
+      "5": 41,
+      "6": 42,
+      "7": 47,
+      "8": 31,
+      "9": 93,
+      "10": 24,
+      "11": 71,
+      "12": 14,
+      "13": 56,
+      "14": 15,
+      "15": 54,
+      "16": 9,
+      "17": 20,
+      "18": 7,
+      "19": 26,
+      "20": 61
+    },
+    "text_mode": "context_utterance",
+    "max_seq_len": 768,
+    "batch_size": 4
+  },
+  "protocol": {
+    "primary": "5-fold GroupKFold grouped by show::speaker; no speaker/show-pair leakage across folds",
+    "supplementary_speaker": "5-fold GroupKFold grouped by speaker",
+    "supplementary_show": "show-disjoint GroupKFold grouped by show (k = min(5, n_shows))",
+    "classifier": "StandardScaler + LogisticRegression(max_iter=2000, C=0.1)",
+    "macro_f1_labels": [
+      0,
+      1
+    ],
+    "ablations": {
+      "full_av": "A+V active",
+      "blind_a_only": "V slots masked; feature = BOT + mean A",
+      "deaf_v_only": "A slots masked; feature = BOT + mean V"
+    },
+    "feature_layout": {
+      "mimir_bot": "concat(mean over BOT hidden states, last valid token hidden) = 2*D",
+      "mimir_v": "mean over active V slot hidden states = D",
+      "mimir_a": "mean over active A slot hidden states = D",
+      "full_dim": 3840,
+      "blind_dim": 2880,
+      "deaf_dim": 2880,
+      "raw_dim": 1536,
+      "raw": "concat(frozen DINOv2 patch-mean over 256 patches & ticks [768], frozen WavLM L12 time-mean [768])"
+    },
+    "seed": 42
+  },
+  "results": {
+    "full_av": {
+      "n": 690,
+      "n_groups": 23,
+      "folds": 5,
+      "acc": 64.48,
+      "acc_std": 7.52,
+      "macro_f1": 60.62,
+      "macro_f1_std": 6.94,
+      "oof_acc": 64.35,
+      "oof_macro_f1": 64.32,
+      "per_fold_acc": [
+        60.76,
+        54.89,
+        60.15,
+        74.44,
+        72.18
+      ],
+      "per_fold_macro_f1": [
+        57.13,
+        54.58,
+        59.7,
+        74.11,
+        57.6
+      ]
+    },
+    "blind_a_only": {
+      "n": 690,
+      "n_groups": 23,
+      "folds": 5,
+      "acc": 58.56,
+      "acc_std": 5.59,
+      "macro_f1": 54.8,
+      "macro_f1_std": 6.86,
+      "oof_acc": 58.41,
+      "oof_macro_f1": 58.4,
+      "per_fold_acc": [
+        54.43,
+        57.14,
+        51.88,
+        67.67,
+        61.65
+      ],
+      "per_fold_macro_f1": [
+        50.21,
+        56.99,
+        51.55,
+        67.19,
+        48.08
+      ]
+    },
+    "deaf_v_only": {
+      "n": 690,
+      "n_groups": 23,
+      "folds": 5,
+      "acc": 62.99,
+      "acc_std": 7.2,
+      "macro_f1": 58.89,
+      "macro_f1_std": 8.42,
+      "oof_acc": 63.04,
+      "oof_macro_f1": 63.04,
+      "per_fold_acc": [
+        64.56,
+        54.89,
+        55.64,
+        74.44,
+        65.41
+      ],
+      "per_fold_macro_f1": [
+        60.95,
+        54.58,
+        55.6,
+        74.01,
+        49.29
+      ]
+    },
+    "raw_dino_wavlm": {
+      "n": 690,
+      "n_groups": 23,
+      "folds": 5,
+      "acc": 60.41,
+      "acc_std": 5.86,
+      "macro_f1": 56.55,
+      "macro_f1_std": 3.97,
+      "oof_acc": 60.29,
+      "oof_macro_f1": 60.21,
+      "per_fold_acc": [
+        56.96,
+        52.63,
+        59.4,
+        63.16,
+        69.92
+      ],
+      "per_fold_macro_f1": [
+        54.61,
+        52.36,
+        59.29,
+        62.95,
+        53.53
+      ]
+    }
+  },
+  "comparisons": {
+    "full_vs_blind": {
+      "acc_diff": 5.92,
+      "macro_f1_diff": 5.82,
+      "full_gt_blind_acc": true,
+      "full_gt_blind_macro_f1": true
+    },
+    "full_vs_deaf": {
+      "acc_diff": 1.49,
+      "macro_f1_diff": 1.73,
+      "full_gt_deaf_acc": true,
+      "full_gt_deaf_macro_f1": true
+    },
+    "full_beats_both_by_macro_f1": true,
+    "full_beats_both_by_acc": true
+  },
+  "diagnostics_full_bot_va_raw": {
+    "full_bot_only": {
+      "n": 690,
+      "n_groups": 23,
+      "folds": 5,
+      "acc": 64.28,
+      "acc_std": 3.77,
+      "macro_f1": 60.75,
+      "macro_f1_std": 6.57,
+      "oof_acc": 64.2,
+      "oof_macro_f1": 64.2,
+      "per_fold_acc": [
+        62.03,
+        59.4,
+        65.41,
+        70.68,
+        63.91
+      ],
+      "per_fold_macro_f1": [
+        57.0,
+        59.29,
+        65.25,
+        70.57,
+        51.64
+      ]
+    },
+    "full_va_only": {
+      "n": 690,
+      "n_groups": 23,
+      "folds": 5,
+      "acc": 64.13,
+      "acc_std": 7.13,
+      "macro_f1": 59.54,
+      "macro_f1_std": 7.27,
+      "oof_acc": 64.06,
+      "oof_macro_f1": 63.97,
+      "per_fold_acc": [
+        62.03,
+        54.14,
+        60.15,
+        73.68,
+        70.68
+      ],
+      "per_fold_macro_f1": [
+        58.51,
+        54.09,
+        59.23,
+        73.19,
+        52.69
+      ]
+    },
+    "raw_dino_only": {
+      "n": 690,
+      "n_groups": 23,
+      "folds": 5,
+      "acc": 56.82,
+      "acc_std": 5.89,
+      "macro_f1": 53.93,
+      "macro_f1_std": 7.36,
+      "oof_acc": 56.67,
+      "oof_macro_f1": 56.57,
+      "per_fold_acc": [
+        52.53,
+        48.87,
+        58.65,
+        66.17,
+        57.89
+      ],
+      "per_fold_macro_f1": [
+        50.63,
+        48.87,
+        58.41,
+        66.04,
+        45.71
+      ]
+    },
+    "raw_wavlm_only": {
+      "n": 690,
+      "n_groups": 23,
+      "folds": 5,
+      "acc": 56.11,
+      "acc_std": 4.87,
+      "macro_f1": 52.5,
+      "macro_f1_std": 5.1,
+      "oof_acc": 55.8,
+      "oof_macro_f1": 55.79,
+      "per_fold_acc": [
+        47.47,
+        57.89,
+        55.64,
+        57.14,
+        62.41
+      ],
+      "per_fold_macro_f1": [
+        44.42,
+        56.82,
+        55.64,
+        57.06,
+        48.56
+      ]
+    }
+  },
+  "supplementary_speaker_disjoint_5fold": {
+    "full_av": {
+      "n": 690,
+      "n_groups": 21,
+      "folds": 5,
+      "acc": 67.16,
+      "acc_std": 4.38,
+      "macro_f1": 65.18,
+      "macro_f1_std": 5.04,
+      "oof_acc": 66.96,
+      "oof_macro_f1": 66.94,
+      "per_fold_acc": [
+        60.76,
+        63.64,
+        68.94,
+        69.47,
+        72.99
+      ],
+      "per_fold_macro_f1": [
+        57.13,
+        63.6,
+        65.62,
+        66.82,
+        72.71
+      ]
+    },
+    "blind_a_only": {
+      "n": 690,
+      "n_groups": 21,
+      "folds": 5,
+      "acc": 60.2,
+      "acc_std": 4.59,
+      "macro_f1": 58.4,
+      "macro_f1_std": 5.74,
+      "oof_acc": 60.0,
+      "oof_macro_f1": 59.96,
+      "per_fold_acc": [
+        54.43,
+        59.85,
+        56.06,
+        66.41,
+        64.23
+      ],
+      "per_fold_macro_f1": [
+        50.21,
+        59.85,
+        53.32,
+        64.42,
+        64.2
+      ]
+    },
+    "deaf_v_only": {
+      "n": 690,
+      "n_groups": 21,
+      "folds": 5,
+      "acc": 62.99,
+      "acc_std": 3.71,
+      "macro_f1": 60.31,
+      "macro_f1_std": 2.92,
+      "oof_acc": 63.04,
+      "oof_macro_f1": 63.01,
+      "per_fold_acc": [
+        64.56,
+        56.06,
+        63.64,
+        67.18,
+        63.5
+      ],
+      "per_fold_macro_f1": [
+        60.95,
+        55.9,
+        58.1,
+        63.41,
+        63.17
+      ]
+    },
+    "raw_dino_wavlm": {
+      "n": 690,
+      "n_groups": 21,
+      "folds": 5,
+      "acc": 60.48,
+      "acc_std": 5.98,
+      "macro_f1": 58.3,
+      "macro_f1_std": 7.04,
+      "oof_acc": 60.43,
+      "oof_macro_f1": 60.29,
+      "per_fold_acc": [
+        56.96,
+        56.06,
+        59.09,
+        58.02,
+        72.26
+      ],
+      "per_fold_macro_f1": [
+        54.61,
+        56.06,
+        55.39,
+        53.21,
+        72.25
+      ]
+    }
+  },
+  "supplementary_show_disjoint": {
+    "full_av": {
+      "n": 690,
+      "n_groups": 4,
+      "folds": 4,
+      "acc": 71.25,
+      "acc_std": 11.49,
+      "macro_f1": 53.49,
+      "macro_f1_std": 11.03,
+      "oof_acc": 65.51,
+      "oof_macro_f1": 65.5,
+      "per_fold_acc": [
+        71.07,
+        55.0,
+        87.5,
+        71.43
+      ],
+      "per_fold_macro_f1": [
+        70.75,
+        54.89,
+        46.67,
+        41.67
+      ]
+    },
+    "blind_a_only": {
+      "n": 690,
+      "n_groups": 4,
+      "folds": 4,
+      "acc": 54.77,
+      "acc_std": 12.34,
+      "macro_f1": 44.87,
+      "macro_f1_std": 12.41,
+      "oof_acc": 56.81,
+      "oof_macro_f1": 55.69,
+      "per_fold_acc": [
+        54.78,
+        58.57,
+        70.0,
+        35.71
+      ],
+      "per_fold_macro_f1": [
+        53.67,
+        58.31,
+        41.18,
+        26.32
+      ]
+    },
+    "deaf_v_only": {
+      "n": 690,
+      "n_groups": 4,
+      "folds": 4,
+      "acc": 71.04,
+      "acc_std": 14.72,
+      "macro_f1": 55.32,
+      "macro_f1_std": 8.76,
+      "oof_acc": 60.87,
+      "oof_macro_f1": 60.57,
+      "per_fold_acc": [
+        64.89,
+        50.71,
+        90.0,
+        78.57
+      ],
+      "per_fold_macro_f1": [
+        63.75,
+        49.58,
+        63.96,
+        44.0
+      ]
+    },
+    "raw_dino_wavlm": {
+      "n": 690,
+      "n_groups": 4,
+      "folds": 4,
+      "acc": 62.15,
+      "acc_std": 12.49,
+      "macro_f1": 48.28,
+      "macro_f1_std": 10.43,
+      "oof_acc": 59.71,
+      "oof_macro_f1": 59.69,
+      "per_fold_acc": [
+        61.8,
+        54.29,
+        82.5,
+        50.0
+      ],
+      "per_fold_macro_f1": [
+        61.79,
+        52.78,
+        45.21,
+        33.33
+      ]
+    }
+  },
+  "elapsed_s": 493.9,
+  "timings_s": {
+    "encode": 360.6,
+    "total": 493.9
+  },
+  "peak_vram_gib": 3.03
+}

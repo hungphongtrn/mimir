@@ -1,0 +1,82 @@
+{
+  "ckpt": "checkpoints/v12_stage15_sft_step01500.pt",
+  "step": 1500,
+  "resampler_version": "v2",
+  "val_realtalk": {
+    "lm_loss": 2.7793,
+    "ppl": 16.1078,
+    "v_flow": 0.93786,
+    "a_flow": 0.70885,
+    "n_tokens": 10045,
+    "n_batches": 16,
+    "per_dataset": {
+      "omnivideo": {
+        "lm_loss": 2.7793,
+        "ppl": 16.1078,
+        "n_tokens": 10045
+      }
+    }
+  },
+  "batch_size": 16,
+  "precision": "bf16",
+  "iemocap_loso": {
+    "n": 700,
+    "BOT": {
+      "acc": 50.14,
+      "macro_f1": 44.64
+    },
+    "AUD": {
+      "acc": 52.43,
+      "macro_f1": 47.57
+    }
+  },
+  "esd_unseen_speaker": {
+    "n": 800,
+    "BOT": {
+      "acc": 46.62,
+      "macro_f1": 45.66
+    },
+    "AUD": {
+      "acc": 53.0,
+      "macro_f1": 52.06
+    }
+  },
+  "StressTest": {
+    "full": {
+      "n": 218,
+      "word_f1": 21.07,
+      "top1_acc": 23.39,
+      "pair_acc": 3.96
+    },
+    "deaf": {
+      "n": 218,
+      "word_f1": 22.31,
+      "top1_acc": 24.77,
+      "pair_acc": 0.99
+    },
+    "gain": -1.24
+  },
+  "StressPresso": {
+    "full": {
+      "n": 202,
+      "word_f1": 16.99,
+      "top1_acc": 17.33,
+      "pair_acc": 1.04
+    },
+    "deaf": {
+      "n": 202,
+      "word_f1": 13.59,
+      "top1_acc": 13.86,
+      "pair_acc": 0.0
+    },
+    "gain": 3.4
+  },
+  "timings_s": {
+    "iemocap_loso": 44.58,
+    "esd_unseen_speaker": 42.79,
+    "StressTest": 51.59,
+    "StressPresso": 44.54
+  },
+  "elapsed_s": 183.5,
+  "peak_vram_gib": 3.67
+}
