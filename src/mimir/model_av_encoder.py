@@ -58,6 +58,10 @@ class AVEncoderConfig:
     max_ticks: int = 48
     p_drop_v: float = 0.15
     p_drop_a: float = 0.15
+    # Multi-layer WavLM (SALMONN-2 MLF): 1 = legacy single-layer a_sub4 [B,T,4,768];
+    # >1 = [B,T,4,L,768] with per-layer LayerNorm + concat + bottleneck MLP.
+    audio_num_layers: int = 1
+    audio_mlf_hidden: int = 1024
 
 
 class AVTemporalRoPE(nn.Module):
@@ -127,10 +131,30 @@ class AVEncoder(nn.Module):
     def __init__(self, cfg: AVEncoderConfig):
         super().__init__()
         self.cfg = cfg
+        if int(cfg.audio_num_layers) < 1:
+            raise ValueError("audio_num_layers must be >= 1")
         self.v_in = nn.Linear(cfg.latent_dim, cfg.d_model)
-        self.a_in = nn.Linear(cfg.latent_dim, cfg.d_model)
         self.v_norm = RMSNorm(cfg.d_model)
-        self.a_norm = RMSNorm(cfg.d_model)
+        self.a_layer_norms = nn.ModuleList()
+        self.audio_mlf = None
+        self.audio_mlf_norm = None
+        if int(cfg.audio_num_layers) > 1:
+            # SALMONN-2 MLF input module: per-layer LN -> concat -> bottleneck MLP -> RMSNorm.
+            # No extra tokens: the 4 audio slots/tick are preserved exactly.
+            self.a_in = None
+            self.a_norm = None
+            self.a_layer_norms = nn.ModuleList(
+                [nn.LayerNorm(cfg.latent_dim) for _ in range(int(cfg.audio_num_layers))]
+            )
+            self.audio_mlf = nn.Sequential(
+                nn.Linear(int(cfg.audio_num_layers) * cfg.latent_dim, cfg.audio_mlf_hidden),
+                nn.GELU(),
+                nn.Linear(cfg.audio_mlf_hidden, cfg.d_model),
+            )
+            self.audio_mlf_norm = RMSNorm(cfg.d_model)
+        else:
+            self.a_in = nn.Linear(cfg.latent_dim, cfg.d_model)
+            self.a_norm = RMSNorm(cfg.d_model)
         self.channel_emb = nn.Parameter(torch.randn(2, cfg.d_model) * 0.02)
         self.slot_emb = nn.Parameter(torch.randn(max(cfg.n_v, cfg.n_a), cfg.d_model) * 0.02)
         self.mask_v = nn.Parameter(torch.randn(cfg.d_model) * 0.02)
@@ -164,12 +188,26 @@ class AVEncoder(nn.Module):
         Returns:
             [B, T, n_v+n_a, d_model] (tokens ordered [4V, 4A]) or list thereof.
         """
-        if v.ndim != 4 or a.ndim != 4:
-            raise ValueError(f"Expected v,a as [B,T,slots,D], got {tuple(v.shape)} and {tuple(a.shape)}")
+        if v.ndim != 4:
+            raise ValueError(f"Expected v as [B,T,slots,D], got {tuple(v.shape)}")
+        if int(self.cfg.audio_num_layers) > 1:
+            if a.ndim != 5:
+                raise ValueError(
+                    f"Expected multi-layer a as [B,T,4,L,D] with L={self.cfg.audio_num_layers}, "
+                    f"got {tuple(a.shape)}"
+                )
+        elif a.ndim != 4:
+            raise ValueError(f"Expected single-layer a as [B,T,4,D], got {tuple(a.shape)}")
         B, T, nv, D = v.shape
         na = a.shape[2]
         if nv != N_V or na != N_A:
             raise ValueError(f"Expected 4V+4A slots, got {nv}V+{na}A")
+        if int(self.cfg.audio_num_layers) > 1 and (a.shape[3] != int(self.cfg.audio_num_layers) or a.shape[4] != D):
+            raise ValueError(
+                f"Expected a layer dim {self.cfg.audio_num_layers} and feature dim {D}, got {tuple(a.shape)}"
+            )
+        if int(self.cfg.audio_num_layers) == 1 and a.shape[3] != D:
+            raise ValueError(f"Expected audio feature dim {D}, got {a.shape[3]}")
         if T > self.cfg.max_ticks:
             raise ValueError(f"T={T} exceeds max_ticks={self.cfg.max_ticks}")
         if v_mask is None:
@@ -182,7 +220,16 @@ class AVEncoder(nn.Module):
         d = self.cfg.d_model
         slot = self.slot_emb[:N_V].view(1, 1, N_V, d)
         v_tok = self.v_norm(self.v_in(v.float())) + self.channel_emb[0].view(1, 1, 1, d) + slot
-        a_tok = self.a_norm(self.a_in(a.float())) + self.channel_emb[1].view(1, 1, 1, d) + slot
+        if int(self.cfg.audio_num_layers) > 1:
+            af = a.float()
+            per_layer = [
+                self.a_layer_norms[i](af[..., i, :]) for i in range(int(self.cfg.audio_num_layers))
+            ]
+            a_cat = torch.stack(per_layer, dim=-2).flatten(-2)  # [B,T,na,L*D]
+            a_tok = self.audio_mlf_norm(self.audio_mlf(a_cat))
+        else:
+            a_tok = self.a_norm(self.a_in(a.float()))
+        a_tok = a_tok + self.channel_emb[1].view(1, 1, 1, d) + slot
         v_masked = self.mask_v.view(1, 1, 1, d) + self.channel_emb[0].view(1, 1, 1, d) + slot
         a_masked = self.mask_a.view(1, 1, 1, d) + self.channel_emb[1].view(1, 1, 1, d) + slot
         v_tok = torch.where(v_mask.unsqueeze(-1).unsqueeze(-1), v_tok, v_masked)
@@ -264,11 +311,25 @@ class AVNextVecModel(nn.Module):
         infonce_weight: float = 0.5,
         pair_swap_weight: float = 0.25,
         pair_swap_p: float = 0.25,
+        audio_num_layers: Optional[int] = None,
+        audio_target_mode: Optional[str] = None,
     ):
         super().__init__()
         if objective not in self.OBJECTIVES:
             raise ValueError(f"Unknown objective {objective}; choose from {self.OBJECTIVES}")
         self.cfg = cfg or AVEncoderConfig()
+        if audio_num_layers is not None:
+            self.cfg.audio_num_layers = int(audio_num_layers)
+        if int(self.cfg.audio_num_layers) < 1:
+            raise ValueError("audio_num_layers must be >= 1")
+        self.audio_num_layers = int(self.cfg.audio_num_layers)
+        if audio_target_mode is None:
+            audio_target_mode = "l4_l12" if self.audio_num_layers > 1 else "l12"
+        if audio_target_mode not in ("l12", "l4_l12"):
+            raise ValueError(f"Unknown audio_target_mode {audio_target_mode}; choose l12 or l4_l12")
+        if audio_target_mode == "l4_l12" and self.audio_num_layers < 2:
+            raise ValueError("audio_target_mode=l4_l12 requires audio_num_layers >= 2")
+        self.audio_target_mode = audio_target_mode
         self.objective = objective
         self.flow_num_samples = int(flow_num_samples)
         self.flow_hidden = int(flow_hidden)
@@ -290,7 +351,7 @@ class AVNextVecModel(nn.Module):
         self.flow_horizon_emb = None
         if objective in ("raw_flow", "delta_flow", "delta_flow_xmodal"):
             self.v_flow = FlowMatchingHead(d, LATENT_DIM, hidden_dim=flow_hidden, n_layers=flow_layers)
-            self.a_flow = FlowMatchingHead(d, LATENT_DIM, hidden_dim=flow_hidden, n_layers=flow_layers)
+            self.a_flow = FlowMatchingHead(d, self.audio_target_dim, hidden_dim=flow_hidden, n_layers=flow_layers)
             if objective != "raw_flow":
                 self.flow_horizon_emb = nn.Embedding(2, d)
 
@@ -312,6 +373,38 @@ class AVNextVecModel(nn.Module):
             )
         else:
             self.sigreg = None
+
+    @property
+    def audio_target_layers(self) -> List[int]:
+        """Indices into the L layer axis used as audio delta-flow targets."""
+        if self.audio_target_mode == "l4_l12":
+            return [1, self.audio_num_layers - 1]
+        return [self.audio_num_layers - 1]
+
+    @property
+    def audio_target_names(self) -> List[str]:
+        if self.audio_target_mode == "l4_l12":
+            return ["l4", "l12"]
+        return ["l12"]
+
+    @property
+    def audio_target_dim(self) -> int:
+        return LATENT_DIM * len(self.audio_target_layers)
+
+    def audio_rms_values(self, horizon: int) -> List[float]:
+        """Per-target-layer delta RMS (l4/l12 keys with legacy a_h fallback)."""
+        vals: List[float] = []
+        for nm in self.audio_target_names:
+            key = f"a_{nm}_h{horizon}"
+            if key not in self.delta_rms:
+                key = f"a_h{horizon}"
+            vals.append(max(float(self.delta_rms.get(key, 1.0)), 1e-4))
+        return vals
+
+    def audio_rms_tensor(self, horizon: int) -> torch.Tensor:
+        """[audio_target_dim] per-feature RMS vector for reconstructing normalized deltas."""
+        vals = self.audio_rms_values(horizon)
+        return torch.cat([torch.full((LATENT_DIM,), float(v)) for v in vals], dim=0)
 
     def encode(self, v, a, v_mask=None, a_mask=None, return_all_layers=False):
         return self.encoder.encode(v, a, v_mask=v_mask, a_mask=a_mask, return_all_layers=return_all_layers)
@@ -353,6 +446,9 @@ class AVNextVecModel(nn.Module):
         pred = self._flow_head(modality)(xt, tau.squeeze(-1), ce)
         return F.mse_loss(pred.float(), (x1 - x0).float())
 
+    def _flow_out_dim(self, modality: str) -> int:
+        return LATENT_DIM if modality == "v" else int(self.audio_target_dim)
+
     @torch.inference_mode()
     def sample_flow(
         self,
@@ -364,15 +460,16 @@ class AVNextVecModel(nn.Module):
         seed: int = 42,
     ) -> torch.Tensor:
         """Deterministic flow predictor: fixed-seed K-sample Euler/midpoint ODE mean."""
+        out_dim = self._flow_out_dim(modality)
         if cond.shape[0] == 0:
-            return cond.new_zeros((0, LATENT_DIM))
+            return cond.new_zeros((0, out_dim))
         c = self._flow_cond(cond, horizon)
         n = c.shape[0]
         k = int(num_samples)
         ce = c.unsqueeze(1).expand(n, k, -1).reshape(n * k, -1)
         gen = torch.Generator(device=cond.device)
         gen.manual_seed(int(seed))
-        x = torch.randn((n * k, LATENT_DIM), generator=gen, device=cond.device, dtype=torch.float32)
+        x = torch.randn((n * k, out_dim), generator=gen, device=cond.device, dtype=torch.float32)
         head = self._flow_head(modality)
         dt = 1.0 / num_steps
         for s in range(num_steps):
@@ -384,7 +481,7 @@ class AVNextVecModel(nn.Module):
                 x = x + dt * v_mid
             else:
                 x = x + dt * v1
-        return x.view(n, k, LATENT_DIM).mean(dim=1)
+        return x.view(n, k, out_dim).mean(dim=1)
 
     # ------------------------------------------------------------------ jepa
     def jepa_predict(self, h_pooled: torch.Tensor, direction: int, horizon: int) -> Tuple[torch.Tensor, torch.Tensor]:
@@ -414,6 +511,8 @@ class AVNextVecModel(nn.Module):
         return {
             "objective": self.objective,
             "encoder_cfg": asdict(self.cfg),
+            "audio_num_layers": self.audio_num_layers,
+            "audio_target_mode": self.audio_target_mode,
             "flow_num_samples": self.flow_num_samples,
             "flow_hidden": self.flow_hidden,
             "flow_layers": self.flow_layers,
@@ -457,6 +556,8 @@ def load_av_checkpoint(path: str, map_location: str = "cpu") -> Tuple[AVNextVecM
         infonce_weight=cfgd.get("infonce_weight", 0.5),
         pair_swap_weight=cfgd.get("pair_swap_weight", 0.25),
         pair_swap_p=cfgd.get("pair_swap_p", 0.25),
+        audio_num_layers=cfgd.get("audio_num_layers"),
+        audio_target_mode=cfgd.get("audio_target_mode"),
     )
     model.load_state_dict(payload["model"], strict=True)
     return model, payload

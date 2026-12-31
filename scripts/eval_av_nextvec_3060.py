@@ -70,6 +70,30 @@ def log(msg: str) -> None:
     print(f"[{time.strftime('%H:%M:%S')}] {msg}", flush=True)
 
 
+def resolve_eval_paths(data_dir: Path) -> Dict[str, Path]:
+    """Resolve stats/val/crema/vox paths for features_a100_mt or multilayer_wavlm_pilot."""
+    data_dir = Path(data_dir)
+
+    def _first(cands):
+        for c in cands:
+            if Path(c).exists():
+                return Path(c)
+        return Path(cands[0])
+
+    return {
+        "stats": _first([data_dir / "stats_ml6.pt", data_dir / "stats_mt.pt"]),
+        "val": _first([data_dir / "val_ml6.pt", data_dir / "val_mt.pt"]),
+        "crema": _first([
+            data_dir / "cremad_ml6.pt", data_dir / "cremad_mt_4v4a1w.pt",
+            ROOT / "data" / "cremad_mt_4v4a1w.pt",
+        ]),
+        "vox": _first([
+            data_dir / "voxparadox_ml6.pt", ROOT / "data" / "voxparadox_2hz_sub4.pt",
+            data_dir / "voxparadox_2hz_sub4.pt",
+        ]),
+    }
+
+
 # ---------------------------------------------------------------------------
 # Probe helpers (exact eval_v8_cremad_native_mt / eval_v10_voxparadox protocol)
 # ---------------------------------------------------------------------------
@@ -227,13 +251,60 @@ def effective_rank(features) -> float:
 # Feature extraction helpers
 # ---------------------------------------------------------------------------
 
-def normalize_clip(r: dict, stats: dict) -> Tuple[torch.Tensor, torch.Tensor, int]:
-    vm, vs = stats["v_mean"].float(), stats["v_std"].float().clamp(min=1e-5)
+def _audio_src(r: dict) -> torch.Tensor:
+    a = r.get("a_ml6")
+    if a is None:
+        a = r.get("a_sub4")
+    if a is None:
+        raise KeyError("record has neither 'a_ml6' nor 'a_sub4'")
+    return a
+
+
+def _norm_audio_tensor(a: torch.Tensor, is_ml6: bool, stats: dict, audio_num_layers: int) -> torch.Tensor:
+    """a: [T,4,L,768] (ml6) or [T,4,768] (legacy). Returns [T,4,768] for L=1 or [T,4,L,768]."""
+    a = a.float()
+    if is_ml6:
+        if int(audio_num_layers) == 1:
+            if "a_mean" in stats and torch.as_tensor(stats["a_mean"]).numel() == LATENT_DIM:
+                am, as_ = stats["a_mean"].float(), stats["a_std"].float().clamp(min=1e-5)
+            else:
+                am = stats["a_ml6_mean"].float()[-1]
+                as_ = stats["a_ml6_std"].float()[-1].clamp(min=1e-5)
+            return (a[:, :, -1, :] - am) / as_
+        if "a_ml6_mean" not in stats:
+            raise KeyError("stats lacks a_ml6_mean/a_ml6_std for multi-layer audio")
+        am = stats["a_ml6_mean"].float()
+        as_ = stats["a_ml6_std"].float().clamp(min=1e-5)
+        L_avail = int(a.shape[2])
+        if L_avail < int(audio_num_layers):
+            raise ValueError(f"Requested audio_num_layers={audio_num_layers}, record has L={L_avail}")
+        if am.ndim == 1:
+            am = am.view(1, -1).expand(int(audio_num_layers), -1)
+            as_ = as_.view(1, -1).expand(int(audio_num_layers), -1)
+        L = int(audio_num_layers)
+        return (a[:, :, :L, :] - am[:L].view(1, 1, L, LATENT_DIM)) / as_[:L].view(1, 1, L, LATENT_DIM)
+    if int(audio_num_layers) > 1:
+        raise ValueError("audio_num_layers>1 requires a_ml6 records; found legacy a_sub4")
     am, as_ = stats["a_mean"].float(), stats["a_std"].float().clamp(min=1e-5)
-    T = int(r["num_ticks"])
+    return (a - am) / as_
+
+
+def normalize_clip(r: dict, stats: dict, audio_num_layers: int = 1) -> Tuple[torch.Tensor, torch.Tensor, int]:
+    vm, vs = stats["v_mean"].float(), stats["v_std"].float().clamp(min=1e-5)
+    is_ml6 = r.get("a_ml6") is not None
+    T = int(r.get("num_ticks", r["v_2x2"].shape[0]))
+    T = min(T, int(r["v_2x2"].shape[0]), int(_audio_src(r).shape[0]))
     v = (r["v_2x2"][:T].float() - vm) / vs
-    a = (r["a_sub4"][:T].float() - am) / as_
+    a = _norm_audio_tensor(_audio_src(r)[:T], is_ml6, stats, audio_num_layers)
     return v, a, T
+
+
+def normalize_audio_record(r: dict, stats: dict, audio_num_layers: int = 1) -> Tuple[torch.Tensor, int]:
+    is_ml6 = r.get("a_ml6") is not None
+    T = int(r.get("num_ticks", _audio_src(r).shape[0]))
+    T = min(T, int(_audio_src(r).shape[0]))
+    a = _norm_audio_tensor(_audio_src(r)[:T], is_ml6, stats, audio_num_layers)
+    return a, T
 
 
 @torch.no_grad()
@@ -258,7 +329,8 @@ def encode_clips(
         Tmax = max(c["T"] for c in chunk)
         B = len(chunk)
         v = torch.zeros(B, Tmax, N_V, LATENT_DIM, dtype=torch.float32)
-        a = torch.zeros(B, Tmax, N_A, LATENT_DIM, dtype=torch.float32)
+        a_shape = tuple(chunk[0]["a"].shape[1:])  # (4,768) or (4,L,768)
+        a = torch.zeros((B, Tmax) + a_shape, dtype=torch.float32)
         valid = torch.zeros(B, Tmax, dtype=torch.bool)
         for i, c in enumerate(chunk):
             T = c["T"]
@@ -304,11 +376,19 @@ def pool_hidden(h: torch.Tensor, mode: str = "full") -> torch.Tensor:
     return torch.cat([hv, ha], dim=-1)
 
 
+def _baseline_audio_obs(c: dict) -> torch.Tensor:
+    """Raw frozen WavLM L12 baseline (for ml6 clips use last layer only for apples-to-apples dims)."""
+    a = c["a"]
+    if a.ndim == 4:
+        a = a[..., -1, :]
+    return a
+
+
 def baseline_raw_features(clips: List[dict], mode: str = "full") -> torch.Tensor:
     feats = []
     for c in clips:
         vp = c["v"].mean(dim=(0, 1))
-        ap = c["a"].mean(dim=(0, 1))
+        ap = _baseline_audio_obs(c).mean(dim=(0, 1))
         if mode == "v_only":
             feats.append(vp)
         elif mode == "a_only":
@@ -372,7 +452,7 @@ def eval_cremad(model, is_baseline: bool, clips_tr, clips_va, labels_tr, labels_
             if aj.shape[0] > T:
                 aj = aj[:T]
             elif aj.shape[0] < T:
-                aj = torch.cat([aj, aj[-1:].expand(T - aj.shape[0], -1, -1)], dim=0)
+                aj = torch.cat([aj, aj[-1:].expand((T - aj.shape[0],) + tuple(aj.shape[1:]))], dim=0)
             swapped_clips.append({"v": c["v"], "a": aj, "T": T})
         X_sw = baseline_raw_features(swapped_clips, "full")
     else:
@@ -384,7 +464,7 @@ def eval_cremad(model, is_baseline: bool, clips_tr, clips_va, labels_tr, labels_
             if aj.shape[0] > T:
                 aj = aj[:T]
             elif aj.shape[0] < T:
-                aj = torch.cat([aj, aj[-1:].expand(T - aj.shape[0], -1, -1)], dim=0)
+                aj = torch.cat([aj, aj[-1:].expand((T - aj.shape[0],) + tuple(aj.shape[1:]))], dim=0)
             swapped_clips.append({"v": c["v"], "a": aj, "T": T})
         X_sw = model_pooled_features(model, swapped_clips, device, "full")
 
@@ -430,8 +510,9 @@ def _gather_val_tick_features(model, is_baseline: bool, clips, device, batch_siz
         for c in clips:
             T = c["T"]
             v_tick = c["v"].mean(dim=1)  # [T,768]
-            a_tick = c["a"].mean(dim=1)
-            out.append({"v": v_tick, "a": a_tick, "T": T, "raw_v_tokens": c["v"].reshape(T * 4, LATENT_DIM), "raw_a_tokens": c["a"].reshape(T * 4, LATENT_DIM)})
+            a_obs = _baseline_audio_obs(c)
+            a_tick = a_obs.mean(dim=1)
+            out.append({"v": v_tick, "a": a_tick, "T": T, "raw_v_tokens": c["v"].reshape(T * 4, LATENT_DIM), "raw_a_tokens": a_obs.reshape(T * 4, LATENT_DIM)})
         return out
     hs_all = encode_clips(model, clips, device, mode="full", batch_size=batch_size, return_all_layers=True)
     out = []
@@ -444,6 +525,15 @@ def _gather_val_tick_features(model, is_baseline: bool, clips, device, batch_siz
         layer_tokens = {idx: hs[idx].reshape(T * 8, -1) for idx in (0, 4, 8) if idx < len(hs)}
         out.append({"v": hv_tick, "a": ha_tick, "T": T, "layer_tokens": layer_tokens})
     return out
+
+
+def _audio_target_obs(c: dict, model) -> torch.Tensor:
+    """[T,4,K*768] audio target observation matching model.audio_target_mode."""
+    a = c["a"]
+    if a.ndim == 4:
+        parts = [a[..., li, :] for li in model.audio_target_layers]
+        return torch.cat(parts, dim=-1)
+    return a
 
 
 def eval_val_diagnostics(model, is_baseline: bool, objective: Optional[str], clips, device, stats) -> dict:
@@ -487,7 +577,8 @@ def eval_val_diagnostics(model, is_baseline: bool, objective: Optional[str], cli
                     T = c["T"]
                     if T <= hz:
                         continue
-                    x = c[mod].mean(dim=1)  # [T,768]
+                    x_obs = c[mod] if mod == "v" else _baseline_audio_obs(c)
+                    x = x_obs.mean(dim=1)  # [T,768]
                     target_ticks.append(x[hz:])
                     copy_ticks.append(x[:-hz])
                 if target_ticks:
@@ -516,7 +607,8 @@ def eval_val_diagnostics(model, is_baseline: bool, objective: Optional[str], cli
                         T = c["T"]
                         if T <= hz:
                             continue
-                        x = c[mod].mean(dim=1)
+                        x_obs = c["v"] if mod == "v" else _audio_target_obs(c, model)
+                        x = x_obs.mean(dim=1)
                         target_ticks.append(x[hz:])
                         copy_ticks.append(x[:-hz])
                     l_copy = float(F.mse_loss(torch.cat(copy_ticks, 0), torch.cat(target_ticks, 0)).item()) if target_ticks else 0.0
@@ -540,7 +632,11 @@ def eval_val_diagnostics(model, is_baseline: bool, objective: Optional[str], cli
                         src_pool = (hv[0] if mod == "v" else ha[0]).mean(dim=1)  # [T,d]
                         cond = src_pool[: T - hz].float().to(device)
                         fut_hat, _ = model.jepa_predict(cond, dir_idx, hz)
-                        x = c[mod].mean(dim=1)
+                        if mod == "v":
+                            x = c["v"].mean(dim=1)
+                        else:
+                            a_last = c["a"][..., -1, :] if c["a"].ndim == 4 else c["a"]
+                            x = a_last.mean(dim=1)
                         pred_list.append(fut_hat.float().cpu())
                         target_list.append(x[hz:])
                         copy_list.append(x[: -hz])
@@ -564,13 +660,22 @@ def eval_val_diagnostics(model, is_baseline: bool, objective: Optional[str], cli
                         # split by clip in same order as cond_chunks
                         valid_clips = [c for c in clips if c["T"] > hz]
                         offset = 0
+                        out_dim = int(pred_slots.shape[-1])
                         for c, nt in zip(valid_clips, split_sizes):
-                            p = pred_slots[offset : offset + nt * 4].reshape(nt, 4, LATENT_DIM).mean(dim=1)
+                            p = pred_slots[offset : offset + nt * 4].reshape(nt, 4, out_dim).mean(dim=1)
                             offset += nt * 4
-                            x = c[mod].mean(dim=1)  # [T,768]
+                            x_obs = c["v"] if mod == "v" else _audio_target_obs(c, model)
+                            x = x_obs.mean(dim=1)  # [T,768] or [T,K*768]
                             if objective != "raw_flow":
-                                rms = float(model.delta_rms.get(f"{mod}_h{hz}", 1.0))
-                                p = x[:nt] + p * (rms + 1e-4)
+                                if mod == "v":
+                                    rms = float(model.delta_rms.get(f"v_h{hz}", 1.0))
+                                    p = x[:nt] + p * (rms + 1e-4)
+                                elif out_dim == LATENT_DIM:
+                                    rms = float(model.delta_rms.get(f"a_h{hz}", 1.0))
+                                    p = x[:nt] + p * (rms + 1e-4)
+                                else:
+                                    rms_vec = model.audio_rms_tensor(hz).to(p.device).float()
+                                    p = x[:nt] + p * (rms_vec + 1e-4).unsqueeze(0)
                             pred_list.append(p)
                             target_list.append(x[hz:])
                             copy_list.append(x[:nt])
@@ -705,17 +810,17 @@ def eval_val_diagnostics(model, is_baseline: bool, objective: Optional[str], cli
 # Data loading helpers
 # ---------------------------------------------------------------------------
 
-def load_cremad_clips(stats: dict):
-    data = torch.load(CREMA_PATH, map_location="cpu", weights_only=False)
+def load_cremad_clips(stats: dict, audio_num_layers: int = 1, path: Path = CREMA_PATH):
+    data = torch.load(path, map_location="cpu", weights_only=False)
     tr, va = data["train"], data["val"]
     clips_tr, labels_tr = [], []
     clips_va, labels_va = [], []
     for r in tr:
-        v, a, T = normalize_clip(r, stats)
+        v, a, T = normalize_clip(r, stats, audio_num_layers)
         clips_tr.append({"v": v, "a": a, "T": T})
         labels_tr.append(int(r["label"]))
     for r in va:
-        v, a, T = normalize_clip(r, stats)
+        v, a, T = normalize_clip(r, stats, audio_num_layers)
         clips_va.append({"v": v, "a": a, "T": T})
         labels_va.append(int(r["label"]))
     by_sent = defaultdict(list)
@@ -740,14 +845,11 @@ def load_cremad_clips(stats: dict):
     return clips_tr, clips_va, labels_tr, labels_va, meta
 
 
-def load_voxparadox_clips(stats: dict):
-    raw = torch.load(VOX_PATH, map_location="cpu", weights_only=False)
-    am, as_ = stats["a_mean"].float(), stats["a_std"].float().clamp(min=1e-5)
-    vm, vs = stats["v_mean"].float(), stats["v_std"].float().clamp(min=1e-5)
+def load_voxparadox_clips(stats: dict, audio_num_layers: int = 1, path: Path = VOX_PATH):
+    raw = torch.load(path, map_location="cpu", weights_only=False)
     recs, clips = [], []
     for r in raw:
-        a = (r["a_sub4"].float() - am) / as_
-        T = int(a.shape[0])
+        a, T = normalize_audio_record(r, stats, audio_num_layers)
         # dummy zero vision inputs; model masks V; baseline only uses audio
         v = torch.zeros(T, N_V, LATENT_DIM)
         recs.append({
@@ -761,12 +863,16 @@ def load_voxparadox_clips(stats: dict):
     return clips, recs
 
 
-def load_val_paired_clips(stats: dict):
-    raw = torch.load(VAL_PATH, map_location="cpu", weights_only=False)
-    paired = [r for r in raw if r.get("has_v") and r.get("has_a") and r.get("v_2x2") is not None and r.get("a_sub4") is not None]
+def load_val_paired_clips(stats: dict, audio_num_layers: int = 1, path: Path = VAL_PATH):
+    raw = torch.load(path, map_location="cpu", weights_only=False)
+    paired = [
+        r for r in raw
+        if r.get("has_v", True) and r.get("has_a", True) and r.get("v_2x2") is not None
+        and (r.get("a_ml6") is not None or r.get("a_sub4") is not None)
+    ]
     clips = []
     for r in paired:
-        v, a, T = normalize_clip(r, stats)
+        v, a, T = normalize_clip(r, stats, audio_num_layers)
         clips.append({"v": v, "a": a, "T": T, "clip_id": r.get("clip_id"), "source": r.get("source")})
     return clips
 
@@ -778,6 +884,9 @@ def load_val_paired_clips(stats: dict):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--device", default="cuda:0")
+    ap.add_argument("--data-dir", default=str(DATA_DIR))
+    ap.add_argument("--audio-num-layers", type=int, default=None)
+    ap.add_argument("--ml6-target-mode", choices=["l12", "l4_l12"], default=None)
     ap.add_argument("--out-json", default=str(ROOT / "docs" / "results" / "av_nextvec_3060_bakeoff.json"))
     ap.add_argument("--ckpt-dir", default=str(ROOT / "runs" / "av_nextvec_3060"))
     ap.add_argument("--batch-size", type=int, default=24)
@@ -788,12 +897,9 @@ def main():
 
     device = torch.device(args.device if torch.cuda.is_available() else "cpu")
     torch.manual_seed(42)
-    stats = torch.load(STATS_PATH, map_location="cpu", weights_only=False)
-
-    clips_tr, clips_va, labels_tr, labels_va, crema_meta = load_cremad_clips(stats)
-    vox_clips, vox_recs = load_voxparadox_clips(stats)
-    val_clips = load_val_paired_clips(stats)
-    log(f"loaded CREMA {len(clips_tr)}/{len(clips_va)}, VoxParadox {len(vox_clips)}, val_mt paired {len(val_clips)}")
+    data_dir = Path(args.data_dir)
+    paths = resolve_eval_paths(data_dir)
+    stats = torch.load(paths["stats"], map_location="cpu", weights_only=False)
 
     objectives = [o.strip() for o in args.objectives.split(",") if o.strip()]
     models = []
@@ -809,6 +915,30 @@ def main():
         train_summary = json.loads(sum_path.read_text()) if sum_path.exists() else {}
         log(f"loaded {obj}: step={payload.get('step')} val_loss={payload.get('val_loss')} params={model.parameter_count()}")
         models.append((obj, model, False, payload, train_summary))
+
+    ckpt_layer_sets = {int(m.cfg.audio_num_layers) for e in models if not e[2] for m in [e[1]]}
+    if args.audio_num_layers is not None:
+        audio_num_layers = int(args.audio_num_layers)
+    elif ckpt_layer_sets:
+        if len(ckpt_layer_sets) > 1:
+            raise ValueError(f"Checkpoints mix audio_num_layers={sorted(ckpt_layer_sets)}; pass --audio-num-layers")
+        audio_num_layers = next(iter(ckpt_layer_sets))
+    else:
+        audio_num_layers = 1
+    if ckpt_layer_sets and any(int(e[1].cfg.audio_num_layers) != audio_num_layers for e in models if not e[2]):
+        raise ValueError(f"--audio-num-layers={audio_num_layers} mismatches checkpoint(s) {sorted(ckpt_layer_sets)}")
+    if args.ml6_target_mode is not None:
+        for e in models:
+            if not e[2] and e[1].audio_target_mode != args.ml6_target_mode:
+                raise ValueError(
+                    f"--ml6-target-mode={args.ml6_target_mode} mismatches checkpoint {e[0]} "
+                    f"(audio_target_mode={e[1].audio_target_mode})"
+                )
+
+    clips_tr, clips_va, labels_tr, labels_va, crema_meta = load_cremad_clips(stats, audio_num_layers, paths["crema"])
+    vox_clips, vox_recs = load_voxparadox_clips(stats, audio_num_layers, paths["vox"])
+    val_clips = load_val_paired_clips(stats, audio_num_layers, paths["val"])
+    log(f"loaded CREMA {len(clips_tr)}/{len(clips_va)}, VoxParadox {len(vox_clips)}, val paired {len(val_clips)} (audio_num_layers={audio_num_layers}, data_dir={data_dir})")
 
     results = {}
     for entry in models:
@@ -856,6 +986,8 @@ def main():
             "seed": 42,
             "baseline": BASELINE_NAME,
             "objectives": objectives,
+            "data_dir": str(data_dir),
+            "audio_num_layers": audio_num_layers,
             "cremad_split": {"n_train": crema_meta["n_train"], "n_val": crema_meta["n_val"], "n_classes": crema_meta["n_classes"]},
             "voxparadox": {"n_items": len(vox_recs), "n_tasks": len({r["task_name"] for r in vox_recs})},
             "val_mt": {"n_paired_clips": len(val_clips)},

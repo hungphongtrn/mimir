@@ -40,46 +40,140 @@ from mimir.model_av_encoder import (  # noqa: E402
 )
 
 DATA_DIR = ROOT / "data" / "features_a100_mt"
-STATS_PATH = DATA_DIR / "stats_mt.pt"
-VAL_PATH = DATA_DIR / "val_mt.pt"
 
 
 def log(msg: str) -> None:
     print(f"[{time.strftime('%H:%M:%S')}] {msg}", flush=True)
 
 
+def resolve_data_paths(data_dir: Path) -> Tuple[Path, Path]:
+    """Resolve stats/val paths for either features_a100_mt (a_sub4) or multilayer_wavlm_pilot (a_ml6)."""
+    data_dir = Path(data_dir)
+    stats_path = data_dir / "stats_ml6.pt"
+    if not stats_path.exists():
+        stats_path = data_dir / "stats_mt.pt"
+    val_path = data_dir / "val_ml6.pt"
+    if not val_path.exists():
+        val_path = data_dir / "val_mt.pt"
+    return stats_path, val_path
+
+
+def list_train_shards(data_dir: Path) -> List[Path]:
+    data_dir = Path(data_dir)
+    exclude = (
+        "val_mt", "val_ml6", "stats_mt", "stats_ml6", "cremad_", "voxparadox_",
+        "librispeech_", "fineweb_", "speech_w", "README",
+    )
+    sh_dir = data_dir / "train_shards"
+    root = sh_dir if sh_dir.is_dir() else data_dir
+    return sorted(p for p in root.glob("*.pt") if not p.name.startswith(exclude))
+
+
+def is_paired_record(r: dict) -> bool:
+    if not (r.get("has_v", True) and r.get("has_a", True)):
+        return False
+    if r.get("v_2x2") is None:
+        return False
+    return (r.get("a_ml6") is not None) or (r.get("a_sub4") is not None)
+
+
+def _audio_src(r: dict) -> torch.Tensor:
+    a = r.get("a_ml6")
+    if a is None:
+        a = r.get("a_sub4")
+    if a is None:
+        raise KeyError("record has neither 'a_ml6' nor 'a_sub4'")
+    return a
+
+
+def audio_num_ticks(r: dict) -> int:
+    n = int(r.get("num_ticks", 0) or 0)
+    if n <= 0:
+        n = int(_audio_src(r).shape[0])
+    return n
+
+
+def normalize_audio_all_layers(r: dict, stats: dict, start: int, T: int) -> torch.Tensor:
+    """Normalize audio to [T,4,L,768]. L=6 for a_ml6, L=1 for legacy a_sub4."""
+    a = _audio_src(r)[start : start + T].float()
+    if r.get("a_ml6") is not None:
+        if "a_ml6_mean" in stats:
+            am = stats["a_ml6_mean"].float()
+            as_ = stats["a_ml6_std"].float().clamp(min=1e-5)
+            L_avail = int(a.shape[2])
+            if am.ndim == 1:
+                am = am.view(1, 1, 1, -1).expand(1, 1, L_avail, -1)
+            if as_.ndim == 1:
+                as_ = as_.view(1, 1, 1, -1).expand(1, 1, L_avail, -1)
+            L = min(L_avail, int(am.shape[0]))
+            a = (a[:, :, :L, :] - am[:L].view(1, 1, L, -1)) / as_[:L].view(1, 1, L, -1)
+        else:
+            am = stats["a_mean"].float()
+            as_ = stats["a_std"].float().clamp(min=1e-5)
+            a = (a - am.view(1, 1, 1, -1)) / as_.view(1, 1, 1, -1)
+    else:
+        am = stats["a_mean"].float()
+        as_ = stats["a_std"].float().clamp(min=1e-5)
+        a = (a - am) / as_
+        a = a.unsqueeze(2)  # [T,4,1,768]
+    return a
+
+
+def normalize_clip_slice(r: dict, stats: dict, audio_num_layers: int, start: int, T: int) -> Tuple[torch.Tensor, torch.Tensor]:
+    vm, vs = stats["v_mean"].float(), stats["v_std"].float().clamp(min=1e-5)
+    v = (r["v_2x2"][start : start + T].float() - vm) / vs
+    a_all = normalize_audio_all_layers(r, stats, start, T)
+    if int(audio_num_layers) == 1:
+        a = a_all[:, :, -1, :]
+    else:
+        if a_all.shape[2] < int(audio_num_layers):
+            raise ValueError(
+                f"Requested audio_num_layers={audio_num_layers} but record has only {a_all.shape[2]} layer(s)"
+            )
+        a = a_all[:, :, : int(audio_num_layers), :]
+    return v, a
+
+
 def compute_delta_rms(data_dir: Path = DATA_DIR, stats: Optional[dict] = None, max_clips: int = 300) -> Dict[str, float]:
-    """Deterministic global RMS of raw standardized delta targets for h=1,2 (V,A)."""
+    """Deterministic global RMS of raw standardized delta targets for h=1,2 (V,A[,L4,L12])."""
+    data_dir = Path(data_dir)
+    stats_path, _ = resolve_data_paths(data_dir)
     if stats is None:
-        stats = torch.load(data_dir / "stats_mt.pt", map_location="cpu", weights_only=False)
-    vm, vs = stats["v_mean"].float(), stats["v_std"].float()
-    am, as_ = stats["a_mean"].float(), stats["a_std"].float()
-    ss = {(m, h): 0.0 for m in ("v", "a") for h in (1, 2)}
-    nn_ = {(m, h): 0 for m in ("v", "a") for h in (1, 2)}
-    for fn in ("shofo_mt_shard_00.pt", "finevideo_mt_shard_00.pt"):
-        p = data_dir / fn
-        if not p.exists():
-            continue
+        stats = torch.load(stats_path, map_location="cpu", weights_only=False)
+    vm, vs = stats["v_mean"].float(), stats["v_std"].float().clamp(min=1e-5)
+    ss: Dict[str, float] = {}
+    nn_: Dict[str, int] = {}
+
+    def _acc(key: str, x: torch.Tensor) -> None:
+        for h in (1, 2):
+            delta = x[h:] - x[:-h]
+            k = f"{key}_h{h}"
+            ss[k] = ss.get(k, 0.0) + float((delta.float() ** 2).sum().item())
+            nn_[k] = nn_.get(k, 0) + int(delta.numel())
+
+    for p in list_train_shards(data_dir):
         d = torch.load(p, map_location="cpu", weights_only=False)
-        paired = [
-            r for r in d
-            if r.get("has_v") and r.get("has_a") and r.get("v_2x2") is not None and r.get("a_sub4") is not None
-        ]
+        paired = [r for r in d if is_paired_record(r)]
         for r in paired[:max_clips]:
-            T = min(int(r["num_ticks"]), 32)
+            T = min(int(r.get("num_ticks", 0) or 0), int(r["v_2x2"].shape[0]), int(_audio_src(r).shape[0]), 32)
             if T < 4:
                 continue
             v = (r["v_2x2"][:T].float() - vm) / vs
-            a = (r["a_sub4"][:T].float() - am) / as_
-            for m, x in (("v", v), ("a", a)):
-                for h in (1, 2):
-                    delta = x[h:] - x[:-h]
-                    ss[(m, h)] += float((delta.float() ** 2).sum().item())
-                    nn_[(m, h)] += int(delta.numel())
-    out = {}
-    for m in ("v", "a"):
-        for h in (1, 2):
-            out[f"{m}_h{h}"] = math.sqrt(ss[(m, h)] / max(nn_[(m, h)], 1))
+            _acc("v", v)
+            a_all = normalize_audio_all_layers(r, stats, 0, T)  # [T,4,L,768]
+            _acc("a", a_all[:, :, -1, :])
+            if a_all.shape[2] >= 2:
+                _acc("a_l12", a_all[:, :, -1, :])
+                _acc("a_l4", a_all[:, :, 1, :])
+        del d
+    out: Dict[str, float] = {}
+    for k in ("v_h1", "v_h2", "a_h1", "a_h2"):
+        out[k] = math.sqrt(ss.get(k, 0.0) / max(nn_.get(k, 0), 1))
+    for nm in ("l4", "l12"):
+        if nn_.get(f"a_{nm}_h1", 0) > 0:
+            for h in (1, 2):
+                k = f"a_{nm}_h{h}"
+                out[k] = math.sqrt(ss.get(k, 0.0) / max(nn_.get(k, 0), 1))
     return out
 
 
@@ -90,17 +184,28 @@ def close_stream_state(state: Optional[str], epoch: int) -> None:
 class AVPairStream:
     """Deterministic rolling-shard stream of paired A+V training clips."""
 
-    EXCLUDE_PREFIXES = ("val_mt", "stats_mt", "librispeech_", "fineweb_", "speech_w")
+    EXCLUDE_PREFIXES = (
+        "val_mt", "val_ml6", "stats_mt", "stats_ml6", "cremad_", "voxparadox_",
+        "librispeech_", "fineweb_", "speech_w", "README",
+    )
 
-    def __init__(self, data_dir: Path, stats: dict, max_ram_gb: float = 4.0, seed: int = 42, max_ticks: int = 32):
+    def __init__(
+        self,
+        data_dir: Path,
+        stats: dict,
+        max_ram_gb: float = 4.0,
+        seed: int = 42,
+        max_ticks: int = 32,
+        audio_num_layers: int = 1,
+    ):
         self.data_dir = Path(data_dir)
         self.stats = stats
         self.vm, self.vs = stats["v_mean"].float(), stats["v_std"].float().clamp(min=1e-5)
-        self.am, self.as_ = stats["a_mean"].float(), stats["a_std"].float().clamp(min=1e-5)
         self.max_ticks = int(max_ticks)
+        self.audio_num_layers = int(audio_num_layers)
         self.max_ram_bytes = int(max_ram_gb * (1024 ** 3))
         self.rng = np.random.default_rng(int(seed))
-        files = sorted(p for p in self.data_dir.glob("*.pt") if not p.name.startswith(self.EXCLUDE_PREFIXES))
+        files = list_train_shards(self.data_dir)
         self.files = files
         self.cache: "OrderedDict[str, List[dict]]" = OrderedDict()
         self.cache_sizes: Dict[str, int] = {}
@@ -119,12 +224,7 @@ class AVPairStream:
             old_key, _ = self.cache.popitem(last=False)
             self.cache_bytes -= self.cache_sizes.pop(old_key, 0)
         raw = torch.load(path, map_location="cpu", weights_only=False)
-        paired = [
-            r for r in raw
-            if r.get("has_v") and r.get("has_a")
-            and r.get("v_2x2") is not None and r.get("a_sub4") is not None
-            and int(r.get("num_ticks", 0)) >= 4
-        ]
+        paired = [r for r in raw if is_paired_record(r) and int(r.get("num_ticks", 0)) >= 4]
         del raw
         self.cache[key] = paired
         self.cache_sizes[key] = size
@@ -132,8 +232,7 @@ class AVPairStream:
         return paired
 
     def _prep_clip(self, r: dict) -> dict:
-        # map cache byte accounting without metadata: recompute eviction using file sizes lazily
-        T_full = min(int(r["num_ticks"]), int(r["v_2x2"].shape[0]), int(r["a_sub4"].shape[0]))
+        T_full = min(int(r["num_ticks"]), int(r["v_2x2"].shape[0]), int(_audio_src(r).shape[0]))
         if T_full < 4:
             return None
         start = 0
@@ -141,8 +240,7 @@ class AVPairStream:
         if T_full > self.max_ticks:
             start = int(self.rng.integers(0, T_full - self.max_ticks + 1))
             T = self.max_ticks
-        v = (r["v_2x2"][start : start + T].float() - self.vm) / self.vs
-        a = (r["a_sub4"][start : start + T].float() - self.am) / self.as_
+        v, a = normalize_clip_slice(r, self.stats, self.audio_num_layers, start, T)
         return {"v": v, "a": a, "T": T}
 
     def _iter_epoch(self):
@@ -170,46 +268,15 @@ class AVPairStream:
 
     def get_batch(self, batch_size: int) -> dict:
         clips = [self.next_clip() for _ in range(batch_size)]
-        Tmax = max(c["T"] for c in clips)
-        B = len(clips)
-        v = torch.zeros(B, Tmax, N_V, LATENT_DIM, dtype=torch.float32)
-        a = torch.zeros(B, Tmax, N_A, LATENT_DIM, dtype=torch.float32)
-        valid = torch.zeros(B, Tmax, dtype=torch.bool)
-        lengths = torch.zeros(B, dtype=torch.long)
-        for i, c in enumerate(clips):
-            T = c["T"]
-            v[i, :T] = c["v"]
-            a[i, :T] = c["a"]
-            valid[i, :T] = True
-            lengths[i] = T
-        return {"v": v, "a": a, "valid": valid, "lengths": lengths, "T": Tmax}
+        return _collate_clips(clips)
 
 
-def _cache_bytes_fix(stream: AVPairStream, path: Path) -> None:
-    pass
-
-
-def collate_val_clips(data_dir: Path = DATA_DIR, stats: Optional[dict] = None, max_clips: int = 32, max_ticks: int = 32) -> dict:
-    if stats is None:
-        stats = torch.load(data_dir / "stats_mt.pt", map_location="cpu", weights_only=False)
-    vm, vs = stats["v_mean"].float(), stats["v_std"].float().clamp(min=1e-5)
-    am, as_ = stats["a_mean"].float(), stats["a_std"].float().clamp(min=1e-5)
-    val = torch.load(data_dir / "val_mt.pt", map_location="cpu", weights_only=False)
-    paired = [
-        r for r in val
-        if r.get("has_v") and r.get("has_a") and r.get("v_2x2") is not None and r.get("a_sub4") is not None
-    ]
-    paired = paired[:max_clips]
-    clips = []
-    for r in paired:
-        T = min(int(r["num_ticks"]), max_ticks)
-        v = (r["v_2x2"][:T].float() - vm) / vs
-        a = (r["a_sub4"][:T].float() - am) / as_
-        clips.append({"v": v, "a": a, "T": T})
+def _collate_clips(clips: List[dict]) -> dict:
     Tmax = max(c["T"] for c in clips)
     B = len(clips)
-    v = torch.zeros(B, Tmax, N_V, LATENT_DIM)
-    a = torch.zeros(B, Tmax, N_A, LATENT_DIM)
+    v = torch.zeros(B, Tmax, N_V, LATENT_DIM, dtype=torch.float32)
+    a_shape = tuple(clips[0]["a"].shape[1:])  # (4,768) or (4,L,768)
+    a = torch.zeros((B, Tmax) + a_shape, dtype=torch.float32)
     valid = torch.zeros(B, Tmax, dtype=torch.bool)
     lengths = torch.zeros(B, dtype=torch.long)
     for i, c in enumerate(clips):
@@ -219,6 +286,35 @@ def collate_val_clips(data_dir: Path = DATA_DIR, stats: Optional[dict] = None, m
         valid[i, :T] = True
         lengths[i] = T
     return {"v": v, "a": a, "valid": valid, "lengths": lengths, "T": Tmax}
+
+
+def _cache_bytes_fix(stream: AVPairStream, path: Path) -> None:
+    pass
+
+
+def collate_val_clips(
+    data_dir: Path = DATA_DIR,
+    stats: Optional[dict] = None,
+    max_clips: int = 32,
+    max_ticks: int = 32,
+    audio_num_layers: int = 1,
+) -> dict:
+    data_dir = Path(data_dir)
+    stats_path, val_path = resolve_data_paths(data_dir)
+    if stats is None:
+        stats = torch.load(stats_path, map_location="cpu", weights_only=False)
+    val = torch.load(val_path, map_location="cpu", weights_only=False)
+    paired = [r for r in val if is_paired_record(r)][:max_clips]
+    clips = []
+    for r in paired:
+        T = min(int(r["num_ticks"]), int(r["v_2x2"].shape[0]), int(_audio_src(r).shape[0]), max_ticks)
+        if T < 2:
+            continue
+        v, a = normalize_clip_slice(r, stats, audio_num_layers, 0, T)
+        clips.append({"v": v, "a": a, "T": T})
+    if not clips:
+        raise ValueError(f"No paired validation clips found in {val_path}")
+    return _collate_clips(clips)
 
 
 # ---------------------------------------------------------------------------
@@ -307,7 +403,7 @@ def compute_losses(
                         idx_t = torch.arange(Ti, device=device).clamp(max=Tj - 1)
                         a_sw = a[j][idx_t].clone()
                 if a_sw.shape[0] < Tmax:
-                    pad = a_sw[-1:].expand(Tmax - a_sw.shape[0], -1, -1)
+                    pad = a_sw[-1:].expand((Tmax - a_sw.shape[0],) + tuple(a_sw.shape[1:]))
                     a_sw = torch.cat([a_sw, pad], dim=0)
                 a_in[i, :Tmax] = a_sw[:Tmax]
 
@@ -316,9 +412,10 @@ def compute_losses(
         noisy = torch.rand(B, device=device) < df_noise_p
         if noisy.any():
             sigma = torch.empty(B, device=device).uniform_(0.02, 0.15)
-            sigma = torch.where(noisy, sigma, torch.zeros_like(sigma)).view(B, 1, 1, 1)
-            v_in = v_in + sigma * torch.randn_like(v_in)
-            a_in = a_in + sigma * torch.randn_like(a_in)
+            sigma = torch.where(noisy, sigma, torch.zeros_like(sigma))
+            v_in = v_in + sigma.view(B, 1, 1, 1) * torch.randn_like(v_in)
+            sigma_a = sigma.view((B,) + (1,) * (a_in.ndim - 1))
+            a_in = a_in + sigma_a * torch.randn_like(a_in)
 
     with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=(device.type == "cuda")):
         h = model.encode(v_in, a_in, v_mask=v_present, a_mask=a_present)
@@ -344,13 +441,31 @@ def compute_losses(
                 if bidx.numel() == 0:
                     continue
                 cond = h_mod[bidx, tidx].reshape(-1, model.cfg.d_model).float()
-                target_raw = x_clean[bidx, tidx + hz].reshape(-1, LATENT_DIM).float()
-                if objective == "raw_flow":
-                    target = target_raw
+                if mod == "a":
+                    if x_clean.ndim == 5:
+                        layer_items = list(zip(model.audio_target_layers, model.audio_target_names))
+                    else:
+                        layer_items = [(None, "l12")]
+                    target_parts = []
+                    for l_idx, l_name in layer_items:
+                        xi = x_clean[..., l_idx, :] if l_idx is not None else x_clean
+                        target_raw = xi[bidx, tidx + hz].reshape(-1, LATENT_DIM).float()
+                        if objective == "raw_flow":
+                            target_parts.append(target_raw)
+                        else:
+                            x_t = xi[bidx, tidx].reshape(-1, LATENT_DIM).float()
+                            key = f"a_{l_name}_h{hz}"
+                            rms = float(model.delta_rms.get(key, model.delta_rms.get(f"a_h{hz}", 1.0)))
+                            target_parts.append((target_raw - x_t) / (rms + 1e-4))
+                    target = torch.cat(target_parts, dim=-1)
                 else:
-                    x_t = x_clean[bidx, tidx].reshape(-1, LATENT_DIM).float()
-                    rms = float(model.delta_rms.get(f"{mod}_h{hz}", 1.0))
-                    target = (target_raw - x_t) / (rms + 1e-4)
+                    target_raw = x_clean[bidx, tidx + hz].reshape(-1, LATENT_DIM).float()
+                    if objective == "raw_flow":
+                        target = target_raw
+                    else:
+                        x_t = x_clean[bidx, tidx].reshape(-1, LATENT_DIM).float()
+                        rms = float(model.delta_rms.get(f"v_h{hz}", 1.0))
+                        target = (target_raw - x_t) / (rms + 1e-4)
                 hz_arg = None if objective == "raw_flow" else hz
                 lh = model.flow_loss(cond, target, mod, horizon=hz_arg, num_samples=num_samples)
                 losses_h.append(lh)
@@ -446,7 +561,8 @@ def compute_losses(
             return x.mean(dim=2)  # [B,T,768]
 
         v_mean_tok = clip_tok_mean(v)
-        a_mean_tok = clip_tok_mean(a)
+        a_for_tok = a if a.ndim == 4 else a[..., -1, :]
+        a_mean_tok = clip_tok_mean(a_for_tok)
         dirs = [("v", "v", 0), ("v", "a", 1), ("a", "v", 2), ("a", "a", 3)]
         jepa_losses = []
         fut_losses, del_losses = [], []
@@ -524,6 +640,9 @@ def setup_wandb(args, param_count: dict, delta_rms: dict):
                 "seed": args.seed,
                 "param_count": param_count,
                 "delta_rms": delta_rms,
+                "audio_num_layers": args.audio_num_layers,
+                "ml6_target_mode": args.ml6_target_mode,
+                "data_dir": args.data_dir,
             },
         )
         return run
@@ -551,6 +670,9 @@ def run_validation(model, val_batch, device, args, delta_rms) -> float:
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--objective", required=True, choices=list(AVNextVecModel.OBJECTIVES))
+    ap.add_argument("--data-dir", default=str(DATA_DIR))
+    ap.add_argument("--audio-num-layers", type=int, default=1)
+    ap.add_argument("--ml6-target-mode", choices=["l12", "l4_l12"], default=None)
     ap.add_argument("--steps", type=int, default=5000)
     ap.add_argument("--micro-bs", type=int, default=16)
     ap.add_argument("--grad-accum", type=int, default=2)
@@ -587,26 +709,40 @@ def main():
     if device.type == "cuda":
         os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
 
+    data_dir = Path(args.data_dir)
+    if args.ml6_target_mode is None:
+        args.ml6_target_mode = "l4_l12" if args.audio_num_layers > 1 else "l12"
+    if args.ml6_target_mode == "l4_l12" and args.audio_num_layers < 2:
+        raise ValueError("--ml6-target-mode l4_l12 requires --audio-num-layers >= 2")
+
     out_dir = Path(args.out_dir) if args.out_dir else (ROOT / "runs" / "av_nextvec_3060" / args.objective)
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    stats = torch.load(STATS_PATH, map_location="cpu", weights_only=False)
-    delta_rms = compute_delta_rms(DATA_DIR, stats) if args.objective != "raw_flow" else {}
-    cfg = AVEncoderConfig(max_ticks=48)
+    stats_path, _val_path = resolve_data_paths(data_dir)
+    stats = torch.load(stats_path, map_location="cpu", weights_only=False)
+    delta_rms = compute_delta_rms(data_dir, stats) if args.objective != "raw_flow" else {}
+    cfg = AVEncoderConfig(max_ticks=48, audio_num_layers=args.audio_num_layers)
     model = AVNextVecModel(
         cfg=cfg,
         objective=args.objective,
         flow_num_samples=args.num_samples,
         delta_rms=delta_rms,
+        audio_target_mode=args.ml6_target_mode,
     ).to(device)
     param_count = model.parameter_count()
-    log(f"[model] objective={args.objective} params={param_count} delta_rms={delta_rms}")
+    log(f"[model] objective={args.objective} params={param_count} audio_layers={args.audio_num_layers} target={args.ml6_target_mode} delta_rms={delta_rms}")
     if device.type == "cuda":
         log(f"[cuda] {torch.cuda.get_device_name(device)} VRAM={torch.cuda.get_device_properties(device).total_memory/1e9:.2f}GB")
 
     wb = setup_wandb(args, param_count, delta_rms)
-    stream = AVPairStream(DATA_DIR, stats, max_ram_gb=args.max_ram_gb, seed=args.seed, max_ticks=args.max_ticks)
-    val_batch = collate_val_clips(DATA_DIR, stats, max_clips=32, max_ticks=args.max_ticks)
+    stream = AVPairStream(
+        data_dir, stats, max_ram_gb=args.max_ram_gb, seed=args.seed,
+        max_ticks=args.max_ticks, audio_num_layers=args.audio_num_layers,
+    )
+    val_batch = collate_val_clips(
+        data_dir, stats, max_clips=32, max_ticks=args.max_ticks,
+        audio_num_layers=args.audio_num_layers,
+    )
 
     optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=args.wd, betas=(0.9, 0.95))
     best_val = float("inf")
