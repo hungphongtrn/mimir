@@ -1098,6 +1098,259 @@ def test_end_to_end_pretrain_wds_live_ml13_step():
         assert ckpt["val"] is not None and "full_VA" in ckpt["val"]
 
 
+def test_collate_live_pure_text_mixed_v14_forward_backward():
+    """collate_live must handle pure-text rows and mix them with WDS media rows cleanly."""
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        tiny = root / "tiny"
+        _save_tiny_llama(str(tiny))
+        tok = __import__("transformers").AutoTokenizer.from_pretrained(str(tiny))
+        wds_root = root / "wds"
+        _write_wds_fixture(wds_root, T=2, n_realtalk=1, n_val=1)
+        jsonl = root / "text.jsonl"
+        jsonl.write_text(
+            "\n".join(
+                json.dumps({"messages": [
+                    {"role": "user", "content": f"tok{3 + i} tok{4 + i}"},
+                    {"role": "assistant", "content": f"tok{5 + i} tok{6 + i}"},
+                ]}) for i in range(6)
+            ) + "\n",
+            encoding="utf-8",
+        )
+        media_ds = wd.MimirWdsPretrainDataset(
+            wds_dir=wds_root, mix="realtalk:1", tokenizer=tok, num_ticks=2,
+            shuffle_buf=0, refresh_interval_s=0.0,
+        )
+        media_sample = media_ds[0]
+        text_ds = ptrain.TextMixDataset(str(jsonl), tok, num_ticks=2, max_w_per_tick=4, length=16)
+        text_sample = text_ds[0]
+
+        b = ptrain.collate_live([text_sample, media_sample])
+        # Pure-text row: frames None, zero waveform, pure_text mask True, not RT, audio dropped.
+        assert b["frames_list"][0] is None
+        assert float(b["wavs"][0].abs().sum()) == 0.0
+        assert b["pure_text_mask"] == [True, False]
+        assert bool(b["is_rt"][0]) is False and bool(b["drop_a"][0]) is True
+        assert b["frames_list"][1] is not None and float(b["wavs"][1].abs().sum()) > 0.0
+
+        model = MimirV12Live(
+            hf_model_name=str(tiny), load_frozen_encoders=False, grad_checkpoint=False,
+            vision_resampler="v1", audio_target_hz=12.0, vision_num_queries=4,
+            vision_pool_mode="fovea", audio_num_layers=13, audio_ml_target_mode="all",
+            audio_ml_sample_layers=3, audio_ml_recon_weight=0.25,
+            audio_ml_residual_skip=True, modality_decoupled_norm=True,
+            delta_flow_target=True,
+        ).float()
+        model.dino = FakeDino()
+        model.wavlm = FakeWavLM13(13)
+
+        # Forward + backward through a mixed pure-text + WDS-media batch.
+        model.train()
+        model.zero_grad(set_to_none=True)
+        out = model.forward_batch(
+            b["frames_list"], b["wavs"], b["ticks_per_clip"], b["tick_text_ids"],
+            tok.eos_token_id,
+            drop_v_mask=torch.zeros(2, dtype=torch.bool),
+            drop_a_mask=b["drop_a"],
+            max_seq_len=128, v_cut_cos_thresh=-1.0,
+            pure_text_mask=b["pure_text_mask"],
+        )
+        loss = out["l_lm"] + 0.5 * out["l_v"] + 0.5 * out["l_a"] + 0.25 * out["l_a_recon"]
+        assert torch.isfinite(loss)
+        loss.backward()
+        named = dict(model.named_parameters())
+        for name in ("llm.lm_head.weight", "modality_norms.2.weight"):
+            p = named[name]
+            assert p.grad is not None and torch.isfinite(p.grad).all(), name
+            assert float(p.grad.abs().sum()) > 0.0, name
+        for name in ("modality_norms.0.weight", "modality_norms.1.weight", "audio_skip_gate"):
+            p = named[name]
+            assert p.grad is not None and torch.isfinite(p.grad).all(), name
+
+        # Both-modality-drop (v14 eval text-only condition) must also be finite and differentiable.
+        model.zero_grad(set_to_none=True)
+        dv = torch.ones(2, dtype=torch.bool)
+        da = torch.ones(2, dtype=torch.bool)
+        out2 = model.forward_batch(
+            b["frames_list"], b["wavs"], b["ticks_per_clip"], b["tick_text_ids"],
+            tok.eos_token_id, drop_v_mask=dv, drop_a_mask=da,
+            max_seq_len=128, v_cut_cos_thresh=-1.0,
+            pure_text_mask=[False, False],
+        )
+        assert torch.isfinite(out2["l_lm"])
+        assert float(out2["l_v"]) == 0.0 and float(out2["l_a"]) == 0.0
+        out2["l_lm"].backward()
+        assert named["llm.lm_head.weight"].grad is not None
+        assert torch.isfinite(named["llm.lm_head.weight"].grad).all()
+
+
+def test_end_to_end_pretrain_wds_text_mix_live_ml13_step():
+    """--wds-dir + --text-mix-ratio/--text-jsonl wiring trains a mixed text+WDS batch."""
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        tiny = root / "tiny"
+        _save_tiny_llama(str(tiny))
+        wds_root = root / "wds"
+        _write_wds_fixture(wds_root, T=2, n_realtalk=2, n_val=1)
+        jsonl = root / "text.jsonl"
+        jsonl.write_text(
+            "\n".join(
+                json.dumps({"messages": [
+                    {"role": "user", "content": f"tok{3 + i} tok{4 + i}"},
+                    {"role": "assistant", "content": f"tok{5 + i} tok{6 + i}"},
+                ]}) for i in range(8)
+            ) + "\n",
+            encoding="utf-8",
+        )
+
+        class FakeMimir(MimirV12Live):
+            def __init__(self, *args, **kwargs):
+                kwargs = dict(kwargs)
+                kwargs["load_frozen_encoders"] = False
+                super().__init__(*args, **kwargs)
+                self.dino = FakeDino()
+                self.wavlm = FakeWavLM13(13)
+
+        out = root / "out"
+        orig_model = ptrain.MimirV12Live
+        orig_setup = ptrain.setup_ddp
+        orig_argv = sys.argv
+        try:
+            ptrain.MimirV12Live = FakeMimir
+            ptrain.setup_ddp = lambda: (0, 1, 0, torch.device("cpu"))
+            sys.argv = [
+                "train_v12_pretrain_live.py", "--llm", str(tiny),
+                "--wds-dir", str(wds_root), "--wds-mix", "realtalk:1",
+                "--wds-shuffle-buf", "0", "--wds-refresh-s", "0",
+                "--text-mix-ratio", "0.2", "--text-jsonl", str(jsonl),
+                "--steps", "1", "--micro-bs", "2", "--grad-accum", "1",
+                "--num-ticks", "2", "--max-seq-len", "128",
+                "--eval-every", "1", "--log-every", "1", "--save-every", "0",
+                "--out-dir", str(out), "--no-wandb", "--num-workers", "0",
+                "--vision-resampler", "v1", "--vision-num-queries", "4",
+                "--audio-target-hz", "12", "--audio-num-layers", "13",
+                "--audio-ml-target-mode", "all", "--audio-ml-sample-layers", "3",
+                "--audio-ml-recon-weight", "0.25", "--audio-ml-residual-skip",
+                "--modality-decoupled-norm", "--delta-flow-target",
+                "--freeze-backbone-steps", "0",
+            ]
+            ptrain.main()
+        finally:
+            ptrain.MimirV12Live = orig_model
+            ptrain.setup_ddp = orig_setup
+            sys.argv = orig_argv
+        ck = out / "step_00001.pt"
+        assert ck.exists()
+        ckpt = torch.load(str(ck), map_location="cpu", weights_only=False)
+        assert ckpt["config"]["audio_num_layers"] == 13
+        assert ckpt["val"] is not None and "text_only" in ckpt["val"]
+
+
+def test_mixed_text_dataset_with_rolling_wds_refresh():
+    """MixedTextDataset composes with MimirWdsPretrainDataset rolling shard refresh."""
+    from transformers import AutoTokenizer
+
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        tiny = root / "tiny"
+        _save_tiny_llama(str(tiny))
+        tok = AutoTokenizer.from_pretrained(str(tiny))
+        T = 2
+        frames, wav, mp4, fl = _media_bytes(T=T)
+
+        def add_one(wds_root: Path, tag: str):
+            w = wf.WdsShardWriter(wds_root, "realtalk", task="pretrain", split="train", clips_per_shard=1)
+            meta = wf.build_sample_meta(
+                clip_id=f"realtalk:{tag}:t00000", dataset="realtalk", split="train",
+                task="pretrain", group_id=tag, num_ticks=T, has_vision=True, has_audio=True,
+                tick_text=["tok3", "tok4"], transcript="tok3 tok4",
+            )
+            w.add_clip(meta, mp4, fl)
+            w.close()
+
+        wds_root = root / "wds"
+        add_one(wds_root, "r0")
+        jsonl = root / "text.jsonl"
+        jsonl.write_text(
+            json.dumps({"messages": [{"role": "user", "content": "tok5"}, {"role": "assistant", "content": "tok6"}]}) + "\n",
+            encoding="utf-8",
+        )
+        media_ds = wd.MimirWdsPretrainDataset(
+            wds_dir=wds_root, datasets=["realtalk"], tokenizer=tok, num_ticks=T,
+            shuffle_buf=0, refresh_interval_s=60.0,
+        )
+        text_ds = ptrain.TextMixDataset(str(jsonl), tok, num_ticks=T, max_w_per_tick=4, length=len(media_ds))
+        mixed = ptrain.MixedTextDataset(media_ds, text_ds, 0.5)
+        assert len(mixed) == 1
+        # idx 2 -> u=0.74 >= 0.5 -> media shard r0
+        assert mixed[2]["clip_id"] == "realtalk:r0:t00000"
+        add_one(wds_root, "r1")
+        # idx 5 -> u=0.85 -> media; previous pass exhausted so rolling refresh picks r1.
+        assert mixed[5]["clip_id"] == "realtalk:r1:t00000"
+        assert len(mixed) == 2
+        # idx 0 -> u=0.0 -> pure text sample with frames/wav None
+        txt = mixed[0]
+        assert txt["pure_text"] is True and txt.get("frames") is None and txt.get("wav") is None
+
+
+def test_eval_heldout_realtalk_four_passes_identical_wds_val_clips():
+    """4-pass eval_heldout_realtalk over MimirWdsValDataset sees identical 96 clips each pass."""
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        tiny = root / "tiny"
+        _save_tiny_llama(str(tiny))
+        tok = __import__("transformers").AutoTokenizer.from_pretrained(str(tiny))
+        wds_root = root / "wds"
+        _write_wds_fixture(wds_root, T=2, n_realtalk=1, n_val=96)
+        val_ds = wd.MimirWdsValDataset(
+            wds_dir=wds_root, tokenizer=tok, num_ticks=2, shuffle_buf=0,
+            rank=0, world_size=1, seed=42, refresh_interval_s=0.0,
+        )
+        assert len(val_ds) == 96
+
+        class RecordingVal:
+            def __init__(self, ds):
+                self.ds = ds
+                self.ids = []
+
+            def __len__(self):
+                return len(self.ds)
+
+            def __getitem__(self, idx):
+                s = self.ds[idx]
+                self.ids.append(s["clip_id"])
+                return s
+
+        from torch.utils.data import DataLoader
+
+        rec = RecordingVal(val_ds)
+        loader = DataLoader(rec, batch_size=16, shuffle=False, num_workers=0, collate_fn=ptrain.collate_live)
+        model = MimirV12Live(
+            hf_model_name=str(tiny), load_frozen_encoders=False, grad_checkpoint=False,
+            vision_resampler="v1", audio_target_hz=12.0, vision_num_queries=4,
+            vision_pool_mode="fovea", audio_num_layers=13, audio_ml_target_mode="all",
+            audio_ml_sample_layers=3, audio_ml_recon_weight=0.25,
+            audio_ml_residual_skip=True, modality_decoupled_norm=True,
+            delta_flow_target=True,
+        ).float()
+        model.dino = FakeDino()
+        model.wavlm = FakeWavLM13(13)
+
+        ev = ptrain.eval_heldout_realtalk(
+            model, loader, tok.eos_token_id, torch.device("cpu"), max_seq_len=128,
+        )
+        assert len(rec.ids) == 4 * 96
+        passes = [rec.ids[i * 96 : (i + 1) * 96] for i in range(4)]
+        assert all(p == passes[0] for p in passes[1:])
+        assert len(set(passes[0])) == 96
+        for name in ("full_VA", "blind_A", "deaf_V", "text_only"):
+            assert name in ev
+            assert math.isfinite(ev[name]["lm_loss"]) and ev[name]["lm_loss"] > 0.0
+            assert math.isfinite(ev[name]["ppl"]) and 0.0 < ev[name]["ppl"] < 1e6
+        assert math.isfinite(ev["text_only"]["lm_loss"]) and ev["text_only"]["lm_loss"] < 20.0
+        assert math.isfinite(ev["text_only"]["ppl"]) and ev["text_only"]["ppl"] < 1e6
+
+
 def test_end_to_end_sft_wds_live_ml13_step():
     with tempfile.TemporaryDirectory() as td:
         root = Path(td)

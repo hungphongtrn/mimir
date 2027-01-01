@@ -1030,6 +1030,8 @@ class TextMixDataset(Dataset):
         return {
             "v_patches": None,
             "a_feats": None,
+            "frames": None,
+            "wav": None,
             "num_ticks": len(chunks),
             "tick_text": chunks,
             "is_rt": False,
@@ -1618,6 +1620,11 @@ def main():
                 val_ds = None
                 if is_main:
                     print(f"[MIMIR v12 LIVE] WDS WARNING: realtalk_val unavailable ({e}); skipping validation", flush=True)
+        if args.text_mix_ratio > 0.0:
+            text_ds = TextMixDataset(args.text_jsonl, tok, num_ticks=args.num_ticks, max_w_per_tick=12, length=len(train_ds))
+            train_ds = MixedTextDataset(train_ds, text_ds, args.text_mix_ratio)
+            if is_main:
+                print(f"[MIMIR v12 LIVE] text retention ON: ratio={args.text_mix_ratio:.2f} source={args.text_jsonl}", flush=True)
         train_loader = DataLoader(
             train_ds, batch_size=args.micro_bs, shuffle=True,
             num_workers=args.num_workers, pin_memory=True, collate_fn=collate_live,
