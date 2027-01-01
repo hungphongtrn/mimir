@@ -732,6 +732,29 @@ class MimirV12Live(nn.Module):
         except StopIteration:
             return torch.float32
 
+    @staticmethod
+    def _match_cached_feature_precision(
+        x: torch.Tensor,
+        *,
+        on_cuda: Optional[bool] = None,
+        out_dtype: Optional[torch.dtype] = None,
+    ) -> torch.Tensor:
+        """Round live frozen-encoder features exactly like the fp16 cache contract.
+
+        FeatureEncoder._to_cache_fp16 does fp32 -> bf16 -> fp16 on CUDA, so live
+        extractors must apply the same bf16 intermediate (raw fp32 -> fp16 differs
+        by up to ~3e-2 on CUDA). On CPU, where encoders run in fp32, keep the
+        direct fp32 -> fp16 cast (no bf16 intermediate), identical to the cache.
+        """
+        if on_cuda is None:
+            on_cuda = x.device.type == "cuda"
+        if on_cuda:
+            x = x.to(torch.bfloat16)
+        out = x.to(torch.float16)
+        if out_dtype is not None:
+            out = out.to(out_dtype)
+        return out
+
     @torch.no_grad()
     def extract_live_audio_ml13(self, wav: torch.Tensor, num_ticks: int) -> torch.Tensor:
         """wav [B, L] @16kHz -> raw pooled all-layer frames [B, T*N_A, L, 768] (float32)."""
@@ -742,9 +765,9 @@ class MimirV12Live(nn.Module):
         with ctx:
             out = self.wavlm(wav.to(dtype), output_hidden_states=True)
         raw = self.audio_ml13_from_hidden_states(out.hidden_states, num_ticks)
-        # Match the fp16 feature-cache contract exactly (bf16 GPU hidden states are
-        # losslessly representable in fp16) so live vs cached a_ml13 parity is tight.
-        return raw.to(torch.float16).to(torch.float32)
+        # Match FeatureEncoder._to_cache_fp16 exactly: on CUDA round bf16 -> fp16
+        # before widening back to float32; on CPU direct fp32 -> fp16 like the cache.
+        return self._match_cached_feature_precision(raw, out_dtype=torch.float32)
 
     def _coerce_ml13_frames(self, a_ml_raw: torch.Tensor, need_frames: int) -> torch.Tensor:
         """Normalize accepted multi-layer layouts to [B, >=need_frames, L, 768] float."""
@@ -847,9 +870,9 @@ class MimirV12Live(nn.Module):
         with ctx:
             out = self.dino(pixel_values=x.to(dtype)).last_hidden_state  # [N, 261, 768]
         patches = out[:, 5:, :]  # skip CLS + 4 register tokens -> [N, 256, 768]
-        # Match fp16 cached v_patches precision exactly (bf16 GPU values are
-        # lossless in fp16; CPU fp32 values round through fp16 like the cache).
-        patches = patches.to(torch.float16).to(patches.dtype)
+        # Match FeatureEncoder._to_cache_fp16 exactly on CUDA (fp32 -> bf16 -> fp16)
+        # and direct fp32 -> fp16 on CPU, then cast back to the module dtype.
+        patches = self._match_cached_feature_precision(patches, out_dtype=patches.dtype)
         p4 = self.patches_to_flow_target(patches)
         return patches, p4
 
@@ -864,11 +887,11 @@ class MimirV12Live(nn.Module):
             h50 = self.wavlm(wav.to(dtype)).last_hidden_state  # [B, T50, 768]
         # Resample cleanly to exact T * 24 frames (48 Hz); downstream pre-pool yields target Hz.
         h48 = F.interpolate(h50.float().transpose(1, 2), size=num_ticks * 24, mode="linear", align_corners=False).transpose(1, 2)
-        # Match the legacy fp16 cache contract exactly (bf16 GPU hidden states are
-        # losslessly representable in fp16), so live vs cached a_feats parity is tight.
-        h48 = h48.to(torch.float16).to(torch.float32)
+        # Match FeatureEncoder._to_cache_fp16 exactly: CUDA rounds fp32 -> bf16 -> fp16,
+        # CPU direct fp32 -> fp16 (cached a_feats are later widened to float32).
+        h48 = self._match_cached_feature_precision(h48)
         a_tgt = self.audio_target_from_h48(h48, num_ticks)
-        return h48.to(torch.float16), a_tgt
+        return h48, a_tgt
 
     def decode_lm_logits(self, h: torch.Tensor) -> torch.Tensor:
         return self.llm.lm_head(h.to(self.llm.lm_head.weight.dtype))

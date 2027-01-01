@@ -1465,6 +1465,7 @@ def main():
     ap.add_argument("--wds-val-dir", default=None, help="Local WDS root/dir for held-out realtalk_val validation")
     ap.add_argument("--wds-val-hf-repo", default=None, help="HF dataset repo id for held-out realtalk_val validation")
     ap.add_argument("--wds-shuffle-buf", type=int, default=256, help="Per-worker raw-sample shuffle buffer size for WDS streaming")
+    ap.add_argument("--wds-refresh-s", type=float, default=60.0, help="Seconds between rolling local WDS shard rescans (0 disables; default 60)")
     ap.add_argument("--wds-mix", default=None, help="Optional WDS dataset mix name:weight,... (default: all pretrain datasets in --wds-dir/--wds-hf-repo)")
     args = ap.parse_args()
     if args.v_query_div_weight is None:
@@ -1506,6 +1507,8 @@ def main():
         raise ValueError("--log-every must be >= 1")
     if args.save_every < 0:
         raise ValueError("--save-every must be >= 0")
+    if args.wds_refresh_s < 0.0:
+        raise ValueError(f"--wds-refresh-s must be >= 0, got {args.wds_refresh_s}")
     if args.eval_every < 1:
         raise ValueError("--eval-every must be >= 1")
     try:
@@ -1588,9 +1591,10 @@ def main():
             rank=rank,
             world_size=world_size,
             seed=42,
+            refresh_interval_s=args.wds_refresh_s,
         )
         if is_main:
-            print(f"[MIMIR v12 LIVE] WDS train datasets={dict(train_ds.weights)} samples~{len(train_ds)}", flush=True)
+            print(f"[MIMIR v12 LIVE] WDS train datasets={dict(train_ds.weights)} samples~{len(train_ds)} refresh={train_ds.refresh_interval_s}s", flush=True)
         # Validation: explicit --wds-val-dir / --wds-val-hf-repo, else realtalk_val from the same source.
         val_wds_dir = args.wds_val_dir or (args.wds_dir if args.wds_dir else None)
         val_wds_hf = args.wds_val_hf_repo or (args.wds_hf_repo if not args.wds_val_dir else None)
@@ -1606,6 +1610,7 @@ def main():
                     rank=0,
                     world_size=1,
                     seed=42,
+                    refresh_interval_s=0.0,
                 )
                 if is_main:
                     print(f"[MIMIR v12 LIVE] WDS val realtalk_val samples~{len(val_ds)}", flush=True)

@@ -147,6 +147,8 @@ def _scan_tar_meta_local(path: Path, split: Optional[str] = None) -> dict:
 
 
 class LocalWdsBackend:
+    supports_refresh = True
+
     def __init__(self, root: os.PathLike | str):
         self.root = Path(root)
 
@@ -188,11 +190,16 @@ class LocalWdsBackend:
         if d is None:
             return []
         entries, _, _, _ = wf._load_indexes_for_dir(d)
-        if entries:
-            return entries
-        entries = []
+        entries = [dict(e) for e in entries]
+        seen = {str(e.get("file", "")) for e in entries}
+        # Also merge newly committed shards that are present on disk but not yet
+        # reflected in index.json (partial writers / merge in progress). Only
+        # *.tar matches are considered, so in-progress *.tar.tmp files are ignored.
         for p in sorted(d.glob("*.tar")):
+            if p.name in seen:
+                continue
             entries.append(_scan_tar_meta_local(p))
+            seen.add(p.name)
         entries.sort(key=lambda e: (int(e.get("shard", 0)), str(e.get("file", ""))))
         return entries
 
@@ -209,6 +216,8 @@ class LocalWdsBackend:
 
 class HfWdsBackend:
     """Direct HTTPS tar streaming from a (private-by-default) HF dataset repo."""
+
+    supports_refresh = False
 
     def __init__(
         self,
@@ -654,7 +663,12 @@ def build_sft_sample(
 # Streaming dataset base with DDP rank + DataLoader worker sharding
 # ---------------------------------------------------------------------------
 class _DatasetStream:
-    """Iterates samples across assigned shards preserving deterministic order."""
+    """Iterates samples across assigned shards preserving deterministic order.
+
+    Supports rolling discovery of newly committed shards via sync_entries():
+    new shards are appended after already queued ones without replaying earlier
+    shards, preserving the existing DDP/worker sharding scheme.
+    """
 
     def __init__(
         self,
@@ -673,24 +687,59 @@ class _DatasetStream:
         self.worker_global = int(worker_global)
         self.total_workers = max(1, int(total_workers))
         self.filter_fn = filter_fn
-        entries = sorted(entries, key=lambda e: (int(e.get("shard", 0)), str(e.get("file", ""))))
-        if len(entries) >= self.total_workers and self.total_workers > 1:
-            self.assigned = entries[self.worker_global :: self.total_workers]
-            self.sample_shard_filter = False
-        else:
-            self.assigned = entries
-            self.sample_shard_filter = self.total_workers > 1
+        self.assigned: List[dict] = []
+        self._sample_filters: List[bool] = []
+        self.sample_shard_filter = False
+        self._known_files: set = set()
+        self._pos = 0
         self._gen: Optional[Iterator[dict]] = None
         self.exhausted = False
+        self.sync_entries(entries)
+
+    def sync_entries(self, entries: List[dict]) -> List[str]:
+        """Append newly discovered shards assigned to this worker; return new files."""
+        entries = sorted(
+            entries,
+            key=lambda e: (int(e.get("shard", 0)), str(e.get("file", ""))),
+        )
+        all_files = {str(e.get("file", "")) for e in entries}
+        new_files = [e for e in entries if str(e.get("file", "")) not in self._known_files]
+        if not new_files:
+            return []
+        new_names = {str(e.get("file", "")) for e in new_files}
+        self._known_files.update(all_files)
+        added: List[str] = []
+        for pos, e in enumerate(entries):
+            fname = str(e.get("file", ""))
+            if fname not in new_names:
+                continue
+            if len(entries) >= self.total_workers and self.total_workers > 1:
+                if pos % self.total_workers != self.worker_global:
+                    continue
+                sample_filter = False
+            else:
+                sample_filter = self.total_workers > 1
+            self.assigned.append(e)
+            self._sample_filters.append(sample_filter)
+            added.append(fname)
+        if added:
+            self.sample_shard_filter = any(self._sample_filters)
+            # New work became available after a prior pass finished: resume.
+            self.exhausted = False
+        return added
 
     def _raw_iter(self) -> Iterator[dict]:
-        for shard in self.assigned:
+        while self._pos < len(self.assigned):
+            idx = self._pos
+            shard = self.assigned[idx]
+            sample_filter = self._sample_filters[idx]
+            self._pos += 1
             for raw in self.backend.iter_shard_samples(self.task, self.dataset, shard):
                 meta = raw.get("meta")
                 if not isinstance(meta, dict):
                     continue
                 cid = str(meta.get("clip_id", raw.get("key", "")))
-                if self.sample_shard_filter:
+                if sample_filter:
                     if (_stable_u64(cid) % self.total_workers) != self.worker_global:
                         continue
                 if self.filter_fn is not None and not self.filter_fn(meta):
@@ -700,16 +749,19 @@ class _DatasetStream:
     def next_raw(self) -> Optional[dict]:
         if self.exhausted:
             return None
-        if self._gen is None:
-            self._gen = self._raw_iter()
-        try:
-            return next(self._gen)
-        except StopIteration:
-            self.exhausted = True
-            return None
-        except Exception:
-            self.exhausted = True
-            return None
+        while True:
+            if self._gen is None:
+                self._gen = self._raw_iter()
+            try:
+                return next(self._gen)
+            except StopIteration:
+                self._gen = None
+                self.exhausted = True
+                return None
+            except Exception:
+                self._gen = None
+                self.exhausted = True
+                return None
 
 
 class _WdsBaseDataset(Dataset):
@@ -734,6 +786,7 @@ class _WdsBaseDataset(Dataset):
         base_url: Optional[str] = None,
         length: Optional[int] = None,
         prebuilt_backend=None,
+        refresh_interval_s: float = 60.0,
     ):
         self.wds_dir = str(wds_dir) if wds_dir else None
         self.hf_repo = str(hf_repo) if hf_repo else None
@@ -748,6 +801,9 @@ class _WdsBaseDataset(Dataset):
         self._backend = prebuilt_backend if prebuilt_backend is not None else make_backend(
             wds_dir, hf_repo, hf_token=hf_token, base_url=base_url
         )
+        self.refresh_interval_s = max(0.0, float(refresh_interval_s))
+        if not getattr(self._backend, "supports_refresh", False):
+            self.refresh_interval_s = 0.0
         self._explicit_length = length
         weights = self._parse_weights(datasets, mix)
         available = set(self._backend.list_datasets(self.task))
@@ -771,6 +827,7 @@ class _WdsBaseDataset(Dataset):
         self._streams: Dict[str, _DatasetStream] = {}
         self._buffer: List[dict] = []
         self._rng: Optional[random.Random] = None
+        self._last_refresh_t: Dict[str, float] = {}
         self._names: List[str] = []
         self._cum_w: List[float] = []
         acc = 0.0
@@ -824,6 +881,8 @@ class _WdsBaseDataset(Dataset):
         self._rng = random.Random(self.seed + 1009 * wg + 17 * self.rank)
         self._buffer = []
         self._streams = {}
+        now = time.monotonic()
+        self._last_refresh_t = {ds: now for ds in self.datasets}
         for ds in self.datasets:
             self._streams[ds] = _DatasetStream(
                 self._backend,
@@ -834,6 +893,50 @@ class _WdsBaseDataset(Dataset):
                 tw,
                 filter_fn=self._filter_fn_for_split,
             )
+
+    def _refresh_dataset(self, ds: str, *, force: bool = False) -> bool:
+        """Rescan one local dataset's committed shards and append any new ones.
+
+        Returns True iff this worker gained at least one new assigned shard.
+        A zero refresh_interval_s disables rescans entirely.
+        """
+        if self.refresh_interval_s <= 0.0:
+            return False
+        now = time.monotonic()
+        last = self._last_refresh_t.get(ds, 0.0)
+        if not force and (now - last) < self.refresh_interval_s:
+            return False
+        self._last_refresh_t[ds] = now
+        try:
+            entries = self._backend.get_index(self.task, ds)
+        except Exception:
+            return False
+        if not isinstance(entries, list):
+            return False
+        self._indexes[ds] = entries
+        stream = self._streams.get(ds)
+        if stream is None:
+            return False
+        return bool(stream.sync_entries(entries))
+
+    def _maybe_refresh_due(self):
+        if self.refresh_interval_s <= 0.0:
+            return
+        now = time.monotonic()
+        for ds in self.datasets:
+            if (now - self._last_refresh_t.get(ds, 0.0)) >= self.refresh_interval_s:
+                self._refresh_dataset(ds, force=True)
+
+    def _stream_raw(self, ds: str) -> Optional[dict]:
+        stream = self._streams[ds]
+        raw = stream.next_raw()
+        if raw is not None:
+            return raw
+        # Stream finished a pass: rescan immediately for newly committed shards
+        # before falling back to epoch replay.
+        if self.refresh_interval_s > 0.0 and self._refresh_dataset(ds, force=True):
+            return self._streams[ds].next_raw()
+        return None
 
     def _pick_dataset(self) -> Optional[str]:
         active = [k for k in self._names if not self._streams[k].exhausted]
@@ -862,19 +965,20 @@ class _WdsBaseDataset(Dataset):
             ds = self._pick_dataset()
             if ds is None:
                 break
-            raw = self._streams[ds].next_raw()
+            raw = self._stream_raw(ds)
             if raw is None:
                 continue
             self._buffer.append(raw)
 
     def _next_raw(self) -> Optional[dict]:
         self._ensure_state()
+        self._maybe_refresh_due()
         if self.shuffle_buf <= 0:
             for _ in range(1000):
                 ds = self._pick_dataset()
                 if ds is None:
                     return None
-                raw = self._streams[ds].next_raw()
+                raw = self._stream_raw(ds)
                 if raw is not None:
                     return raw
             return None
@@ -895,6 +999,7 @@ class _WdsBaseDataset(Dataset):
         wg, tw = self._global_worker()
         self._streams = {}
         self._buffer = []
+        self._last_refresh_t = {ds: time.monotonic() for ds in self.datasets}
         for ds in self.datasets:
             self._streams[ds] = _DatasetStream(
                 self._backend,
@@ -982,6 +1087,7 @@ class MimirWdsPretrainDataset(_WdsBaseDataset):
         length: Optional[int] = None,
         mp4_size: int = 224,
         backend=None,
+        refresh_interval_s: float = 60.0,
     ):
         if tokenizer is None:
             raise ValueError("MimirWdsPretrainDataset requires a tokenizer")
@@ -1003,6 +1109,7 @@ class MimirWdsPretrainDataset(_WdsBaseDataset):
             base_url=base_url,
             length=length,
             prebuilt_backend=backend,
+            refresh_interval_s=refresh_interval_s,
         )
 
     def _build_sample(self, raw: dict) -> Optional[dict]:
@@ -1048,6 +1155,7 @@ class MimirWdsSftDataset(_WdsBaseDataset):
         length: Optional[int] = None,
         mp4_size: int = 224,
         backend=None,
+        refresh_interval_s: float = 60.0,
     ):
         if tokenizer is None:
             raise ValueError("MimirWdsSftDataset requires a tokenizer")
@@ -1076,6 +1184,7 @@ class MimirWdsSftDataset(_WdsBaseDataset):
             base_url=base_url,
             length=length,
             prebuilt_backend=backend,
+            refresh_interval_s=refresh_interval_s,
         )
 
     def _filter_fn_for_split(self, meta: dict) -> bool:

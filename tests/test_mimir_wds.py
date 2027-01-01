@@ -524,6 +524,104 @@ def test_local_datasets_tokenize_on_the_fly_ddp_sharding_and_sft():
         assert tex["drop_v"] is True and tex["drop_a"] is True
 
 
+def test_rolling_wds_shard_discovery_picks_up_new_shard_mid_iteration():
+    from transformers import AutoTokenizer
+
+    with tempfile.TemporaryDirectory() as td:
+        tiny = Path(td) / "tiny"
+        _save_tiny_llama(str(tiny))
+        tok = AutoTokenizer.from_pretrained(str(tiny))
+        T = 2
+        frames, wav, mp4, fl = _media_bytes(T=T)
+
+        def add_one(root: Path, tag: str, clips_per_shard: int = 1):
+            w = wf.WdsShardWriter(
+                root, "realtalk", task="pretrain", split="train",
+                clips_per_shard=clips_per_shard,
+            )
+            meta = wf.build_sample_meta(
+                clip_id=f"realtalk:{tag}:t00000", dataset="realtalk",
+                split="train", task="pretrain", group_id=tag, num_ticks=T,
+                has_vision=True, has_audio=True,
+                tick_text=["hello", "world"], transcript="hello world",
+            )
+            entry = w.add_clip(meta, mp4, fl) or w.close()
+            w.close()
+            return entry
+
+        # --- (a) pass-end refresh picks up a newly committed shard, ignores .tar.tmp
+        root = Path(td) / "wds_pass_end"
+        add_one(root, "a0")
+        ds = wd.MimirWdsPretrainDataset(
+            wds_dir=root, datasets=["realtalk"], tokenizer=tok, num_ticks=T,
+            shuffle_buf=0, refresh_interval_s=60.0,
+        )
+        assert len(ds) == 1
+        assert ds[0]["clip_id"] == "realtalk:a0:t00000"
+        add_one(root, "a1")
+        (root / "pretrain" / "realtalk" / "train-000009.tar.tmp").write_bytes(b"partial")
+        assert ds[0]["clip_id"] == "realtalk:a1:t00000"
+        assert len(ds) == 2
+
+        # --- (b) periodic refresh discovers a new shard while old shard is mid-read
+        root_p = Path(td) / "wds_periodic"
+        w = wf.WdsShardWriter(
+            root_p, "realtalk", task="pretrain", split="train", clips_per_shard=2,
+        )
+        for tag in ("p0", "p1"):
+            meta = wf.build_sample_meta(
+                clip_id=f"realtalk:{tag}:t00000", dataset="realtalk",
+                split="train", task="pretrain", group_id=tag, num_ticks=T,
+                has_vision=True, has_audio=True,
+                tick_text=["hello", "world"], transcript="hello world",
+            )
+            w.add_clip(meta, mp4, fl)
+        w.close()
+        dsp = wd.MimirWdsPretrainDataset(
+            wds_dir=root_p, datasets=["realtalk"], tokenizer=tok, num_ticks=T,
+            shuffle_buf=0, refresh_interval_s=0.05,
+        )
+        assert dsp[0]["clip_id"] == "realtalk:p0:t00000"
+        add_one(root_p, "p2")
+        time.sleep(0.07)
+        # Old shard still has its second clip; new shard is appended for after it.
+        assert dsp[0]["clip_id"] == "realtalk:p1:t00000"
+        assert dsp[0]["clip_id"] == "realtalk:p2:t00000"
+
+        # --- (c) DDP shard assignment is preserved for newly discovered shards
+        root_d = Path(td) / "wds_ddp"
+        add_one(root_d, "d0")
+        add_one(root_d, "d1")
+        r0 = wd.MimirWdsPretrainDataset(
+            wds_dir=root_d, datasets=["realtalk"], tokenizer=tok, num_ticks=T,
+            shuffle_buf=0, rank=0, world_size=2, refresh_interval_s=60.0,
+        )
+        r1 = wd.MimirWdsPretrainDataset(
+            wds_dir=root_d, datasets=["realtalk"], tokenizer=tok, num_ticks=T,
+            shuffle_buf=0, rank=1, world_size=2, refresh_interval_s=60.0,
+        )
+        assert r0[0]["clip_id"] == "realtalk:d0:t00000"
+        assert r1[0]["clip_id"] == "realtalk:d1:t00000"
+        add_one(root_d, "d2")
+        # Index 2 % 2 == 0 -> only rank 0 owns the new shard; rank 1 cycles epoch.
+        assert r0[0]["clip_id"] == "realtalk:d2:t00000"
+        assert r1[0]["clip_id"] == "realtalk:d1:t00000"
+        assert len(r0) == 3
+
+        # --- (d) refresh_interval_s=0 disables rolling discovery
+        root_off = Path(td) / "wds_off"
+        add_one(root_off, "o0")
+        dso = wd.MimirWdsPretrainDataset(
+            wds_dir=root_off, datasets=["realtalk"], tokenizer=tok, num_ticks=T,
+            shuffle_buf=0, refresh_interval_s=0.0,
+        )
+        assert dso.refresh_interval_s == 0.0
+        assert dso[0]["clip_id"] == "realtalk:o0:t00000"
+        add_one(root_off, "o1")
+        # With refresh disabled, the finished shard replays its epoch instead.
+        assert dso[0]["clip_id"] == "realtalk:o0:t00000"
+
+
 def test_hf_streaming_offline_auth_header_shuffle_buffer():
     from transformers import AutoTokenizer
 
@@ -794,6 +892,35 @@ def test_packer_omnivideo_dedup_multiqa_and_smol_text_only_cli():
 # ---------------------------------------------------------------------------
 # 4. Model live encoding parity + end-to-end trainer steps
 # ---------------------------------------------------------------------------
+def test_live_feature_rounding_matches_cache_bf16_fp16_contract():
+    torch.manual_seed(0)
+    x = torch.randn(16, 32, dtype=torch.float32) * 4.0
+    helper = MimirV12Live._match_cached_feature_precision
+
+    # CUDA contract: fp32 -> bf16 -> fp16, exactly like FeatureEncoder._to_cache_fp16.
+    expected = x.to(torch.bfloat16).to(torch.float16)
+    got = helper(x, on_cuda=True)
+    assert got.dtype == torch.float16
+    assert torch.equal(got, expected)
+    # The bf16 intermediate is required: direct fp32->fp16 differs.
+    assert not torch.equal(expected, x.to(torch.float16))
+    fe = pre.FeatureEncoder.__new__(pre.FeatureEncoder)
+    fe.device = torch.device("cuda")
+    assert torch.equal(fe._to_cache_fp16(x), expected)
+    # Cast-back to model dtype (bf16) keeps the exact same numeric values.
+    got_bf16 = helper(x, on_cuda=True, out_dtype=torch.bfloat16)
+    assert got_bf16.dtype == torch.bfloat16
+    assert torch.equal(got_bf16.float(), expected.float())
+    # CPU contract: direct fp32 -> fp16 (no bf16 intermediate), identical to cache.
+    got_cpu = helper(x, on_cuda=False)
+    assert got_cpu.dtype == torch.float16
+    assert torch.equal(got_cpu, x.to(torch.float16))
+    assert not torch.equal(got_cpu, expected)
+    fe_cpu = pre.FeatureEncoder.__new__(pre.FeatureEncoder)
+    fe_cpu.device = torch.device("cpu")
+    assert torch.equal(fe_cpu._to_cache_fp16(x), got_cpu)
+
+
 def test_mimir_live_ml13_parity_and_single_layer():
     with tempfile.TemporaryDirectory() as td:
         _save_tiny_llama(td)
@@ -1088,7 +1215,7 @@ def test_upload_private_default_public_refusal_resume_and_dry_run():
 def test_cli_help_exposes_new_flags():
     env = {**os.environ, "HF_HUB_OFFLINE": "1"}
     for script, flags in [
-        ("scripts/train_v12_pretrain_live.py", ["--wds-dir", "--wds-hf-repo", "--wds-val-dir", "--wds-shuffle-buf"]),
+        ("scripts/train_v12_pretrain_live.py", ["--wds-dir", "--wds-hf-repo", "--wds-val-dir", "--wds-shuffle-buf", "--wds-refresh-s"]),
         ("scripts/train_v12_sft_stage15.py", ["--sft-wds-dir", "--sft-wds-hf-repo"]),
         ("scripts/pack_mimir_wds.py", ["--finevideo-auto-download", "--finevideo-shard-range", "--seamless-batch-range",
                                        "--delete-raw-after-extract", "--shard-index", "--num-shards", "--smoke-test"]),
