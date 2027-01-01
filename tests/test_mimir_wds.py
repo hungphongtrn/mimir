@@ -660,7 +660,13 @@ def test_hf_streaming_offline_auth_header_shuffle_buffer():
             )
             assert len(ds) == 4
             got = [ds[i]["clip_id"] for i in range(4)]
-            assert set(got) == {f"realtalk:v{i}:t00000" for i in range(4)}
+            # Train single-dataset epoch replay can refill the shuffle buffer
+            # from the next epoch as soon as the first pass ends, so check all
+            # clips are reachable across draws rather than requiring 4 unique
+            # ids in the first 4 calls.
+            all_ids = {f"realtalk:v{i}:t00000" for i in range(4)}
+            assert set(got) <= all_ids
+            assert set(got + [ds[i]["clip_id"] for i in range(12)]) == all_ids
             # shuffle buffer changes order relative to deterministic shard order
             assert got != [f"realtalk:v{i}:t00000" for i in range(4)]
             s = ds[0]
@@ -1479,3 +1485,169 @@ def test_cli_help_exposes_new_flags():
         assert proc.returncode == 0, proc.stderr
         for f in flags:
             assert f in proc.stdout, f"{f} missing from {script}"
+
+
+def _write_pretrain_clips(
+    root: Path,
+    dataset: str,
+    start: int,
+    count: int,
+    *,
+    clips_per_shard: int = 2,
+    has_vision: bool = True,
+    has_audio: bool = True,
+    split: str = "train",
+    T: int = 2,
+):
+    _, _, mp4, fl = _media_bytes(T=T)
+    wr = wf.WdsShardWriter(
+        root, dataset, task="pretrain", split=split, clips_per_shard=clips_per_shard
+    )
+    prefix = "realtalk_val" if split == "val" else dataset
+    for i in range(start, start + count):
+        meta = wf.build_sample_meta(
+            clip_id=f"{prefix}:c{i:04d}:t00000",
+            dataset=dataset,
+            split=split,
+            task="pretrain",
+            group_id=f"g{i}",
+            num_ticks=T,
+            has_vision=has_vision,
+            has_audio=has_audio,
+            tick_text=["tok3", "tok4"][:T] + [""] * max(0, T - 2),
+            transcript="tok3 tok4",
+        )
+        wr.add_clip(meta, mp4 if has_vision else None, fl if has_audio else None)
+    wr.close()
+
+
+def test_train_single_dataset_wrap_prevents_asymmetric_mix_collapse():
+    """Small AV dataset keeps its ~70% share after wrapping while big audio streams."""
+    from transformers import AutoTokenizer
+
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td) / "wds"
+        tiny = Path(td) / "tiny"
+        _save_tiny_llama(str(tiny))
+        tok = AutoTokenizer.from_pretrained(str(tiny))
+        _write_pretrain_clips(
+            root, "small_av", 0, 4, clips_per_shard=2, has_vision=True, has_audio=True
+        )
+        _write_pretrain_clips(
+            root, "big_audio", 0, 40, clips_per_shard=10, has_vision=False, has_audio=True
+        )
+        ds = wd.MimirWdsPretrainDataset(
+            wds_dir=root,
+            mix={"small_av": 0.70, "big_audio": 0.30},
+            tokenizer=tok,
+            num_ticks=2,
+            split="train",
+            shuffle_buf=8,
+            refresh_interval_s=0.0,
+        )
+        draws = [ds[i]["dataset"] for i in range(200)]
+        assert len(draws) == 200
+        # small_av must never collapse out of the mix: >45% in every 50 window
+        ratios = []
+        for start in range(0, 200, 50):
+            window = draws[start : start + 50]
+            ratio = sum(1 for d in window if d == "small_av") / len(window)
+            ratios.append(ratio)
+            assert ratio > 0.45, f"small_av collapsed in window {start}:{start + 50}: {ratio}"
+        # tail window 150..200 specifically
+        assert ratios[-1] > 0.45
+        overall = sum(1 for d in draws if d == "small_av") / len(draws)
+        assert 0.55 < overall < 0.85, overall
+        assert ds._ds_epochs["small_av"] >= 1
+        assert ds._streams["small_av"].exhausted is False
+
+
+def test_train_multiworker_disjoint_after_single_wrap_and_rolling_discovery():
+    """Workers stay disjoint across per-dataset wraps and still append new shards."""
+    from transformers import AutoTokenizer
+
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td) / "wds"
+        tiny = Path(td) / "tiny"
+        _save_tiny_llama(str(tiny))
+        tok = AutoTokenizer.from_pretrained(str(tiny))
+        # 4 shards of 1 clip each -> ranks 0/1 own disjoint shard sets {0,2}/{1,3}
+        _write_pretrain_clips(
+            root, "realtalk", 0, 4, clips_per_shard=1, has_vision=True, has_audio=True
+        )
+        r0 = wd.MimirWdsPretrainDataset(
+            wds_dir=root,
+            datasets=["realtalk"],
+            tokenizer=tok,
+            num_ticks=2,
+            split="train",
+            shuffle_buf=0,
+            rank=0,
+            world_size=2,
+            refresh_interval_s=60.0,
+        )
+        r1 = wd.MimirWdsPretrainDataset(
+            wds_dir=root,
+            datasets=["realtalk"],
+            tokenizer=tok,
+            num_ticks=2,
+            split="train",
+            shuffle_buf=0,
+            rank=1,
+            world_size=2,
+            refresh_interval_s=60.0,
+        )
+        ids0 = [r0[i]["clip_id"] for i in range(6)]
+        ids1 = [r1[i]["clip_id"] for i in range(6)]
+        assert set(ids0).isdisjoint(set(ids1))
+        assert r0._ds_epochs["realtalk"] >= 1
+        assert r1._ds_epochs["realtalk"] >= 1
+
+        # Commit a 5th shard after wraps: pos 4 % 2 == 0 -> owned only by rank 0.
+        _write_pretrain_clips(
+            root, "realtalk", 4, 1, clips_per_shard=1, has_vision=True, has_audio=True
+        )
+        more0 = [r0[i]["clip_id"] for i in range(12)]
+        more1 = [r1[i]["clip_id"] for i in range(12)]
+        assert "realtalk:c0004:t00000" in more0
+        assert "realtalk:c0004:t00000" not in more1
+        assert set(ids0 + more0).isdisjoint(set(ids1 + more1))
+        assert r0._ds_epochs["realtalk"] >= 2
+
+
+def test_val_dataset_deterministic_one_pass_unchanged():
+    """MimirWdsValDataset(split='val') repeats the exact deterministic pass."""
+    from transformers import AutoTokenizer
+
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td) / "wds"
+        tiny = Path(td) / "tiny"
+        _save_tiny_llama(str(tiny))
+        tok = AutoTokenizer.from_pretrained(str(tiny))
+        _write_pretrain_clips(
+            root,
+            "realtalk_val",
+            0,
+            8,
+            clips_per_shard=3,
+            has_vision=True,
+            has_audio=True,
+            split="val",
+        )
+        vds = wd.MimirWdsValDataset(
+            wds_dir=root,
+            tokenizer=tok,
+            num_ticks=2,
+            shuffle_buf=0,
+            rank=0,
+            world_size=1,
+            seed=42,
+            refresh_interval_s=0.0,
+        )
+        pass1 = [vds[i]["clip_id"] for i in range(8)]
+        pass2 = [vds[i]["clip_id"] for i in range(8)]
+        assert pass1 == pass2
+        assert len(set(pass1)) == 8
+        assert all(cid.startswith("realtalk_val:") for cid in pass1)
+        assert vds._ds_epochs["realtalk_val"] == 0
+

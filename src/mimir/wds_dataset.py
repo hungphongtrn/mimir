@@ -881,6 +881,7 @@ class _WdsBaseDataset(Dataset):
         self._rng = random.Random(self.seed + 1009 * wg + 17 * self.rank)
         self._buffer = []
         self._streams = {}
+        self._ds_epochs: Dict[str, int] = {ds: 0 for ds in self.datasets}
         now = time.monotonic()
         self._last_refresh_t = {ds: now for ds in self.datasets}
         for ds in self.datasets:
@@ -927,6 +928,36 @@ class _WdsBaseDataset(Dataset):
             if (now - self._last_refresh_t.get(ds, 0.0)) >= self.refresh_interval_s:
                 self._refresh_dataset(ds, force=True)
 
+    def _reset_single_stream(self, ds: str) -> _DatasetStream:
+        """Start a fresh epoch for ONE dataset without touching other datasets.
+
+        Preserves exact disjoint worker shard assignment (pos % total_workers ==
+        worker_global) while deterministically shuffling only this worker's
+        assigned shard order for the new epoch. _known_files is populated with
+        all current files by sync_entries(), so future rolling refreshes still
+        discover newly committed shards.
+        """
+        wg, tw = self._global_worker()
+        epoch = int(self._ds_epochs.get(ds, 0)) + 1
+        self._ds_epochs[ds] = epoch
+        stream = _DatasetStream(
+            self._backend,
+            self.task,
+            ds,
+            self._indexes.get(ds, []),
+            wg,
+            tw,
+            filter_fn=self._filter_fn_for_split,
+        )
+        if self.split == "train" and len(stream.assigned) > 1:
+            rng = random.Random(_stable_u64(f"{self.seed}:{wg}:{epoch}:{ds}"))
+            order = list(range(len(stream.assigned)))
+            rng.shuffle(order)
+            stream.assigned = [stream.assigned[i] for i in order]
+            stream._sample_filters = [stream._sample_filters[i] for i in order]
+        self._streams[ds] = stream
+        return stream
+
     def _stream_raw(self, ds: str) -> Optional[dict]:
         stream = self._streams[ds]
         raw = stream.next_raw()
@@ -935,7 +966,17 @@ class _WdsBaseDataset(Dataset):
         # Stream finished a pass: rescan immediately for newly committed shards
         # before falling back to epoch replay.
         if self.refresh_interval_s > 0.0 and self._refresh_dataset(ds, force=True):
-            return self._streams[ds].next_raw()
+            raw = self._streams[ds].next_raw()
+            if raw is not None:
+                return raw
+        # Train: replay ONLY this dataset's epoch immediately so small datasets
+        # never drop out while larger ones are still streaming. One attempt
+        # only; if still empty (e.g. all-filtered), leave it exhausted.
+        if self.split == "train" and self._indexes.get(ds):
+            stream = self._reset_single_stream(ds)
+            raw = stream.next_raw()
+            if raw is not None:
+                return raw
         return None
 
     def _pick_dataset(self) -> Optional[str]:
@@ -999,6 +1040,7 @@ class _WdsBaseDataset(Dataset):
         wg, tw = self._global_worker()
         self._streams = {}
         self._buffer = []
+        self._ds_epochs = {ds: 0 for ds in self.datasets}
         self._last_refresh_t = {ds: time.monotonic() for ds in self.datasets}
         for ds in self.datasets:
             self._streams[ds] = _DatasetStream(
