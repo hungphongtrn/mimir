@@ -212,6 +212,7 @@ def load_v12_model_from_checkpoint(
     load_frozen_encoders: bool = True,
     grad_checkpoint: bool = False,
     device: Optional[torch.device] = None,
+    encoder_dtype: Optional[torch.dtype] = None,
 ) -> Tuple[MimirV12Live, dict, dict]:
     """Load MimirV12Live from --init-ckpt, auto-detecting v12/v13/v14 metadata."""
     ckpt = torch.load(init_ckpt, map_location="cpu", weights_only=False)
@@ -237,6 +238,11 @@ def load_v12_model_from_checkpoint(
         audio_ml_sample_layers=mcfg["audio_ml_sample_layers"],
         audio_ml_recon_weight=mcfg["audio_ml_recon_weight"],
         audio_ml_residual_skip=mcfg["audio_ml_residual_skip"],
+        encoder_dtype=(
+            encoder_dtype
+            if encoder_dtype is not None
+            else (torch.float32 if (device is not None and device.type == "cpu") else None)
+        ),
     )
     info = load_checkpoint_state_safe(model, state, ckpt_resampler_version=resampler_version)
     info["model_config"] = mcfg
@@ -1888,6 +1894,12 @@ def parse_args(argv=None):
     ap.add_argument("--no-wandb", action="store_true")
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--v-query-div-weight", type=float, default=None)
+    # ---- Standardized Mimir WebDataset SFT streaming (raw MP4+FLAC+JSON, live encoders) ----
+    ap.add_argument("--sft-wds-dir", default=None, help="Local mimir_wds root (SFT task shards; enables live DINOv2+WavLM)")
+    ap.add_argument("--sft-wds-hf-repo", default=None, help="Private HF dataset repo id for direct SFT WebDataset tar streaming")
+    ap.add_argument("--sft-wds-mix", default=None,
+                    help="WDS SFT dataset mix name:weight,... (default: omnivideo:0.60,meld:0.20,smol_smoltalk:0.20)")
+    ap.add_argument("--sft-wds-shuffle-buf", type=int, default=256, help="Per-worker raw clip shuffle buffer size for WDS SFT")
     return ap.parse_args(argv)
 
 
@@ -2031,20 +2043,28 @@ def main():
 
     mix = parse_mix(args.sft_mix)
     cache_dir = resolve_cache_dir(args)
-    cache_mode = bool(cache_dir)
+    wds_mode = bool(args.sft_wds_dir or args.sft_wds_hf_repo)
+    cache_mode = bool(cache_dir) and not wds_mode
+    if bool(cache_dir) and wds_mode:
+        log_main(rank, "[SFT] NOTE: --sft-wds-dir/--sft-wds-hf-repo set; using WDS mode (ignoring --sft-cache-dir)")
     tok = load_tokenizer(args.llm)
     eot_id = tok.eos_token_id
 
     # Sources must be indexed identically on all ranks so val sets match; build on every
     # rank (data lists are cheap metadata; workers fork after dataset construction).
-    sources, avail_w = build_sources(args, mix, tok, rank, cache_mode, cache_dir=cache_dir)
-    if not sources:
-        log_main(rank, f"[SFT] ERROR: no usable SFT datasets among mix={dict(mix)} (data dirs empty or gated). Aborting.")
-        if world_size > 1:
-            dist.destroy_process_group()
-        raise SystemExit(1)
-    present = {k: (v if k in sources else 0.0) for k, v in avail_w.items()}
-    log_main(rank, f"[SFT] active mix weights={present} (renormalized over available; world={world_size})")
+    if not wds_mode:
+        sources, avail_w = build_sources(args, mix, tok, rank, cache_mode, cache_dir=cache_dir)
+        if not sources:
+            log_main(rank, f"[SFT] ERROR: no usable SFT datasets among mix={dict(mix)} (data dirs empty or gated). Aborting.")
+            if world_size > 1:
+                dist.destroy_process_group()
+            raise SystemExit(1)
+        present = {k: (v if k in sources else 0.0) for k, v in avail_w.items()}
+        log_main(rank, f"[SFT] active mix weights={present} (renormalized over available; world={world_size})")
+    else:
+        sources = {}
+        present = {}
+        log_main(rank, f"[SFT] STANDARDIZED WDS mode: dir={args.sft_wds_dir} hf_repo={args.sft_wds_hf_repo} | live DINOv2+WavLM | world={world_size}")
 
     log_main(rank, f"[SFT] loading init ckpt: {args.init_ckpt} (cache_mode={cache_mode})")
     model, load_info, init_ckpt = load_v12_model_from_checkpoint(
@@ -2053,7 +2073,10 @@ def main():
         load_frozen_encoders=not cache_mode,
         grad_checkpoint=args.grad_checkpoint,
         device=device,
+        encoder_dtype=torch.bfloat16 if device.type == "cuda" else torch.float32,
     )
+    if device.type == "cpu":
+        model.float()
     init_mcfg = load_info.get("model_config", {})
     resampler_version = model.vision_resampler_version
     n_sensory = int(model.N_SENSORY)
@@ -2070,28 +2093,73 @@ def main():
         f"audio_num_layers={audio_num_layers} audio_tokens_per_tick={audio_tokens_per_tick}",
     )
 
-    train_ds = SftMixedDataset(
-        sources, present, tok, split="train", num_ticks=args.num_ticks,
-        max_seq_len=args.max_seq_len, max_w_per_tick=16,
-        length=args.steps * args.micro_bs * args.grad_accum + 1024,
-        rank=rank, cache_mode=cache_mode,
-        n_sensory=n_sensory, audio_num_layers=audio_num_layers,
-        audio_tokens_per_tick=audio_tokens_per_tick,
-    )
-    val_ds = SftMixedDataset(
-        sources, present, tok, split="val", num_ticks=args.num_ticks,
-        max_seq_len=args.max_seq_len, max_w_per_tick=16,
-        length=max(1, args.val_max_examples), rank=rank, cache_mode=cache_mode,
-        n_sensory=n_sensory, audio_num_layers=audio_num_layers,
-        audio_tokens_per_tick=audio_tokens_per_tick,
-    )
-    # Cap validation examples deterministically if available > cap.
-    val_flat = val_ds._build_val_flat()
-    if len(val_flat) > args.val_max_examples:
-        val_flat = val_flat[: args.val_max_examples]
-    val_ds._val_flat = val_flat
-    val_ds.length = max(1, min(args.val_max_examples, len(val_flat) or 1))
-    log_main(rank, f"[SFT] validation held-out (zero-overlap hash of train groups): {len(val_ds._val_flat)} examples")
+    if wds_mode:
+        from mimir.wds_dataset import MimirWdsSftDataset
+
+        wds_mix = args.sft_wds_mix or "omnivideo:0.60,meld:0.20,smol_smoltalk:0.20"
+        train_ds = MimirWdsSftDataset(
+            wds_dir=args.sft_wds_dir,
+            hf_repo=args.sft_wds_hf_repo,
+            mix=wds_mix,
+            split="train",
+            val_frac=float(args.val_frac),
+            tokenizer=tok,
+            num_ticks=args.num_ticks,
+            max_seq_len=args.max_seq_len,
+            max_w_per_tick=16,
+            n_sensory=n_sensory,
+            audio_num_layers=audio_num_layers,
+            audio_tokens_per_tick=audio_tokens_per_tick,
+            shuffle_buf=args.sft_wds_shuffle_buf,
+            rank=rank,
+            world_size=world_size,
+            seed=args.seed,
+            length=args.steps * args.micro_bs * args.grad_accum + 1024,
+        )
+        val_ds = MimirWdsSftDataset(
+            wds_dir=args.sft_wds_dir,
+            hf_repo=args.sft_wds_hf_repo,
+            mix=wds_mix,
+            split="val",
+            val_frac=float(args.val_frac),
+            tokenizer=tok,
+            num_ticks=args.num_ticks,
+            max_seq_len=args.max_seq_len,
+            max_w_per_tick=16,
+            n_sensory=n_sensory,
+            audio_num_layers=audio_num_layers,
+            audio_tokens_per_tick=audio_tokens_per_tick,
+            shuffle_buf=0,
+            rank=0,
+            world_size=1,
+            seed=args.seed,
+        )
+        if args.val_max_examples and args.val_max_examples > 0:
+            val_ds._explicit_length = max(1, min(int(args.val_max_examples), len(val_ds)))
+        log_main(rank, f"[SFT] WDS active mix={dict(train_ds.weights)} train~{len(train_ds)} val~{len(val_ds)}")
+    else:
+        train_ds = SftMixedDataset(
+            sources, present, tok, split="train", num_ticks=args.num_ticks,
+            max_seq_len=args.max_seq_len, max_w_per_tick=16,
+            length=args.steps * args.micro_bs * args.grad_accum + 1024,
+            rank=rank, cache_mode=cache_mode,
+            n_sensory=n_sensory, audio_num_layers=audio_num_layers,
+            audio_tokens_per_tick=audio_tokens_per_tick,
+        )
+        val_ds = SftMixedDataset(
+            sources, present, tok, split="val", num_ticks=args.num_ticks,
+            max_seq_len=args.max_seq_len, max_w_per_tick=16,
+            length=max(1, args.val_max_examples), rank=rank, cache_mode=cache_mode,
+            n_sensory=n_sensory, audio_num_layers=audio_num_layers,
+            audio_tokens_per_tick=audio_tokens_per_tick,
+        )
+        # Cap validation examples deterministically if available > cap.
+        val_flat = val_ds._build_val_flat()
+        if len(val_flat) > args.val_max_examples:
+            val_flat = val_flat[: args.val_max_examples]
+        val_ds._val_flat = val_flat
+        val_ds.length = max(1, min(args.val_max_examples, len(val_flat) or 1))
+        log_main(rank, f"[SFT] validation held-out (zero-overlap hash of train groups): {len(val_ds._val_flat)} examples")
 
     collate_fn = collate_sft_cache if cache_mode else collate_sft_live
     train_loader = DataLoader(

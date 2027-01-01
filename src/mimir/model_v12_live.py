@@ -462,11 +462,17 @@ class MimirV12Live(nn.Module):
         audio_ml_sample_layers: int = 3,
         audio_ml_recon_weight: float = 0.0,
         audio_ml_residual_skip: bool = False,
+        encoder_dtype: Optional[torch.dtype] = None,
     ):
         super().__init__()
         self.hf_model_name = hf_model_name
         self.max_w_per_tick = max_w_per_tick
         self.load_frozen_encoders = bool(load_frozen_encoders)
+        # Frozen DINOv2/WavLM precision: bf16 on GPU (production), fp32 on CPU
+        # so CPU live-encoding parity tests and CPU runs keep full precision.
+        if encoder_dtype is None:
+            encoder_dtype = torch.float32 if not torch.cuda.is_available() else torch.bfloat16
+        self.encoder_dtype = encoder_dtype
         self.vision_resampler_version = str(vision_resampler).lower()
         if self.vision_resampler_version not in ("v1", "v2"):
             raise ValueError(f"Unsupported vision_resampler version: {vision_resampler!r} (expected 'v1' or 'v2')")
@@ -522,12 +528,12 @@ class MimirV12Live(nn.Module):
         # Consumer mode (load_frozen_encoders=False) skips both encoders completely
         # (~1.8 GB VRAM saved per GPU) and consumes pre-extracted v_patches / a_feats.
         if self.load_frozen_encoders:
-            self.dino = AutoModel.from_pretrained(dino_name, dtype=torch.bfloat16)
+            self.dino = AutoModel.from_pretrained(dino_name, dtype=self.encoder_dtype)
             self.dino.eval()
             for p in self.dino.parameters():
                 p.requires_grad = False
 
-            self.wavlm = WavLMModel.from_pretrained(wavlm_name, dtype=torch.bfloat16)
+            self.wavlm = WavLMModel.from_pretrained(wavlm_name, dtype=self.encoder_dtype)
             self.wavlm.eval()
             for p in self.wavlm.parameters():
                 p.requires_grad = False
@@ -717,15 +723,28 @@ class MimirV12Live(nn.Module):
         pooled = self._pool_h48_time(h48, 24.0 / float(self.N_A), int(num_ticks) * self.N_A)
         return pooled.reshape(B, int(num_ticks) * self.N_A, L2, D)
 
+    @staticmethod
+    def _module_dtype(mod: Optional[nn.Module]) -> torch.dtype:
+        if mod is None:
+            return torch.float32
+        try:
+            return next(mod.parameters()).dtype
+        except StopIteration:
+            return torch.float32
+
     @torch.no_grad()
     def extract_live_audio_ml13(self, wav: torch.Tensor, num_ticks: int) -> torch.Tensor:
         """wav [B, L] @16kHz -> raw pooled all-layer frames [B, T*N_A, L, 768] (float32)."""
         if self.wavlm is None:
             raise RuntimeError("WavLM is not loaded (load_frozen_encoders=False); pass a_ml13 instead.")
-        ctx = torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=(wav.is_cuda))
+        dtype = self._module_dtype(self.wavlm)
+        ctx = torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=bool(wav.is_cuda))
         with ctx:
-            out = self.wavlm(wav, output_hidden_states=True)
-        return self.audio_ml13_from_hidden_states(out.hidden_states, num_ticks)
+            out = self.wavlm(wav.to(dtype), output_hidden_states=True)
+        raw = self.audio_ml13_from_hidden_states(out.hidden_states, num_ticks)
+        # Match the fp16 feature-cache contract exactly (bf16 GPU hidden states are
+        # losslessly representable in fp16) so live vs cached a_ml13 parity is tight.
+        return raw.to(torch.float16).to(torch.float32)
 
     def _coerce_ml13_frames(self, a_ml_raw: torch.Tensor, need_frames: int) -> torch.Tensor:
         """Normalize accepted multi-layer layouts to [B, >=need_frames, L, 768] float."""
@@ -822,10 +841,15 @@ class MimirV12Live(nn.Module):
         """frames: [N_frames, 3, 224, 224] in [0, 1] -> (patches [N, 256, 768], target [N, N_V, 768])."""
         if self.dino is None:
             raise RuntimeError("DINOv2 is not loaded (load_frozen_encoders=False); pass pre-extracted v_patches instead.")
+        dtype = self._module_dtype(self.dino)
         x = (frames.float() - self.img_mean) / self.img_std
-        with torch.amp.autocast("cuda", dtype=torch.bfloat16):
-            out = self.dino(pixel_values=x.to(torch.bfloat16)).last_hidden_state  # [N, 261, 768]
+        ctx = torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=bool(frames.is_cuda))
+        with ctx:
+            out = self.dino(pixel_values=x.to(dtype)).last_hidden_state  # [N, 261, 768]
         patches = out[:, 5:, :]  # skip CLS + 4 register tokens -> [N, 256, 768]
+        # Match fp16 cached v_patches precision exactly (bf16 GPU values are
+        # lossless in fp16; CPU fp32 values round through fp16 like the cache).
+        patches = patches.to(torch.float16).to(patches.dtype)
         p4 = self.patches_to_flow_target(patches)
         return patches, p4
 
@@ -834,12 +858,17 @@ class MimirV12Live(nn.Module):
         """wav: [B, L] @ 16kHz -> (h48 [B, T*24, 768], target [B, T, N_A, 768])."""
         if self.wavlm is None:
             raise RuntimeError("WavLM is not loaded (load_frozen_encoders=False); pass pre-extracted a_feats instead.")
-        with torch.amp.autocast("cuda", dtype=torch.bfloat16):
-            h50 = self.wavlm(wav).last_hidden_state  # [B, T50, 768]
+        dtype = self._module_dtype(self.wavlm)
+        ctx = torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=bool(wav.is_cuda))
+        with ctx:
+            h50 = self.wavlm(wav.to(dtype)).last_hidden_state  # [B, T50, 768]
         # Resample cleanly to exact T * 24 frames (48 Hz); downstream pre-pool yields target Hz.
         h48 = F.interpolate(h50.float().transpose(1, 2), size=num_ticks * 24, mode="linear", align_corners=False).transpose(1, 2)
+        # Match the legacy fp16 cache contract exactly (bf16 GPU hidden states are
+        # losslessly representable in fp16), so live vs cached a_feats parity is tight.
+        h48 = h48.to(torch.float16).to(torch.float32)
         a_tgt = self.audio_target_from_h48(h48, num_ticks)
-        return h48.to(torch.bfloat16), a_tgt
+        return h48.to(torch.float16), a_tgt
 
     def decode_lm_logits(self, h: torch.Tensor) -> torch.Tensor:
         return self.llm.lm_head(h.to(self.llm.lm_head.weight.dtype))
@@ -1028,8 +1057,28 @@ class MimirV12Live(nn.Module):
             else:
                 if wavs is None:
                     raise ValueError("audio_num_layers > 1 requires a_ml13, a_feats or live wavs")
-                wavs_s = wavs[:, : S_max * 8000]
-                raw_ml = self.extract_live_audio_ml13(wavs_s, S_max)
+                # Encode each clip at its own exact tick length so WavLM context matches
+                # the per-clip cached a_ml13 even in variable-length batches, then pad
+                # the raw frames to the batch max.
+                L_ml = self.audio_num_layers
+                raw_ml = torch.zeros((B, need_frames, L_ml, 768), device=device, dtype=torch.float32)
+                groups: Dict[int, List[int]] = {}
+                for bi in range(B):
+                    if pure_text[bi] or int(S_ticks[bi]) <= 0:
+                        continue
+                    if drop_a_mask is not None and bool(drop_a_mask[bi].item()):
+                        continue
+                    groups.setdefault(int(S_ticks[bi]), []).append(bi)
+                for Tlen, idxs in groups.items():
+                    sub_wav = torch.zeros((len(idxs), Tlen * 8000), dtype=wavs.dtype, device=wavs.device)
+                    for k, bi in enumerate(idxs):
+                        n = min(int(wavs.shape[1]), Tlen * 8000)
+                        if n > 0:
+                            sub_wav[k, :n] = wavs[bi, :n]
+                    sub_raw = self.extract_live_audio_ml13(sub_wav, Tlen)
+                    nf = min(int(sub_raw.shape[1]), need_frames)
+                    for k, bi in enumerate(idxs):
+                        raw_ml[bi, :nf] = sub_raw[k, :nf].to(device=device, dtype=raw_ml.dtype)
             if raw_ml.shape[1] < need_frames:
                 raise ValueError(
                     f"multi-layer audio has {raw_ml.shape[1]} frames, need {need_frames} for {S_max} sensory ticks"
@@ -1046,9 +1095,29 @@ class MimirV12Live(nn.Module):
             a_in_all = self.audio_tokens_from_h48(h48, S_max)
             a_tgt_all = self.audio_target_from_h48(h48, S_max)
         else:
-            wavs_s = wavs[:, : S_max * 8000]
-            h48, a_tgt_all = self.extract_live_audio(wavs_s, S_max)
+            if wavs is None:
+                raise ValueError("live audio requires wavs tensor")
+            need_a = S_max * 24
+            h48 = torch.zeros((B, need_a, 768), device=device, dtype=torch.float32)
+            groups = {}
+            for bi in range(B):
+                if pure_text[bi] or int(S_ticks[bi]) <= 0:
+                    continue
+                if drop_a_mask is not None and bool(drop_a_mask[bi].item()):
+                    continue
+                groups.setdefault(int(S_ticks[bi]), []).append(bi)
+            for Tlen, idxs in groups.items():
+                sub_wav = torch.zeros((len(idxs), Tlen * 8000), dtype=wavs.dtype, device=wavs.device)
+                for k, bi in enumerate(idxs):
+                    n = min(int(wavs.shape[1]), Tlen * 8000)
+                    if n > 0:
+                        sub_wav[k, :n] = wavs[bi, :n]
+                sub_h, _ = self.extract_live_audio(sub_wav, Tlen)
+                nf = min(int(sub_h.shape[1]), need_a)
+                for k, bi in enumerate(idxs):
+                    h48[bi, :nf] = sub_h[k, :nf].to(device=device, dtype=torch.float32)
             a_in_all = self.audio_tokens_from_h48(h48, S_max)
+            a_tgt_all = self.audio_target_from_h48(h48, S_max)
 
         # 2. Vision encoding: live DINOv2 OR pre-extracted patches -> fovea/pool2x2 tokens.
         flat_frames = []

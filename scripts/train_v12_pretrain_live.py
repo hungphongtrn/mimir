@@ -1459,6 +1459,13 @@ def main():
     ap.add_argument("--audio-ml-residual-skip", action="store_true", default=False, help="Learned residual skip wire around LLM for audio tokens")
     ap.add_argument("--log-every", type=int, default=25, help="Log train running averages every N steps (default 25)")
     ap.add_argument("--save-every", type=int, default=0, help="Also save checkpoint every N steps (0=save only on --eval-every / final step)")
+    # ---- Standardized Mimir WebDataset (raw MP4+FLAC+JSON, live frozen encoders) ----
+    ap.add_argument("--wds-dir", default=None, help="Local mimir_wds root (raw WebDataset streaming; enables live DINOv2+WavLM)")
+    ap.add_argument("--wds-hf-repo", default=None, help="Private HF dataset repo id for direct WebDataset HTTPS tar streaming")
+    ap.add_argument("--wds-val-dir", default=None, help="Local WDS root/dir for held-out realtalk_val validation")
+    ap.add_argument("--wds-val-hf-repo", default=None, help="HF dataset repo id for held-out realtalk_val validation")
+    ap.add_argument("--wds-shuffle-buf", type=int, default=256, help="Per-worker raw-sample shuffle buffer size for WDS streaming")
+    ap.add_argument("--wds-mix", default=None, help="Optional WDS dataset mix name:weight,... (default: all pretrain datasets in --wds-dir/--wds-hf-repo)")
     args = ap.parse_args()
     if args.v_query_div_weight is None:
         args.v_query_div_weight = 0.02 if args.vision_resampler == "v2" else 0.0
@@ -1521,7 +1528,10 @@ def main():
     tok = AutoTokenizer.from_pretrained(args.llm)
     eot_id = tok.eos_token_id
 
-    cache_mode = bool(args.cache_dir)
+    wds_mode = bool(args.wds_dir or args.wds_hf_repo)
+    cache_mode = bool(args.cache_dir) and not wds_mode
+    if bool(args.cache_dir) and wds_mode and is_main:
+        print("[MIMIR v12 LIVE] NOTE: --wds-dir/--wds-hf-repo set; using WDS mode (ignoring --cache-dir)", flush=True)
     cache_root = Path(args.cache_dir) if cache_mode else None
     effective_audio_hz = args.audio_target_hz if args.audio_target_hz > 0.0 else (12.0 if args.audio_num_layers > 1 else 24.0)
     n_a_per_tick = max(1, int(round(effective_audio_hz * 0.5)))
@@ -1558,6 +1568,62 @@ def main():
             if is_main:
                 print(f"[MIMIR v12 LIVE] text retention ON: ratio={args.text_mix_ratio:.2f} source={args.text_jsonl}", flush=True)
         train_loader = DataLoader(train_ds, batch_size=args.micro_bs, shuffle=True, num_workers=args.num_workers, pin_memory=True, collate_fn=cache_collate, persistent_workers=(args.num_workers > 0), prefetch_factor=(4 if args.num_workers > 0 else None))
+    elif wds_mode:
+        from mimir.wds_dataset import (
+            DEFAULT_PRETRAIN_DATASETS,
+            MimirWdsPretrainDataset,
+            MimirWdsValDataset,
+        )
+        if is_main:
+            print(f"[MIMIR v12 LIVE] STANDARDIZED WDS mode: dir={args.wds_dir} hf_repo={args.wds_hf_repo} | live DINOv2+WavLM | world={world_size}", flush=True)
+        train_ds = MimirWdsPretrainDataset(
+            wds_dir=args.wds_dir,
+            hf_repo=args.wds_hf_repo,
+            datasets=None if args.wds_mix else list(DEFAULT_PRETRAIN_DATASETS),
+            mix=args.wds_mix,
+            split="train",
+            tokenizer=tok,
+            num_ticks=args.num_ticks,
+            shuffle_buf=args.wds_shuffle_buf,
+            rank=rank,
+            world_size=world_size,
+            seed=42,
+        )
+        if is_main:
+            print(f"[MIMIR v12 LIVE] WDS train datasets={dict(train_ds.weights)} samples~{len(train_ds)}", flush=True)
+        # Validation: explicit --wds-val-dir / --wds-val-hf-repo, else realtalk_val from the same source.
+        val_wds_dir = args.wds_val_dir or (args.wds_dir if args.wds_dir else None)
+        val_wds_hf = args.wds_val_hf_repo or (args.wds_hf_repo if not args.wds_val_dir else None)
+        if val_wds_dir or val_wds_hf:
+            try:
+                val_ds = MimirWdsValDataset(
+                    wds_dir=val_wds_dir,
+                    hf_repo=val_wds_hf,
+                    datasets=["realtalk_val"],
+                    tokenizer=tok,
+                    num_ticks=args.num_ticks,
+                    shuffle_buf=0,
+                    rank=0,
+                    world_size=1,
+                    seed=42,
+                )
+                if is_main:
+                    print(f"[MIMIR v12 LIVE] WDS val realtalk_val samples~{len(val_ds)}", flush=True)
+            except Exception as e:
+                val_ds = None
+                if is_main:
+                    print(f"[MIMIR v12 LIVE] WDS WARNING: realtalk_val unavailable ({e}); skipping validation", flush=True)
+        train_loader = DataLoader(
+            train_ds, batch_size=args.micro_bs, shuffle=True,
+            num_workers=args.num_workers, pin_memory=True, collate_fn=collate_live,
+            persistent_workers=(args.num_workers > 0),
+            prefetch_factor=(4 if args.num_workers > 0 else None),
+        )
+        if val_ds is not None:
+            val_loader = DataLoader(
+                val_ds, batch_size=args.micro_bs, shuffle=False,
+                num_workers=0, pin_memory=True, collate_fn=collate_live,
+            )
     else:
         # Build strict zero-leakage train/eval datasets
         rt_train = build_realtalk_index(Path(args.realtalk_dir), heldout_only=False)
@@ -1613,6 +1679,7 @@ def main():
         audio_ml_sample_layers=args.audio_ml_sample_layers,
         audio_ml_recon_weight=args.audio_ml_recon_weight,
         audio_ml_residual_skip=args.audio_ml_residual_skip,
+        encoder_dtype=torch.bfloat16 if device.type == "cuda" else torch.float32,
     ).to(device)
     if device.type == "cpu":
         model.float()
