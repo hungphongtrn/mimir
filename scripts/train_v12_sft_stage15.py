@@ -65,6 +65,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 from mimir.model_v12_live import (  # noqa: E402
     MimirV12Live,
     load_checkpoint_state_safe,
+    resolve_model_config,
     resolve_resampler_version,
 )
 
@@ -175,6 +176,36 @@ def safe_load_hf_dataset(repo_id: str, config: Optional[str], split: str):
 # ---------------------------------------------------------------------------
 # Model checkpoint loading (auto-detect resampler v1/v2 from metadata)
 # ---------------------------------------------------------------------------
+def model_config_from_checkpoint(ckpt: dict) -> dict:
+    """Full v12/v13/v14 architecture config used to instantiate MimirV12Live.
+
+    Delegates to model_v12_live.resolve_model_config so SFT loading matches the
+    eval/probe scripts (metadata + state-dict shape fallback for legacy ckpts).
+    """
+    cfg = resolve_model_config(ckpt)
+    # Normalize to the exact constructor kwarg names.
+    return {
+        "llm": cfg.get("llm", DEFAULT_LLM),
+        "vision_resampler": cfg.get("vision_resampler", "v1"),
+        "audio_target_hz": cfg.get("audio_target_hz", 0.0),
+        "vision_num_queries": cfg.get("vision_num_queries", 16),
+        "vision_pool_mode": cfg.get("vision_pool_mode", "fovea"),
+        "delta_flow_target": cfg.get("delta_flow_target", False),
+        "flow_horizons": cfg.get("flow_horizons", "1"),
+        "v_cut_cos_thresh": cfg.get("v_cut_cos_thresh", 0.50),
+        "v_flow_huber_beta": cfg.get("v_flow_huber_beta", 1.0),
+        "modality_decoupled_norm": cfg.get("modality_decoupled_norm", False),
+        "modality_lora_rank": cfg.get("modality_lora_rank", 0),
+        "cross_modal_infonce_weight": cfg.get("cross_modal_infonce_weight", 0.0),
+        "pair_swap_weight": cfg.get("pair_swap_weight", 0.0),
+        "audio_num_layers": cfg.get("audio_num_layers", 1),
+        "audio_ml_target_mode": cfg.get("audio_ml_target_mode", "l12"),
+        "audio_ml_sample_layers": cfg.get("audio_ml_sample_layers", 3),
+        "audio_ml_recon_weight": cfg.get("audio_ml_recon_weight", 0.0),
+        "audio_ml_residual_skip": cfg.get("audio_ml_residual_skip", False),
+    }
+
+
 def load_v12_model_from_checkpoint(
     init_ckpt: str,
     llm_name: str = DEFAULT_LLM,
@@ -182,17 +213,34 @@ def load_v12_model_from_checkpoint(
     grad_checkpoint: bool = False,
     device: Optional[torch.device] = None,
 ) -> Tuple[MimirV12Live, dict, dict]:
-    """Load MimirV12Live from --init-ckpt, auto-detecting resampler v1/v2 metadata."""
+    """Load MimirV12Live from --init-ckpt, auto-detecting v12/v13/v14 metadata."""
     ckpt = torch.load(init_ckpt, map_location="cpu", weights_only=False)
     state = ckpt.get("state", ckpt)
     resampler_version = resolve_resampler_version(ckpt)
+    mcfg = model_config_from_checkpoint(ckpt)
     model = MimirV12Live(
         hf_model_name=llm_name,
         grad_checkpoint=grad_checkpoint,
         load_frozen_encoders=load_frozen_encoders,
         vision_resampler=resampler_version,
+        audio_target_hz=mcfg["audio_target_hz"],
+        vision_num_queries=mcfg["vision_num_queries"],
+        vision_pool_mode=mcfg["vision_pool_mode"],
+        modality_decoupled_norm=mcfg["modality_decoupled_norm"],
+        modality_lora_rank=mcfg["modality_lora_rank"],
+        cross_modal_infonce_weight=mcfg["cross_modal_infonce_weight"],
+        pair_swap_weight=mcfg["pair_swap_weight"],
+        delta_flow_target=mcfg["delta_flow_target"],
+        flow_horizons=mcfg["flow_horizons"],
+        audio_num_layers=mcfg["audio_num_layers"],
+        audio_ml_target_mode=mcfg["audio_ml_target_mode"],
+        audio_ml_sample_layers=mcfg["audio_ml_sample_layers"],
+        audio_ml_recon_weight=mcfg["audio_ml_recon_weight"],
+        audio_ml_residual_skip=mcfg["audio_ml_residual_skip"],
     )
     info = load_checkpoint_state_safe(model, state, ckpt_resampler_version=resampler_version)
+    info["model_config"] = mcfg
+    info["n_sensory"] = int(model.N_SENSORY)
     if device is not None:
         model = model.to(device)
     return model, info, ckpt
@@ -307,8 +355,9 @@ def fit_sft_example(
             return None
 
 
-def compute_sft_loss(out: dict, aux_flow_weight: float = 0.1) -> Tuple[torch.Tensor, torch.Tensor]:
-    """LM loss + optional light flow regularization; aux flow skipped on text-only rows."""
+def compute_sft_loss(out: dict, aux_flow_weight: float = 0.1,
+                     aux_recon_weight: float = 0.0) -> Tuple[torch.Tensor, torch.Tensor]:
+    """LM loss + optional light flow/recon regularization; aux skipped on text-only rows."""
     l_lm = out["l_lm"]
     has_any_flow = False
     if "has_v" in out:
@@ -317,11 +366,18 @@ def compute_sft_loss(out: dict, aux_flow_weight: float = 0.1) -> Tuple[torch.Ten
     if not has_any_flow and "has_a" in out:
         ha = out["has_a"]
         has_any_flow = bool(ha.item()) if torch.is_tensor(ha) else bool(ha)
-    if aux_flow_weight > 0.0 and has_any_flow:
-        l_aux = 0.5 * (out["l_v"] + out["l_a"])
-        return l_lm + aux_flow_weight * l_aux, l_aux
     zero = l_lm.new_zeros(())
-    return l_lm, zero
+    loss = l_lm
+    l_aux = zero
+    if aux_flow_weight > 0.0 and has_any_flow:
+        l_flow = 0.5 * (out["l_v"] + out["l_a"])
+        loss = loss + aux_flow_weight * l_flow
+        l_aux = l_flow
+    if aux_recon_weight > 0.0 and has_any_flow and "l_a_recon" in out:
+        l_recon = out["l_a_recon"]
+        loss = loss + aux_recon_weight * l_recon
+        l_aux = l_aux + l_recon
+    return loss, l_aux
 
 
 # ---------------------------------------------------------------------------
@@ -1107,11 +1163,16 @@ class CachedSftSource:
     dataset:group hash as ListSftSource and exclude val groups from train.
     """
 
-    def __init__(self, name: str, cache_dir: Path, val_frac: float, max_val_clips: int = 128):
+    def __init__(self, name: str, cache_dir: Path, val_frac: float, max_val_clips: int = 128,
+                 expected_audio_num_layers: Optional[int] = None,
+                 expected_audio_tokens_per_tick: Optional[int] = None):
         self.name = name
         self.cache_dir = Path(cache_dir) / name
         self.val_frac = float(val_frac)
         self.max_val_clips = int(max_val_clips)
+        self._observed_audio_layers: set = set()
+        self._observed_audio_tokens_per_tick: set = set()
+        self._shard_audio_meta: Dict[str, dict] = {}
         self.shard_paths = sorted(str(p) for p in self.cache_dir.glob("shard_*.pt")) if self.cache_dir.is_dir() else []
         self.shard_counts: List[Tuple[str, int]] = []
         self.train_shards: List[Tuple[str, int]] = []
@@ -1132,6 +1193,34 @@ class CachedSftSource:
                 continue
             if not clips:
                 continue
+            meta_l = obj.get("audio_num_layers")
+            meta_tpt = obj.get("audio_tokens_per_tick")
+            self._shard_audio_meta[p] = {
+                "version": int(obj.get("version", 1) or 1),
+                "audio_num_layers": int(meta_l) if meta_l is not None else None,
+                "audio_target_hz": float(obj["audio_target_hz"]) if obj.get("audio_target_hz") is not None else None,
+                "audio_tokens_per_tick": int(meta_tpt) if meta_tpt is not None else None,
+            }
+            if meta_l is not None:
+                self._observed_audio_layers.add(int(meta_l))
+            if meta_tpt is not None:
+                self._observed_audio_tokens_per_tick.add(int(meta_tpt))
+            for clip in clips:
+                af = clip.get("a_feats") if isinstance(clip, dict) else None
+                if not (torch.is_tensor(af) and af.numel() > 0):
+                    continue
+                if af.ndim == 3:
+                    obs_l = int(af.shape[1])
+                elif af.ndim == 2:
+                    obs_l = 1
+                else:
+                    continue
+                self._observed_audio_layers.add(obs_l)
+                vp = clip.get("v_patches")
+                if torch.is_tensor(vp) and int(vp.shape[0]) > 0:
+                    n_ticks = int(vp.shape[0])
+                    if int(af.shape[0]) % n_ticks == 0:
+                        self._observed_audio_tokens_per_tick.add(int(af.shape[0]) // n_ticks)
             n_examples = 0
             n_train_here = 0
             refs: List[Tuple[int, int]] = []
@@ -1167,6 +1256,33 @@ class CachedSftSource:
             self._shard_train_counts.append(n_train_here)
             self.shard_counts.append((p, n_examples))
             self.train_shards.append((p, n_examples))
+        if expected_audio_num_layers is not None or expected_audio_tokens_per_tick is not None:
+            self.validate_audio_contract(
+                int(expected_audio_num_layers if expected_audio_num_layers is not None else 1),
+                int(expected_audio_tokens_per_tick if expected_audio_tokens_per_tick is not None else 24),
+            )
+
+    def validate_audio_contract(self, expected_audio_num_layers: int,
+                                expected_audio_tokens_per_tick: int) -> None:
+        """Fail loudly if cache audio layer/rate metadata/tensors mismatch the model."""
+        exp_l = int(expected_audio_num_layers)
+        exp_tpt = int(expected_audio_tokens_per_tick)
+        obs_l = sorted(self._observed_audio_layers)
+        obs_tpt = sorted(self._observed_audio_tokens_per_tick)
+        if obs_l and any(x != exp_l for x in obs_l):
+            raise ValueError(
+                f"SFT cache '{self.name}' under {self.cache_dir} has audio_num_layers={obs_l} "
+                f"but loaded checkpoint expects audio_num_layers={exp_l}. Rebuild the cache with "
+                f"scripts/precache_v12_sft.py --audio-num-layers {exp_l} "
+                f"(and matching --audio-target-hz)."
+            )
+        if obs_tpt and any(x != exp_tpt for x in obs_tpt):
+            raise ValueError(
+                f"SFT cache '{self.name}' under {self.cache_dir} has audio_tokens_per_tick={obs_tpt} "
+                f"but loaded checkpoint expects audio_tokens_per_tick={exp_tpt}. Rebuild the cache with "
+                f"scripts/precache_v12_sft.py --audio-target-hz {exp_tpt * 2.0} "
+                f"and matching --audio-num-layers {exp_l}."
+            )
 
     def _qa_key(self, qa: dict) -> str:
         return str(qa.get("group") or qa.get("clip_id") or "")
@@ -1274,13 +1390,37 @@ class CachedSftSource:
         return None
 
 
-def _select_cached_features(vp, af, S: int):
+def _select_cached_features(vp, af, S: int, audio_num_layers: Optional[int] = None,
+                            audio_tokens_per_tick: Optional[int] = None):
+    """Select S ticks from cached features; supports legacy 2D and v14 3D audio."""
     if S <= 0:
         return None, None
     if vp is None and af is None:
         return None, None
+    tpt = 24
+    if af is not None:
+        if not torch.is_tensor(af):
+            raise ValueError(f"a_feats must be a tensor, got {type(af).__name__}")
+        if af.ndim == 3:
+            obs_l = int(af.shape[1])
+            tpt = int(audio_tokens_per_tick if audio_tokens_per_tick is not None else 6)
+            if audio_num_layers is not None and obs_l != int(audio_num_layers):
+                raise ValueError(
+                    f"Cached a_feats has audio_num_layers={obs_l} but expected {int(audio_num_layers)}"
+                )
+        elif af.ndim == 2:
+            obs_l = 1
+            tpt = int(audio_tokens_per_tick if audio_tokens_per_tick is not None else 24)
+            if audio_num_layers is not None and int(audio_num_layers) != 1:
+                raise ValueError(
+                    f"Cached a_feats is legacy 2D (audio_num_layers=1) but expected {int(audio_num_layers)}"
+                )
+        else:
+            raise ValueError(f"Unsupported cached a_feats shape {tuple(af.shape)}; expected [F,768] or [F,L,768]")
+        if tpt < 1:
+            raise ValueError(f"audio_tokens_per_tick must be >= 1, got {tpt}")
     t_vp = int(vp.shape[0]) if vp is not None else 0
-    t_af = int(af.shape[0]) // 24 if af is not None else 0
+    t_af = int(af.shape[0]) // tpt if af is not None else 0
     T = max(t_vp, t_af)
     if T <= 0:
         return None, None
@@ -1298,7 +1438,7 @@ def _select_cached_features(vp, af, S: int):
         parts = []
         for i in idxs:
             i = min(i, max(0, t_af - 1))
-            parts.append(af[i * 24 : (i + 1) * 24])
+            parts.append(af[i * tpt : (i + 1) * tpt])
         af_s = torch.cat(parts, dim=0).contiguous() if parts else None
     else:
         af_s = None
@@ -1319,6 +1459,9 @@ class SftMixedDataset(Dataset):
         length: int = 1000000,
         rank: int = 0,
         cache_mode: bool = False,
+        n_sensory: Optional[int] = None,
+        audio_num_layers: int = 1,
+        audio_tokens_per_tick: int = 24,
     ):
         self.sources = {k: v for k, v in sources.items() if weights.get(k, 0.0) > 0.0}
         self.weights = {k: float(weights[k]) for k in self.sources}
@@ -1330,6 +1473,9 @@ class SftMixedDataset(Dataset):
         self.length = int(length)
         self.rank = int(rank)
         self.cache_mode = bool(cache_mode)
+        self.n_sensory = int(n_sensory if n_sensory is not None else MimirV12Live.N_SENSORY)
+        self.audio_num_layers = int(audio_num_layers)
+        self.audio_tokens_per_tick = int(audio_tokens_per_tick)
         if not self.sources:
             raise ValueError("SftMixedDataset has no available sources")
         self.names = list(self.sources.keys())
@@ -1441,7 +1587,7 @@ class SftMixedDataset(Dataset):
             pids, aids, self.tok.eos_token_id,
             max_seq_len=self.max_seq_len,
             desired_sensory_ticks=desired,
-            n_sensory=MimirV12Live.N_SENSORY,
+            n_sensory=self.n_sensory,
             max_w_per_tick=self.max_w_per_tick,
         )
         if fitted is None:
@@ -1450,7 +1596,11 @@ class SftMixedDataset(Dataset):
         if self.cache_mode and not text_only:
             vp = sp.get("v_patches")
             af = sp.get("a_feats")
-            vp_s, af_s = _select_cached_features(vp, af, S)
+            vp_s, af_s = _select_cached_features(
+                vp, af, S,
+                audio_num_layers=self.audio_num_layers,
+                audio_tokens_per_tick=self.audio_tokens_per_tick,
+            )
             frames = None
             wav = None
             drop_v = vp_s is None
@@ -1487,6 +1637,8 @@ class SftMixedDataset(Dataset):
             "drop_v": bool(drop_v),
             "drop_a": bool(drop_a),
             "text_only": bool(total_ticks > 0 and S == 0),
+            "audio_num_layers": self.audio_num_layers,
+            "audio_tokens_per_tick": self.audio_tokens_per_tick,
             "n_answer_tokens": len(a_used),
             "n_prompt_tokens": len(p_used),
         }
@@ -1533,20 +1685,73 @@ def collate_sft_live(batch: List[dict]) -> dict:
 
 
 def collate_sft_cache(batch: List[dict]) -> dict:
+    """Collate cached SFT examples for both legacy 2D and v14 3D audio features."""
     out = _collate_common(batch)
     B = out["B"]
     max_sens = out["max_sens"]
-    max_wav = max_sens * 24
-    a_feats = torch.zeros(B, max_wav, 768, dtype=torch.float16)
-    v_patches_list: List[Optional[torch.Tensor]] = []
-    for i, b in enumerate(batch):
+    layers_seen: List[int] = []
+    tpts_seen: List[int] = []
+    for b in batch:
         af = b.get("a_feats")
-        if af is not None and torch.is_tensor(af) and af.numel() > 0 and max_wav > 0:
-            n = min(int(af.shape[0]), max_wav)
-            a_feats[i, :n] = af[:n].to(torch.float16)
+        if af is not None and torch.is_tensor(af) and af.numel() > 0:
+            if af.ndim == 3:
+                layers_seen.append(int(af.shape[1]))
+                tpt = b.get("audio_tokens_per_tick")
+                if tpt is None:
+                    s_ticks = int(b.get("sensory_ticks", 0))
+                    tpt = int(af.shape[0]) // s_ticks if s_ticks > 0 and int(af.shape[0]) % s_ticks == 0 else 6
+                tpts_seen.append(int(tpt))
+            elif af.ndim == 2:
+                layers_seen.append(1)
+                tpts_seen.append(24)
+            else:
+                raise ValueError(f"Unsupported a_feats shape in batch: {tuple(af.shape)}")
+        else:
+            if b.get("audio_num_layers") is not None:
+                layers_seen.append(int(b["audio_num_layers"]))
+            if b.get("audio_tokens_per_tick") is not None:
+                tpts_seen.append(int(b["audio_tokens_per_tick"]))
+    if layers_seen and len(set(layers_seen)) != 1:
+        raise ValueError(f"Mixed audio_num_layers in SFT batch: {sorted(set(layers_seen))}")
+    L = int(layers_seen[0]) if layers_seen else 1
+    if L > 1:
+        if tpts_seen and len(set(tpts_seen)) != 1:
+            raise ValueError(f"Mixed audio_tokens_per_tick in SFT batch: {sorted(set(tpts_seen))}")
+        tpt = int(tpts_seen[0]) if tpts_seen else 6
+        max_wav = max_sens * tpt
+        a_ml13 = torch.zeros(B, max_wav, L, 768, dtype=torch.float16)
+        for i, b in enumerate(batch):
+            af = b.get("a_feats")
+            if af is not None and torch.is_tensor(af) and af.numel() > 0 and max_wav > 0:
+                if af.ndim != 3 or int(af.shape[1]) != L:
+                    raise ValueError(
+                        f"Expected multi-layer cached a_feats [F,{L},768] for v14 batch, got {tuple(af.shape)}"
+                    )
+                n = min(int(af.shape[0]), max_wav)
+                a_ml13[i, :n] = af[:n].to(torch.float16)
+        out["a_feats"] = None
+        out["a_ml13"] = a_ml13
+    else:
+        tpt = 24
+        max_wav = max_sens * tpt
+        a_feats = torch.zeros(B, max_wav, 768, dtype=torch.float16)
+        for i, b in enumerate(batch):
+            af = b.get("a_feats")
+            if af is not None and torch.is_tensor(af) and af.numel() > 0 and max_wav > 0:
+                if af.ndim != 2:
+                    raise ValueError(
+                        f"Expected legacy cached a_feats [F,768], got {tuple(af.shape)}"
+                    )
+                n = min(int(af.shape[0]), max_wav)
+                a_feats[i, :n] = af[:n].to(torch.float16)
+        out["a_feats"] = a_feats
+        out["a_ml13"] = None
+    out["audio_num_layers"] = L
+    out["audio_tokens_per_tick"] = tpt
+    v_patches_list: List[Optional[torch.Tensor]] = []
+    for b in batch:
         vp = b.get("v_patches")
         v_patches_list.append(vp.to(torch.float16) if (vp is not None and torch.is_tensor(vp) and vp.numel() > 0) else None)
-    out["a_feats"] = a_feats
     out["v_patches_list"] = v_patches_list
     return out
 
@@ -1582,10 +1787,15 @@ def eval_sft_loss(
         da = b["drop_a_mask"].to(device)
         with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=(device.type == "cuda")):
             if cache_mode:
+                audio_kw = (
+                    {"a_ml13": b["a_ml13"].to(device)}
+                    if b.get("a_ml13") is not None
+                    else {"a_feats": b["a_feats"].to(device) if b.get("a_feats") is not None else None}
+                )
                 out = model.forward_batch(
                     None, None, b["ticks_per_clip"], b["tick_text_ids"], eot_id,
                     drop_v_mask=dv, drop_a_mask=da, max_seq_len=max_seq_len,
-                    v_patches_list=b["v_patches_list"], a_feats=b["a_feats"].to(device),
+                    v_patches_list=b["v_patches_list"], **audio_kw,
                     sensory_ticks=b["sensory_ticks"],
                     tick_text_label_ids=b["tick_text_label_ids"],
                 )
@@ -1664,6 +1874,8 @@ def parse_args(argv=None):
     ap.add_argument("--lr", type=float, default=5e-5)
     ap.add_argument("--warmup-steps", type=int, default=100)
     ap.add_argument("--aux-flow-weight", type=float, default=0.1)
+    ap.add_argument("--aux-recon-weight", type=float, default=0.0,
+                    help="Optional multi-layer audio reconstruction aux loss weight (e.g. 0.10 for v14)")
     ap.add_argument("--eval-every", type=int, default=500)
     ap.add_argument("--val-frac", type=float, default=0.02)
     ap.add_argument("--val-max-examples", type=int, default=128)
@@ -1761,6 +1973,50 @@ def build_sources(args, mix, tokenizer, rank: int, cache_mode: bool, cache_dir: 
     return sources, available_weights
 
 
+def make_sft_checkpoint(model: MimirV12Live, args, step: int, val: dict,
+                         init_mcfg: Optional[dict] = None) -> dict:
+    """Build a reloadable SFT checkpoint with full v12/v13/v14 architecture metadata."""
+    mcfg = {
+        "llm": str(getattr(model, "hf_model_name", getattr(args, "llm", DEFAULT_LLM))),
+        "vision_resampler": str(getattr(model, "vision_resampler_version", "v1")),
+        "audio_target_hz": float(getattr(model, "audio_target_hz", 0.0)),
+        "vision_num_queries": int(model.N_V),
+        "vision_pool_mode": str(model.vision_pool_mode),
+        "delta_flow_target": bool(model.delta_flow_target),
+        "flow_horizons": str(model.flow_horizons),
+        "v_cut_cos_thresh": float((init_mcfg or {}).get("v_cut_cos_thresh", 0.50)),
+        "v_flow_huber_beta": float((init_mcfg or {}).get("v_flow_huber_beta", 1.0)),
+        "modality_decoupled_norm": bool(model.modality_decoupled_norm),
+        "modality_lora_rank": int(model.modality_lora_rank),
+        "cross_modal_infonce_weight": float(model.cross_modal_infonce_weight),
+        "pair_swap_weight": float(model.pair_swap_weight),
+        "audio_num_layers": int(model.audio_num_layers),
+        "audio_ml_target_mode": str(model.audio_ml_target_mode),
+        "audio_ml_sample_layers": int(model.audio_ml_sample_layers),
+        "audio_ml_recon_weight": float(model.audio_ml_recon_weight),
+        "audio_ml_residual_skip": bool(model.audio_ml_residual_skip),
+        "n_sensory": int(model.N_SENSORY),
+    }
+    args_meta = dict(vars(args))
+    args_meta.update(mcfg)
+    args_meta["llm"] = mcfg["llm"]
+    trainable_state = {
+        k: v.detach().cpu()
+        for k, v in model.state_dict().items()
+        if not k.startswith(("dino.", "wavlm."))
+    }
+    ckpt_obj = {
+        "step": int(step),
+        "args": args_meta,
+        "config": mcfg,
+        "val": val,
+        "resampler_version": mcfg["vision_resampler"],
+        "state": trainable_state,
+    }
+    ckpt_obj.update(mcfg)
+    return ckpt_obj
+
+
 def main():
     args = parse_args()
     if args.prepare_data:
@@ -1790,16 +2046,44 @@ def main():
     present = {k: (v if k in sources else 0.0) for k, v in avail_w.items()}
     log_main(rank, f"[SFT] active mix weights={present} (renormalized over available; world={world_size})")
 
+    log_main(rank, f"[SFT] loading init ckpt: {args.init_ckpt} (cache_mode={cache_mode})")
+    model, load_info, init_ckpt = load_v12_model_from_checkpoint(
+        args.init_ckpt,
+        llm_name=args.llm,
+        load_frozen_encoders=not cache_mode,
+        grad_checkpoint=args.grad_checkpoint,
+        device=device,
+    )
+    init_mcfg = load_info.get("model_config", {})
+    resampler_version = model.vision_resampler_version
+    n_sensory = int(model.N_SENSORY)
+    audio_num_layers = int(model.audio_num_layers)
+    # Legacy v12 1-layer caches store h48 frames (24/tick); v14 3D caches store target-Hz frames.
+    audio_tokens_per_tick = int(model.N_A) if audio_num_layers > 1 else 24
+    if cache_mode:
+        for _name, _src in sources.items():
+            if isinstance(_src, CachedSftSource):
+                _src.validate_audio_contract(audio_num_layers, audio_tokens_per_tick)
+    log_main(
+        rank,
+        f"[SFT] v14 feature contract: n_sensory={n_sensory} (V={model.N_V}+A={model.N_A}) "
+        f"audio_num_layers={audio_num_layers} audio_tokens_per_tick={audio_tokens_per_tick}",
+    )
+
     train_ds = SftMixedDataset(
         sources, present, tok, split="train", num_ticks=args.num_ticks,
         max_seq_len=args.max_seq_len, max_w_per_tick=16,
         length=args.steps * args.micro_bs * args.grad_accum + 1024,
         rank=rank, cache_mode=cache_mode,
+        n_sensory=n_sensory, audio_num_layers=audio_num_layers,
+        audio_tokens_per_tick=audio_tokens_per_tick,
     )
     val_ds = SftMixedDataset(
         sources, present, tok, split="val", num_ticks=args.num_ticks,
         max_seq_len=args.max_seq_len, max_w_per_tick=16,
         length=max(1, args.val_max_examples), rank=rank, cache_mode=cache_mode,
+        n_sensory=n_sensory, audio_num_layers=audio_num_layers,
+        audio_tokens_per_tick=audio_tokens_per_tick,
     )
     # Cap validation examples deterministically if available > cap.
     val_flat = val_ds._build_val_flat()
@@ -1821,15 +2105,6 @@ def main():
         num_workers=0, pin_memory=True, collate_fn=collate_fn,
     )
 
-    log_main(rank, f"[SFT] loading init ckpt: {args.init_ckpt} (cache_mode={cache_mode})")
-    model, load_info, init_ckpt = load_v12_model_from_checkpoint(
-        args.init_ckpt,
-        llm_name=args.llm,
-        load_frozen_encoders=not cache_mode,
-        grad_checkpoint=args.grad_checkpoint,
-        device=device,
-    )
-    resampler_version = model.vision_resampler_version
     if args.v_query_div_weight is None:
         v_div_w = 0.02 if resampler_version == "v2" else 0.0
     else:
@@ -1915,10 +2190,15 @@ def main():
             da = b["drop_a_mask"].to(device)
             with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=(device.type == "cuda")):
                 if cache_mode:
+                    audio_kw = (
+                        {"a_ml13": b["a_ml13"].to(device, non_blocking=True)}
+                        if b.get("a_ml13") is not None
+                        else {"a_feats": b["a_feats"].to(device, non_blocking=True) if b.get("a_feats") is not None else None}
+                    )
                     out = model.forward_batch(
                         None, None, b["ticks_per_clip"], b["tick_text_ids"], eot_id,
                         drop_v_mask=dv, drop_a_mask=da, max_seq_len=args.max_seq_len,
-                        v_patches_list=b["v_patches_list"], a_feats=b["a_feats"].to(device, non_blocking=True),
+                        v_patches_list=b["v_patches_list"], **audio_kw,
                         v_query_div_weight=v_div_w,
                         sensory_ticks=b["sensory_ticks"],
                         tick_text_label_ids=b["tick_text_label_ids"],
@@ -1932,7 +2212,10 @@ def main():
                         sensory_ticks=b["sensory_ticks"],
                         tick_text_label_ids=b["tick_text_label_ids"],
                     )
-                loss, l_aux = compute_sft_loss(out, args.aux_flow_weight)
+                loss, l_aux = compute_sft_loss(
+                    out, args.aux_flow_weight,
+                    aux_recon_weight=getattr(args, "aux_recon_weight", 0.0),
+                )
                 if v_div_w > 0.0 and "l_v_div" in out:
                     loss = loss + v_div_w * out["l_v_div"]
                 if not torch.isfinite(loss):
@@ -2008,18 +2291,7 @@ def main():
                         "val/v_flow": ev["v_flow"],
                         "val/a_flow": ev["a_flow"],
                     }, step=step)
-                trainable_state = {
-                    k: v.detach().cpu()
-                    for k, v in model.state_dict().items()
-                    if not k.startswith(("dino.", "wavlm."))
-                }
-                ckpt_obj = {
-                    "step": step,
-                    "args": vars(args),
-                    "val": ev,
-                    "resampler_version": resampler_version,
-                    "state": trainable_state,
-                }
+                ckpt_obj = make_sft_checkpoint(model, args, step, ev, init_mcfg=init_mcfg)
                 out_dir.mkdir(parents=True, exist_ok=True)
                 torch.save(ckpt_obj, out_dir / f"step_{step:05d}.pt")
                 if ev["lm_loss"] < best_val:
@@ -2029,6 +2301,19 @@ def main():
             if world_size > 1:
                 dist.barrier()
 
+    if is_main:
+        final_val = None
+        try:
+            final_val = eval_sft_loss(
+                model, val_loader, eot_id, device, args.max_seq_len,
+                cache_mode=cache_mode, max_batches=args.val_max_batches,
+            )
+        except Exception as e:
+            print(f"[v12-sft] WARN final eval skipped ({e}); saving final.pt with last val", flush=True)
+        final_ckpt = make_sft_checkpoint(model, args, args.steps, final_val, init_mcfg=init_mcfg)
+        out_dir.mkdir(parents=True, exist_ok=True)
+        torch.save(final_ckpt, out_dir / "final.pt")
+        print(f"[v12-sft] saved final.pt (step={args.steps})", flush=True)
     if is_main and wb is not None:
         wb.finish()
     if world_size > 1:

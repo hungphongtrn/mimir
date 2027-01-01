@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Pre-cache frozen DINOv2 L12 + WavLM L12 features for Mimir v12 Stage 1.5 SFT.
+"""Pre-cache frozen DINOv2 L12 + WavLM features for Mimir v12/v14 Stage 1.5 SFT.
 
 Stage 1.5 SFT normally decodes live MP4/WAV media and runs frozen DINOv2 + WavLM
 for every QA pair. OmniVideo-100K has ~100k QA rows over only ~5.2k unique mp4s,
@@ -9,8 +9,12 @@ and feature contract as train_v12_sft_stage15.py:
 
   - frames: decode_video_frames_adaptive(spec_media, num_ticks=20)
             -> DINOv2-base L12 patches [T, 256, 768] fp16
-  - audio:  decode_audio_adaptive(spec_media, num_ticks=20)
-            -> WavLM-base-plus L12 h48 [T*24, 768] fp16
+  - audio legacy (default --audio-num-layers 1 --audio-target-hz 24.0):
+            -> WavLM-base-plus L12 h48 [T*24, 768] fp16 (CACHE_VERSION=1)
+  - audio Mimir v14 (--audio-num-layers 13 --audio-target-hz 12.0):
+            -> WavLM-base-plus all 13 hidden states L0..L12, exact parity with
+               MimirV12Live.extract_live_audio_ml13 & produce_v14_ml13_a4000.py
+            -> Float16[T*6, 13, 768] (12 Hz = 6 audio tokens/tick, CACHE_VERSION=2)
 
 Output layout (<out-dir>/<dataset>/shard_*.pt):
 
@@ -22,22 +26,40 @@ Output layout (<out-dir>/<dataset>/shard_*.pt):
     ]
   }
 
+When --audio-num-layers > 1 or --audio-target-hz != 24.0, shard payloads and
+index*.json additionally store "version": 2, "audio_num_layers",
+"audio_target_hz" and "audio_tokens_per_tick". Legacy 1-layer 24 Hz caches stay
+byte/schema-compatible with CACHE_VERSION = 1.
+
 QA rows sharing one media clip are stored as a list of qas on that single clip
 entry, so features are never duplicated on disk. Per-dataset index files hold
 completed media_keys for O(1) resume. --shard-index / --num-shards deterministically
 partition unique media keys by hash so multiple GPUs (e.g. 4x3090 + A4000 on
 hanoi) can pre-cache in parallel without collisions.
 
-Example (hanoi, GPU 3 / A4000):
-  CUDA_VISIBLE_DEVICES=3 /data/extrahome/miniconda3/envs/JP310/bin/python3 \
+Example (hanoi, GPU 3 / A4000, Mimir v14 all-13-layer @ 12 Hz):
+  OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 \
+  CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=3 \
+  /data/extrahome/miniconda3/envs/JP310/bin/python3 \
       scripts/precache_v12_sft.py --device cuda:0 --datasets omnivideo,meld,ssb_human \
-      --decode-workers 4 --batch-size 16 --out-dir data/v12_sft_cache
+      --audio-num-layers 13 --audio-target-hz 12.0 --clips-per-shard 32 \
+      --decode-workers 4 --batch-size 16 --out-dir data/v14_sft_ml13_cache
+
+Legacy v12 (L12 @ 24 Hz, exact default behavior):
+  OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 CUDA_DEVICE_ORDER=PCI_BUS_ID \
+  CUDA_VISIBLE_DEVICES=3 ... scripts/precache_v12_sft.py \
+      --device cuda:0 --datasets omnivideo,meld,ssb_human --out-dir data/v12_sft_cache
 
 Optional 4-GPU parallel pre-cache on 4x3090 (shard k of 4 on GPU k):
   for k in 0 1 2 3; do
-    CUDA_VISIBLE_DEVICES=$k ... scripts/precache_v12_sft.py \
+    CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=$k ... scripts/precache_v12_sft.py \
       --device cuda:0 --shard-index $k --num-shards 4 &
   done; wait
+
+Notes:
+  - Set OMP_NUM_THREADS=1 and MKL_NUM_THREADS=1 when running multiple decode
+    workers or parallel shard processes to avoid CPU thread oversubscription.
+  - Set CUDA_DEVICE_ORDER=PCI_BUS_ID so CUDA_VISIBLE_DEVICES indices match nvidia-smi.
 """
 
 from __future__ import annotations
@@ -54,6 +76,9 @@ from contextlib import nullcontext
 from pathlib import Path
 from typing import Dict, Iterable, Iterator, List, Optional, Tuple
 
+os.environ.setdefault("OMP_NUM_THREADS", "1")
+os.environ.setdefault("MKL_NUM_THREADS", "1")
+
 import numpy as np
 import torch
 import torch.nn.functional as F
@@ -63,6 +88,25 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import train_v12_sft_stage15 as sft  # noqa: E402
 
 CACHE_VERSION = 1
+CACHE_VERSION_ML = 2
+
+
+def audio_tokens_per_tick_for(audio_target_hz: float) -> int:
+    return max(1, int(round(float(audio_target_hz) * 0.5)))
+
+
+def build_audio_cache_meta(audio_num_layers: int = 1, audio_target_hz: float = 24.0) -> dict:
+    """Return cache-contract metadata; legacy 1-layer 24 Hz keeps version 1 schema."""
+    L = int(audio_num_layers or 1)
+    hz = float(audio_target_hz if audio_target_hz is not None else 24.0)
+    if L > 1 or abs(hz - 24.0) > 1e-6:
+        return {
+            "version": CACHE_VERSION_ML,
+            "audio_num_layers": L,
+            "audio_target_hz": hz,
+            "audio_tokens_per_tick": audio_tokens_per_tick_for(hz),
+        }
+    return {"version": CACHE_VERSION}
 DEFAULT_DINO = "facebook/dinov2-with-registers-base"
 DEFAULT_WAVLM = "microsoft/wavlm-base-plus"
 
@@ -81,7 +125,13 @@ def parse_args(argv: Optional[List[str]] = None):
     ap.add_argument("--batch-size", type=int, default=16, help="Unique clips per GPU encode batch")
     ap.add_argument("--frame-batch", type=int, default=128, help="Frames per frozen DINOv2 forward")
     ap.add_argument("--audio-batch", type=int, default=16, help="Clips per frozen WavLM forward")
-    ap.add_argument("--clips-per-shard", type=int, default=64)
+    ap.add_argument("--mosei-dir", default=None)
+    ap.add_argument("--clips-per-shard", type=int, default=64,
+                    help="Clips per shard (default 64 for legacy; 32 recommended for v14 13-layer NFS reads)")
+    ap.add_argument("--audio-num-layers", type=int, default=1,
+                    help="WavLM layers to cache: 1 = legacy L12 (default), 13 = Mimir v14 L0..L12")
+    ap.add_argument("--audio-target-hz", type=float, default=24.0,
+                    help="Cached multi-layer audio rate (default 24.0 legacy; pass 12.0 for Mimir v14 -> 6/tick)")
     ap.add_argument("--shard-index", type=int, default=0)
     ap.add_argument("--num-shards", type=int, default=1)
     ap.add_argument("--max-clips", type=int, default=0, help="Debug/testing cap per dataset (0=unlimited)")
@@ -94,6 +144,10 @@ def parse_args(argv: Optional[List[str]] = None):
         ap.error("require 0 <= --shard-index < --num-shards and --num-shards >= 1")
     if args.batch_size < 1 or args.num_ticks < 1:
         ap.error("--batch-size and --num-ticks must be >= 1")
+    if args.audio_num_layers < 1:
+        ap.error("--audio-num-layers must be >= 1")
+    if not (0.0 < args.audio_target_hz <= 24.0):
+        ap.error("--audio-target-hz must be in (0, 24]")
     return args
 
 
@@ -205,12 +259,18 @@ class SftCacheShardWriter:
     """Atomic sharded writer with resume-by-media_key support."""
 
     def __init__(self, out_dir: Path, dataset: str, clips_per_shard: int = 64,
-                 shard_index: int = 0, num_shards: int = 1):
+                 shard_index: int = 0, num_shards: int = 1,
+                 audio_num_layers: int = 1, audio_target_hz: float = 24.0,
+                 cache_meta: Optional[dict] = None):
         self.out_dir = Path(out_dir)
         self.dataset = str(dataset)
         self.dir = self.out_dir / self.dataset
         self.dir.mkdir(parents=True, exist_ok=True)
         self.clips_per_shard = max(1, int(clips_per_shard))
+        self.cache_meta = dict(cache_meta) if cache_meta is not None else build_audio_cache_meta(
+            audio_num_layers, audio_target_hz
+        )
+        self.version = int(self.cache_meta.get("version", CACHE_VERSION))
         self.shard_index = int(shard_index)
         self.num_shards = int(num_shards)
         if self.num_shards <= 1:
@@ -319,7 +379,8 @@ class SftCacheShardWriter:
     def _persist_index(self):
         own_shards = [e for e in self.shards if str(e.get("file", "")).startswith(self.prefix)]
         obj = {
-            "version": CACHE_VERSION,
+            **self.cache_meta,
+            "version": self.version,
             "dataset": self.dataset,
             "shard_index": self.shard_index,
             "num_shards": self.num_shards,
@@ -354,7 +415,8 @@ class SftCacheShardWriter:
         clips = list(self.pending)
         now = time.time()
         payload = {
-            "version": CACHE_VERSION,
+            **self.cache_meta,
+            "version": self.version,
             "dataset": self.dataset,
             "shard_id": seq,
             "shard_index": self.shard_index,
@@ -403,11 +465,14 @@ class SftCacheShardWriter:
 class FeatureEncoder:
     def __init__(self, device: torch.device, dino_name: str = DEFAULT_DINO,
                  wavlm_name: str = DEFAULT_WAVLM,
-                 dino_model=None, wavlm_model=None):
+                 dino_model=None, wavlm_model=None,
+                 audio_num_layers: int = 1, audio_target_hz: float = 24.0):
         from transformers import AutoModel, WavLMModel
 
         self.device = torch.device(device)
         self.dtype = torch.bfloat16 if self.device.type == "cuda" else torch.float32
+        self.audio_num_layers = max(1, int(audio_num_layers or 1))
+        self.audio_target_hz = float(audio_target_hz if audio_target_hz is not None else 24.0)
         if dino_model is None:
             dino_model = AutoModel.from_pretrained(dino_name, dtype=self.dtype)
         if wavlm_model is None:
@@ -458,9 +523,40 @@ class FeatureEncoder:
                 off += n_f
         return results
 
+    @staticmethod
+    def _pool_h48_time_like_model(h48: torch.Tensor, factor: float, target_len: int) -> torch.Tensor:
+        """Match MimirV12Live._pool_h48_time exactly (avg_pool exact or area)."""
+        x = h48.transpose(1, 2).float()
+        r = float(factor)
+        if r >= 1.0 and abs(r - round(r)) < 1e-6:
+            k = int(round(r))
+            if x.shape[-1] >= target_len * k:
+                x = x[..., : target_len * k]
+                x = F.avg_pool1d(x, kernel_size=k, stride=k)
+                if x.shape[-1] == target_len:
+                    return x.transpose(1, 2)
+        x = F.interpolate(x, size=target_len, mode="area")
+        return x.transpose(1, 2)
+
     @torch.inference_mode()
     def encode_audio(self, wavs: List[Optional[torch.Tensor]], ticks_list: List[int],
-                     audio_batch: int = 16) -> List[Optional[torch.Tensor]]:
+                     audio_batch: int = 16,
+                     audio_num_layers: Optional[int] = None,
+                     audio_target_hz: Optional[float] = None) -> List[Optional[torch.Tensor]]:
+        """Encode wavs with frozen WavLM.
+
+        Legacy path (audio_num_layers == 1): last_hidden_state -> h48 [T*24, 768]
+        (CACHE_VERSION=1 contract, exact legacy behavior).
+
+        Multi-layer path (audio_num_layers > 1): output_hidden_states=True -> stack
+        all L hidden states L0..L_{L-1} -> linear time-interpolate to T*24 (48 Hz)
+        -> pool to audio_target_hz frames/tick -> Float16[T*tokens_per_tick, L, 768].
+        Matches MimirV12Live.extract_live_audio_ml13 and
+        produce_v14_ml13_a4000.FeatureEncoder.encode_audio_ml13.
+        """
+        L = int(audio_num_layers if audio_num_layers is not None else self.audio_num_layers)
+        hz = float(audio_target_hz if audio_target_hz is not None else self.audio_target_hz)
+        L = max(1, L)
         results: List[Optional[torch.Tensor]] = [None] * len(wavs)
         groups: Dict[int, List[int]] = {}
         for i, (w, T) in enumerate(zip(wavs, ticks_list)):
@@ -481,17 +577,40 @@ class FeatureEncoder:
                     if m > 0:
                         wav_t[k, :m] = torch.from_numpy(arr[:m].copy())
                 wav_t = wav_t.to(self.device, non_blocking=True)
-                with self._amp():
-                    h50 = self.a_mod(wav_t.to(self.dtype)).last_hidden_state
-                h48 = F.interpolate(
-                    h50.float().transpose(1, 2),
-                    size=int(T) * 24,
-                    mode="linear",
-                    align_corners=False,
-                ).transpose(1, 2)
-                h48 = self._to_cache_fp16(h48).cpu()
-                for k, ci in enumerate(sub):
-                    results[ci] = h48[k].contiguous()
+                if L > 1:
+                    with self._amp():
+                        out = self.a_mod(wav_t.to(self.dtype), output_hidden_states=True)
+                    hs = out.hidden_states
+                    if hs is None or len(hs) != L:
+                        raise RuntimeError(
+                            f"Expected {L} WavLM hidden states, got {0 if hs is None else len(hs)}"
+                        )
+                    st = torch.stack([h.float() for h in hs], dim=-2)  # [B,T50,L,768]
+                    B, T50, L2, D = st.shape
+                    h48 = F.interpolate(
+                        st.reshape(B, T50, L2 * D).transpose(1, 2),
+                        size=int(T) * 24,
+                        mode="linear",
+                        align_corners=False,
+                    ).transpose(1, 2)  # [B,T*24,L*768]
+                    tpt = audio_tokens_per_tick_for(hz)
+                    pooled = self._pool_h48_time_like_model(h48, 24.0 / float(tpt), int(T) * tpt)
+                    pooled = pooled.reshape(B, int(T) * tpt, L2, D)
+                    pooled = self._to_cache_fp16(pooled).cpu()
+                    for k, ci in enumerate(sub):
+                        results[ci] = pooled[k].contiguous()
+                else:
+                    with self._amp():
+                        h50 = self.a_mod(wav_t.to(self.dtype)).last_hidden_state
+                    h48 = F.interpolate(
+                        h50.float().transpose(1, 2),
+                        size=int(T) * 24,
+                        mode="linear",
+                        align_corners=False,
+                    ).transpose(1, 2)
+                    h48 = self._to_cache_fp16(h48).cpu()
+                    for k, ci in enumerate(sub):
+                        results[ci] = h48[k].contiguous()
         return results
 
 
@@ -503,6 +622,9 @@ def _dataset_dir(args, key: str) -> Path:
         return Path(args.omnivideo_dir) if args.omnivideo_dir else Path(args.data_root) / "omnivideo"
     if key == "meld":
         return Path(args.meld_dir) if args.meld_dir else Path(args.data_root) / "meld"
+    if key == "mosei":
+        mosei_dir = getattr(args, "mosei_dir", None)
+        return Path(mosei_dir) if mosei_dir else Path(args.data_root) / "mosei"
     return Path(args.data_root) / key
 
 
@@ -514,6 +636,11 @@ def iter_dataset_entries(dataset: str, args) -> Iterator[dict]:
         yield from group_specs_by_media(specs).values()
     elif dataset == "meld":
         specs = sft.build_meld_specs(_dataset_dir(args, "meld"), auto_download=args.auto_download)
+        if not specs:
+            return
+        yield from group_specs_by_media(specs).values()
+    elif dataset == "mosei":
+        specs = sft.build_mosei_specs(_dataset_dir(args, "mosei"), auto_download=args.auto_download)
         if not specs:
             return
         yield from group_specs_by_media(specs).values()
@@ -538,7 +665,7 @@ def iter_dataset_entries(dataset: str, args) -> Iterator[dict]:
             e["dataset"] = "ssb_human"
             yield e
     else:
-        raise ValueError(f"unsupported dataset {dataset!r} (expected omnivideo,meld,ssb_human)")
+        raise ValueError(f"unsupported dataset {dataset!r} (expected omnivideo,meld,ssb_human,mosei)")
 
 
 # ---------------------------------------------------------------------------
@@ -551,13 +678,20 @@ def _decode_one(entry: dict, num_ticks: int) -> Tuple[Optional[torch.Tensor], Op
 
 def precache_dataset(dataset: str, args, encoder: Optional[FeatureEncoder] = None) -> dict:
     device = torch.device(args.device)
+    audio_num_layers = int(getattr(args, "audio_num_layers", 1) or 1)
+    audio_target_hz = float(getattr(args, "audio_target_hz", 24.0) if getattr(args, "audio_target_hz", 24.0) is not None else 24.0)
     if encoder is None:
-        encoder = FeatureEncoder(device, dino_name=args.dino_name, wavlm_name=args.wavlm_name)
+        encoder = FeatureEncoder(
+            device, dino_name=args.dino_name, wavlm_name=args.wavlm_name,
+            audio_num_layers=audio_num_layers, audio_target_hz=audio_target_hz,
+        )
     writer = SftCacheShardWriter(
         Path(args.out_dir), dataset,
         clips_per_shard=args.clips_per_shard,
         shard_index=args.shard_index,
         num_shards=args.num_shards,
+        audio_num_layers=audio_num_layers,
+        audio_target_hz=audio_target_hz,
     )
     entries = select_partition(iter_dataset_entries(dataset, args), args.shard_index, args.num_shards)
     pending_entries: List[dict] = []
@@ -578,7 +712,10 @@ def precache_dataset(dataset: str, args, encoder: Optional[FeatureEncoder] = Non
         wavs_list = [d[1] for d in decoded]
         ticks_list = [int(args.num_ticks) if w is not None else int(args.num_ticks) for w in wavs_list]
         v_ps = encoder.encode_vision(frames_list, frame_batch=args.frame_batch)
-        a_fs = encoder.encode_audio(wavs_list, ticks_list, audio_batch=args.audio_batch)
+        a_fs = encoder.encode_audio(
+            wavs_list, ticks_list, audio_batch=args.audio_batch,
+            audio_num_layers=audio_num_layers, audio_target_hz=audio_target_hz,
+        )
         for entry, vp, af in zip(batch_entries, v_ps, a_fs):
             if vp is None and af is None:
                 n_bad += 1
@@ -642,14 +779,18 @@ def precache_dataset(dataset: str, args, encoder: Optional[FeatureEncoder] = Non
 def main(argv: Optional[List[str]] = None):
     args = parse_args(argv)
     datasets = [d.strip() for d in str(args.datasets).split(",") if d.strip()]
-    valid = {"omnivideo", "meld", "ssb_human"}
+    valid = {"omnivideo", "meld", "ssb_human", "mosei"}
     bad = [d for d in datasets if d not in valid]
     if bad:
         raise SystemExit(f"Unsupported --datasets entries: {bad}; expected subset of {sorted(valid)}")
     device = torch.device(args.device)
     if device.type == "cuda" and not torch.cuda.is_available():
         raise SystemExit(f"--device {args.device} requested but CUDA is unavailable")
-    encoder = FeatureEncoder(device, dino_name=args.dino_name, wavlm_name=args.wavlm_name)
+    encoder = FeatureEncoder(
+        device, dino_name=args.dino_name, wavlm_name=args.wavlm_name,
+        audio_num_layers=args.audio_num_layers,
+        audio_target_hz=args.audio_target_hz,
+    )
     results = []
     for ds in datasets:
         results.append(precache_dataset(ds, args, encoder=encoder))

@@ -178,25 +178,59 @@ def resolve_resampler_version(ckpt: dict) -> str:
         v = ckpt.get("resampler_version")
         if not v and isinstance(ckpt.get("args"), dict):
             v = ckpt["args"].get("vision_resampler")
+        if not v and isinstance(ckpt.get("config"), dict):
+            v = ckpt["config"].get("vision_resampler")
+        if not v and isinstance(ckpt.get("state"), dict):
+            state = ckpt["state"]
+            if any(str(k).startswith("vision_resampler.") and "anchor_gate" in str(k) for k in state):
+                v = "v2"
     return str(v or "v1").lower()
 
 
-def resolve_model_config(ckpt: dict) -> dict:
-    """Resolve Mimir v12/v13 architecture flags cleanly from a checkpoint.
+def _infer_audio_num_layers_from_state(state: dict) -> int:
+    """Fallback architecture detection from a state_dict when metadata is absent."""
+    if not isinstance(state, dict) or not state:
+        return 1
+    best = 0
+    for k, v in state.items():
+        ks = str(k)
+        if ks.startswith("audio_layer_norms."):
+            parts = ks.split(".")
+            if len(parts) > 1 and parts[1].isdigit():
+                best = max(best, int(parts[1]) + 1)
+        elif ks == "audio_mlf.0.weight" and hasattr(v, "shape") and len(v.shape) >= 2:
+            if int(v.shape[1]) % 768 == 0:
+                best = max(best, int(v.shape[1]) // 768)
+        elif ks == "audio_layer_emb.weight" and hasattr(v, "shape") and len(v.shape) >= 1:
+            best = max(best, int(v.shape[0]))
+        elif ks == "audio_ml_recon_head.weight" and hasattr(v, "shape") and len(v.shape) >= 2:
+            if int(v.shape[0]) % 768 == 0:
+                best = max(best, int(v.shape[0]) // 768)
+    return max(1, best)
 
-    Reads both the full CLI `args` dict written by train_v12_pretrain_live.py and
-    optional top-level/config metadata keys. Backward compatible with legacy v12
-    checkpoints that lack every Step-1 v13 flag.
+
+def resolve_model_config(ckpt: dict) -> dict:
+    """Resolve Mimir v12/v13/v14 architecture flags cleanly from a checkpoint.
+
+    Reads the full CLI `args` dict written by train_v12_pretrain_live.py / SFT,
+    optional top-level/config metadata keys, and falls back to state_dict shapes
+    for legacy or metadata-less checkpoints. Fully backward compatible with v12.
     """
     ck = ckpt if isinstance(ckpt, dict) else {}
     args = ck.get("args") if isinstance(ck.get("args"), dict) else {}
     cfg = ck.get("config") if isinstance(ck.get("config"), dict) else {}
+    state = ck.get("state") if isinstance(ck.get("state"), dict) else {}
+    state_keys = [str(k) for k in state.keys()] if isinstance(state, dict) else []
 
-    def pick(key, default=None):
+    def pick_has(key):
         for src in (args, cfg, ck):
             if isinstance(src, dict) and src.get(key) is not None:
-                return src[key]
-        return default
+                return True, src[key]
+        return False, None
+
+    def pick(key, default=None):
+        has, val = pick_has(key)
+        return val if has else default
 
     llm = (
         pick("llm")
@@ -205,28 +239,118 @@ def resolve_model_config(ckpt: dict) -> dict:
         or pick("backbone")
         or "HuggingFaceTB/SmolLM2-360M"
     )
-    audio_num_layers = int(pick("audio_num_layers", 1) or 1)
+    has_layers, raw_layers = pick_has("audio_num_layers")
+    if has_layers:
+        audio_num_layers = int(raw_layers or 1)
+    else:
+        audio_num_layers = _infer_audio_num_layers_from_state(state)
     raw_audio_hz = float(pick("audio_target_hz", 0.0) or 0.0)
     # v14 multi-layer parity default: all-13-layer checkpoints run at 12 Hz (6 tokens/tick)
     # even when legacy checkpoints never stored audio_target_hz explicitly.
     effective_audio_hz = 12.0 if (audio_num_layers > 1 and raw_audio_hz <= 0.0) else raw_audio_hz
+
+    has_vq, raw_vq = pick_has("vision_num_queries")
+    if has_vq:
+        vision_num_queries = int(raw_vq or 16)
+    elif any(k == "vision_resampler.queries" for k in state_keys):
+        vision_num_queries = int(state["vision_resampler.queries"].shape[1])
+    elif any(k == "vision_resampler.anchor_gate" for k in state_keys):
+        vision_num_queries = int(state["vision_resampler.anchor_gate"].shape[1])
+    elif any(k.startswith("pool2x2_proj.") for k in state_keys):
+        vision_num_queries = 4
+    else:
+        vision_num_queries = 16
+
+    has_pm, raw_pm = pick_has("vision_pool_mode")
+    if has_pm:
+        vision_pool_mode = str(raw_pm or "fovea").lower()
+    elif any(k.startswith("pool2x2_proj.") for k in state_keys):
+        vision_pool_mode = "pool2x2"
+    else:
+        vision_pool_mode = "fovea"
+
+    has_mdn, raw_mdn = pick_has("modality_decoupled_norm")
+    if has_mdn:
+        modality_decoupled_norm = bool(raw_mdn)
+    else:
+        modality_decoupled_norm = any(k.startswith("modality_norms.") for k in state_keys)
+
+    has_lora, raw_lora = pick_has("modality_lora_rank")
+    if has_lora:
+        modality_lora_rank = int(raw_lora or 0)
+    elif any(k == "modality_lora_down.0.weight" for k in state_keys):
+        modality_lora_rank = int(state["modality_lora_down.0.weight"].shape[0])
+    else:
+        modality_lora_rank = 0
+
+    has_inf, raw_inf = pick_has("cross_modal_infonce_weight")
+    if has_inf:
+        infonce_w = float(raw_inf or 0.0)
+    elif any(k.startswith("v_infonce_proj.") for k in state_keys):
+        infonce_w = 1.0
+    else:
+        infonce_w = 0.0
+
+    has_ps, raw_ps = pick_has("pair_swap_weight")
+    if has_ps:
+        pair_swap_w = float(raw_ps or 0.0)
+    elif any(k.startswith("pair_swap_head.") for k in state_keys):
+        pair_swap_w = 1.0
+    else:
+        pair_swap_w = 0.0
+
+    has_mltm, raw_mltm = pick_has("audio_ml_target_mode")
+    if has_mltm:
+        audio_ml_target_mode = str(raw_mltm or "l12").lower()
+    elif any(k.startswith(("audio_layer_emb.", "audio_horizon_emb.")) for k in state_keys):
+        audio_ml_target_mode = "all"
+    else:
+        audio_ml_target_mode = "l12"
+    if audio_num_layers < 2:
+        audio_ml_target_mode = "l12"
+
+    has_rh, raw_rh = pick_has("flow_horizons")
+    if has_rh:
+        flow_horizons = str(raw_rh or "1")
+    elif any(k == "audio_horizon_emb.weight" for k in state_keys):
+        h_rows = int(state["audio_horizon_emb.weight"].shape[0])
+        flow_horizons = ",".join(str(i) for i in range(1, max(1, h_rows) + 1))
+    else:
+        flow_horizons = "1"
+
+    has_rw, raw_rw = pick_has("audio_ml_recon_weight")
+    if has_rw:
+        recon_w = float(raw_rw or 0.0)
+    elif any(k.startswith("audio_ml_recon_head.") for k in state_keys):
+        recon_w = 0.1
+    else:
+        recon_w = 0.0
+
+    has_rs, raw_rs = pick_has("audio_ml_residual_skip")
+    if has_rs:
+        residual_skip = bool(raw_rs)
+    else:
+        residual_skip = any(k.startswith("audio_skip_") for k in state_keys)
+
     return {
         "llm": str(llm),
         "vision_resampler": resolve_resampler_version(ck),
         "audio_target_hz": effective_audio_hz,
-        "vision_num_queries": int(pick("vision_num_queries", 16) or 16),
-        "vision_pool_mode": str(pick("vision_pool_mode", "fovea") or "fovea").lower(),
+        "vision_num_queries": vision_num_queries,
+        "vision_pool_mode": vision_pool_mode,
         "delta_flow_target": bool(pick("delta_flow_target", False)),
-        "flow_horizons": str(pick("flow_horizons", "1") or "1"),
-        "modality_decoupled_norm": bool(pick("modality_decoupled_norm", False)),
-        "modality_lora_rank": int(pick("modality_lora_rank", 0) or 0),
-        "cross_modal_infonce_weight": float(pick("cross_modal_infonce_weight", 0.0) or 0.0),
-        "pair_swap_weight": float(pick("pair_swap_weight", 0.0) or 0.0),
+        "flow_horizons": flow_horizons,
+        "v_cut_cos_thresh": float(pick("v_cut_cos_thresh", 0.50) if pick("v_cut_cos_thresh", 0.50) is not None else 0.50),
+        "v_flow_huber_beta": float(pick("v_flow_huber_beta", 1.0) if pick("v_flow_huber_beta", 1.0) is not None else 1.0),
+        "modality_decoupled_norm": modality_decoupled_norm,
+        "modality_lora_rank": modality_lora_rank,
+        "cross_modal_infonce_weight": infonce_w,
+        "pair_swap_weight": pair_swap_w,
         "audio_num_layers": audio_num_layers,
-        "audio_ml_target_mode": str(pick("audio_ml_target_mode", "l12") or "l12").lower(),
+        "audio_ml_target_mode": audio_ml_target_mode,
         "audio_ml_sample_layers": int(pick("audio_ml_sample_layers", 3) or 3),
-        "audio_ml_recon_weight": float(pick("audio_ml_recon_weight", 0.0) or 0.0),
-        "audio_ml_residual_skip": bool(pick("audio_ml_residual_skip", False)),
+        "audio_ml_recon_weight": recon_w,
+        "audio_ml_residual_skip": residual_skip,
     }
 
 
