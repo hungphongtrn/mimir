@@ -585,6 +585,7 @@ def build_sft_sample(
     audio_tokens_per_tick: int = 24,
     qa_index: Optional[int] = None,
     mp4_size: int = 224,
+    contiguous_text: bool = False,
 ) -> Optional[dict]:
     meta = raw.get("meta")
     if not isinstance(meta, dict):
@@ -613,16 +614,55 @@ def build_sft_sample(
     has_meta_a = bool(meta.get("has_audio", False))
     text_only = (task == "text_sft") or (not has_meta_v and not has_meta_a)
     desired = 0 if text_only else int(min(max(1, num_ticks), max(1, int(meta.get("num_ticks", 0) or num_ticks))))
-    fitted = fit_sft_example(
-        pids, aids, eos_id,
-        max_seq_len=int(max_seq_len),
-        desired_sensory_ticks=desired,
-        n_sensory=int(n_sensory),
-        max_w_per_tick=int(max_w_per_tick),
-    )
-    if fitted is None:
-        return None
-    S, text_tokens, text_labels, p_used, a_used = fitted
+    contig_labels = None
+    if contiguous_text:
+        p = [int(t) for t in pids]
+        a = [int(t) for t in aids]
+        desired_s = max(0, int(desired))
+        min_s = 0 if desired_s == 0 else 1
+        S = max(min_s, desired_s)
+        while True:
+            flat = p + a
+            labels = [-100] * len(flat)
+            start = max(0, len(p) - 1)
+            for j in range(start, len(flat) - 1):
+                labels[j] = flat[j + 1]
+            if start < len(flat):
+                labels[-1] = int(eos_id)
+            total = S * (int(n_sensory) + 1) + len(flat)
+            if flat and total <= int(max_seq_len):
+                break
+            if S > min_s:
+                excess = total - int(max_seq_len)
+                dec = max(1, (excess + (int(n_sensory) + 1) - 1) // (int(n_sensory) + 1))
+                S = max(min_s, S - dec)
+                continue
+            excess = total - int(max_seq_len)
+            if excess <= 0 and flat:
+                break
+            if len(p) > 16:
+                p = p[: max(16, len(p) - max(1, excess // 2))]
+            elif len(a) > 1:
+                a = a[: max(1, len(a) - max(1, excess // 2))]
+            elif len(p) > 1:
+                p = p[: max(1, len(p) - max(1, excess // 2))]
+            else:
+                return None
+        text_tokens = [flat]
+        text_labels = [labels]
+        contig_labels = list(labels)
+        p_used, a_used = p, a
+    else:
+        fitted = fit_sft_example(
+            pids, aids, eos_id,
+            max_seq_len=int(max_seq_len),
+            desired_sensory_ticks=desired,
+            n_sensory=int(n_sensory),
+            max_w_per_tick=int(max_w_per_tick),
+        )
+        if fitted is None:
+            return None
+        S, text_tokens, text_labels, p_used, a_used = fitted
     frames = None
     wav = None
     if not text_only:
@@ -649,6 +689,7 @@ def build_sft_sample(
         "sensory_ticks": S,
         "tick_text_ids": tick_text_ids,
         "tick_text_label_ids": tick_labels,
+        "contiguous_text_label_ids": contig_labels,
         "drop_v": bool(drop_v),
         "drop_a": bool(drop_a),
         "text_only": bool(total_ticks > 0 and S == 0),
@@ -1188,6 +1229,7 @@ class MimirWdsSftDataset(_WdsBaseDataset):
         n_sensory: int = 28,
         audio_num_layers: int = 1,
         audio_tokens_per_tick: int = 24,
+        contiguous_text: bool = False,
         shuffle_buf: int = 256,
         rank: int = 0,
         world_size: int = 1,
@@ -1209,6 +1251,7 @@ class MimirWdsSftDataset(_WdsBaseDataset):
         self.n_sensory = int(n_sensory)
         self.audio_num_layers = int(audio_num_layers)
         self.audio_tokens_per_tick = int(audio_tokens_per_tick)
+        self.contiguous_text = bool(contiguous_text)
         self.mp4_size = int(mp4_size)
         self._qa_counter: Dict[str, int] = {}
         super().__init__(
@@ -1280,4 +1323,5 @@ class MimirWdsSftDataset(_WdsBaseDataset):
             audio_tokens_per_tick=self.audio_tokens_per_tick,
             qa_index=qi,
             mp4_size=self.mp4_size,
+            contiguous_text=self.contiguous_text,
         )

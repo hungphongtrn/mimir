@@ -203,6 +203,8 @@ def model_config_from_checkpoint(ckpt: dict) -> dict:
         "audio_ml_sample_layers": cfg.get("audio_ml_sample_layers", 3),
         "audio_ml_recon_weight": cfg.get("audio_ml_recon_weight", 0.0),
         "audio_ml_residual_skip": cfg.get("audio_ml_residual_skip", False),
+        "audio_skip_inject_layer": cfg.get("audio_skip_inject_layer", -1),
+        "contiguous_text": cfg.get("contiguous_text", False),
     }
 
 
@@ -213,6 +215,7 @@ def load_v12_model_from_checkpoint(
     grad_checkpoint: bool = False,
     device: Optional[torch.device] = None,
     encoder_dtype: Optional[torch.dtype] = None,
+    audio_skip_inject_layer: Optional[int] = None,
 ) -> Tuple[MimirV12Live, dict, dict]:
     """Load MimirV12Live from --init-ckpt, auto-detecting v12/v13/v14 metadata."""
     ckpt = torch.load(init_ckpt, map_location="cpu", weights_only=False)
@@ -238,6 +241,11 @@ def load_v12_model_from_checkpoint(
         audio_ml_sample_layers=mcfg["audio_ml_sample_layers"],
         audio_ml_recon_weight=mcfg["audio_ml_recon_weight"],
         audio_ml_residual_skip=mcfg["audio_ml_residual_skip"],
+        audio_skip_inject_layer=(
+            int(audio_skip_inject_layer)
+            if audio_skip_inject_layer is not None
+            else int(mcfg.get("audio_skip_inject_layer", -1))
+        ),
         encoder_dtype=(
             encoder_dtype
             if encoder_dtype is not None
@@ -303,6 +311,74 @@ def build_sft_text_ticks(
         tick_tokens.append(c)
         tick_labels.append(labels)
     return tick_tokens, tick_labels
+
+
+def build_contiguous_sft_text(
+    prompt_ids: List[int],
+    answer_ids: List[int],
+    eos_id: int,
+) -> Tuple[List[int], List[int]]:
+    """Flatten prompt+answer into ONE contiguous text stream with exact causal labels.
+
+    Labels are -100 on prompt tokens 0..len(prompt)-2, answer_ids[0] at the last
+    prompt token, then answer_ids[1:] + [eos_id] on answer positions.
+    """
+    p = [int(t) for t in prompt_ids]
+    a = [int(t) for t in answer_ids]
+    if not a:
+        return [], []
+    flat = p + a
+    labels = [-100] * len(flat)
+    start = max(0, len(p) - 1)
+    for j in range(start, len(flat) - 1):
+        labels[j] = flat[j + 1]
+    if start < len(flat):
+        labels[-1] = int(eos_id)
+    return flat, labels
+
+
+def fit_sft_example_contiguous(
+    prompt_ids: List[int],
+    answer_ids: List[int],
+    eos_id: int,
+    max_seq_len: int = 1024,
+    desired_sensory_ticks: int = 20,
+    n_sensory: int = 28,
+) -> Optional[Tuple[int, List[int], List[int], List[int], List[int]]]:
+    """Fit one contiguous-text SFT example: S sensory ticks + one flat text stream.
+
+    Returns (sensory_ticks, flat_ids, flat_labels, prompt_ids, answer_ids) or None.
+    """
+    if not answer_ids:
+        return None
+    p = [int(t) for t in prompt_ids]
+    a = [int(t) for t in answer_ids]
+    desired = max(0, int(desired_sensory_ticks))
+    min_s = 0 if desired == 0 else 1
+    S = max(min_s, desired)
+    while True:
+        flat, labels = build_contiguous_sft_text(p, a, eos_id)
+        total = S * (n_sensory + 1) + len(flat)
+        if flat and total <= max_seq_len:
+            return S, flat, labels, p, a
+        if S > min_s:
+            excess = total - max_seq_len
+            dec = max(1, (excess + (n_sensory + 1) - 1) // (n_sensory + 1))
+            S = max(min_s, S - dec)
+            continue
+        excess = total - max_seq_len
+        if excess <= 0 and flat:
+            return S, flat, labels, p, a
+        if len(p) > 16:
+            p = p[: max(16, len(p) - max(1, excess // 2))]
+        elif len(a) > 1:
+            a = a[: max(1, len(a) - max(1, excess // 2))]
+        elif len(p) > 1:
+            p = p[: max(1, len(p) - max(1, excess // 2))]
+        else:
+            return None
+        if not a:
+            return None
 
 
 def _text_ticks_seq_len(sensory_ticks: int, ticks: List[List[int]], n_sensory: int = 28) -> int:
@@ -1468,6 +1544,7 @@ class SftMixedDataset(Dataset):
         n_sensory: Optional[int] = None,
         audio_num_layers: int = 1,
         audio_tokens_per_tick: int = 24,
+        contiguous_text: bool = False,
     ):
         self.sources = {k: v for k, v in sources.items() if weights.get(k, 0.0) > 0.0}
         self.weights = {k: float(weights[k]) for k in self.sources}
@@ -1482,6 +1559,7 @@ class SftMixedDataset(Dataset):
         self.n_sensory = int(n_sensory if n_sensory is not None else MimirV12Live.N_SENSORY)
         self.audio_num_layers = int(audio_num_layers)
         self.audio_tokens_per_tick = int(audio_tokens_per_tick)
+        self.contiguous_text = bool(contiguous_text)
         if not self.sources:
             raise ValueError("SftMixedDataset has no available sources")
         self.names = list(self.sources.keys())
@@ -1589,16 +1667,31 @@ class SftMixedDataset(Dataset):
             return None
         text_only = bool(sp.get("text_only", False)) or (name == "text_inst")
         desired = 0 if text_only else self.num_ticks
-        fitted = fit_sft_example(
-            pids, aids, self.tok.eos_token_id,
-            max_seq_len=self.max_seq_len,
-            desired_sensory_ticks=desired,
-            n_sensory=self.n_sensory,
-            max_w_per_tick=self.max_w_per_tick,
-        )
-        if fitted is None:
-            return None
-        S, text_tokens, text_labels, p_used, a_used = fitted
+        contig_labels = None
+        if self.contiguous_text:
+            fitted_c = fit_sft_example_contiguous(
+                pids, aids, self.tok.eos_token_id,
+                max_seq_len=self.max_seq_len,
+                desired_sensory_ticks=desired,
+                n_sensory=self.n_sensory,
+            )
+            if fitted_c is None:
+                return None
+            S, flat_ids, flat_labels, p_used, a_used = fitted_c
+            text_tokens = [flat_ids]
+            text_labels = [flat_labels]
+            contig_labels = list(flat_labels)
+        else:
+            fitted = fit_sft_example(
+                pids, aids, self.tok.eos_token_id,
+                max_seq_len=self.max_seq_len,
+                desired_sensory_ticks=desired,
+                n_sensory=self.n_sensory,
+                max_w_per_tick=self.max_w_per_tick,
+            )
+            if fitted is None:
+                return None
+            S, text_tokens, text_labels, p_used, a_used = fitted
         if self.cache_mode and not text_only:
             vp = sp.get("v_patches")
             af = sp.get("a_feats")
@@ -1640,6 +1733,7 @@ class SftMixedDataset(Dataset):
             "sensory_ticks": S,
             "tick_text_ids": tick_text_ids,
             "tick_text_label_ids": tick_labels,
+            "contiguous_text_label_ids": contig_labels,
             "drop_v": bool(drop_v),
             "drop_a": bool(drop_a),
             "text_only": bool(total_ticks > 0 and S == 0),
@@ -1663,6 +1757,7 @@ def _collate_common(batch: List[dict]) -> dict:
         "sensory_ticks": [int(b["sensory_ticks"]) for b in batch],
         "tick_text_ids": [b["tick_text_ids"] for b in batch],
         "tick_text_label_ids": [b["tick_text_label_ids"] for b in batch],
+        "contiguous_text_label_ids": [b.get("contiguous_text_label_ids") for b in batch],
         "drop_v_mask": torch.tensor([bool(b["drop_v"]) for b in batch], dtype=torch.bool),
         "drop_a_mask": torch.tensor([bool(b["drop_a"]) for b in batch], dtype=torch.bool),
         "datasets": [b.get("dataset", "") for b in batch],
@@ -1774,6 +1869,7 @@ def eval_sft_loss(
     max_seq_len: int,
     cache_mode: bool,
     max_batches: int = 0,
+    contiguous_text: bool = False,
 ) -> dict:
     model.eval()
     total_ce = 0.0
@@ -1791,6 +1887,14 @@ def eval_sft_loss(
         B = b["B"]
         dv = b["drop_v_mask"].to(device)
         da = b["drop_a_mask"].to(device)
+        contig_kwargs = (
+            {
+                "contiguous_text_after_sensory": True,
+                "contiguous_text_label_ids": b.get("contiguous_text_label_ids"),
+            }
+            if contiguous_text
+            else {}
+        )
         with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=(device.type == "cuda")):
             if cache_mode:
                 audio_kw = (
@@ -1804,6 +1908,7 @@ def eval_sft_loss(
                     v_patches_list=b["v_patches_list"], **audio_kw,
                     sensory_ticks=b["sensory_ticks"],
                     tick_text_label_ids=b["tick_text_label_ids"],
+                    **contig_kwargs,
                 )
             else:
                 out = model.forward_batch(
@@ -1811,6 +1916,7 @@ def eval_sft_loss(
                     drop_v_mask=dv, drop_a_mask=da, max_seq_len=max_seq_len,
                     sensory_ticks=b["sensory_ticks"],
                     tick_text_label_ids=b["tick_text_label_ids"],
+                    **contig_kwargs,
                 )
         n_tok = int(out["lm_tokens"].item()) if "lm_tokens" in out else b["n_answer_tokens"]
         l_lm = float(out["l_lm"].item())
@@ -1894,6 +2000,10 @@ def parse_args(argv=None):
     ap.add_argument("--no-wandb", action="store_true")
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--v-query-div-weight", type=float, default=None)
+    ap.add_argument("--contiguous-text", action="store_true", default=False,
+                    help="Pack post-sensory prompt+answer as one contiguous text stream (no dummy sensory/BOT)")
+    ap.add_argument("--audio-skip-inject-layer", type=int, default=-1,
+                    help="Inject audio residual skip at this LLM layer (default -1 = legacy post-L31)")
     # ---- Standardized Mimir WebDataset SFT streaming (raw MP4+FLAC+JSON, live encoders) ----
     ap.add_argument("--sft-wds-dir", default=None, help="Local mimir_wds root (SFT task shards; enables live DINOv2+WavLM)")
     ap.add_argument("--sft-wds-hf-repo", default=None, help="Private HF dataset repo id for direct SFT WebDataset tar streaming")
@@ -2007,6 +2117,8 @@ def make_sft_checkpoint(model: MimirV12Live, args, step: int, val: dict,
         "audio_ml_sample_layers": int(model.audio_ml_sample_layers),
         "audio_ml_recon_weight": float(model.audio_ml_recon_weight),
         "audio_ml_residual_skip": bool(model.audio_ml_residual_skip),
+        "audio_skip_inject_layer": int(getattr(model, "audio_skip_inject_layer", getattr(args, "audio_skip_inject_layer", -1))),
+        "contiguous_text": bool(getattr(args, "contiguous_text", (init_mcfg or {}).get("contiguous_text", False))),
         "n_sensory": int(model.N_SENSORY),
     }
     args_meta = dict(vars(args))
@@ -2067,6 +2179,9 @@ def main():
         log_main(rank, f"[SFT] STANDARDIZED WDS mode: dir={args.sft_wds_dir} hf_repo={args.sft_wds_hf_repo} | live DINOv2+WavLM | world={world_size}")
 
     log_main(rank, f"[SFT] loading init ckpt: {args.init_ckpt} (cache_mode={cache_mode})")
+    load_kwargs = {}
+    if int(getattr(args, "audio_skip_inject_layer", -1)) != -1:
+        load_kwargs["audio_skip_inject_layer"] = int(args.audio_skip_inject_layer)
     model, load_info, init_ckpt = load_v12_model_from_checkpoint(
         args.init_ckpt,
         llm_name=args.llm,
@@ -2074,7 +2189,15 @@ def main():
         grad_checkpoint=args.grad_checkpoint,
         device=device,
         encoder_dtype=torch.bfloat16 if device.type == "cuda" else torch.float32,
+        **load_kwargs,
     )
+    if int(getattr(args, "audio_skip_inject_layer", -1)) != -1:
+        n_llm_layers = int(getattr(model.llm.config, "num_hidden_layers", 0))
+        if int(args.audio_skip_inject_layer) >= n_llm_layers:
+            raise ValueError(
+                f"--audio-skip-inject-layer={args.audio_skip_inject_layer} out of range for {n_llm_layers} LLM layers"
+            )
+        model.audio_skip_inject_layer = int(args.audio_skip_inject_layer)
     if device.type == "cpu":
         model.float()
     init_mcfg = load_info.get("model_config", {})
@@ -2110,6 +2233,7 @@ def main():
             n_sensory=n_sensory,
             audio_num_layers=audio_num_layers,
             audio_tokens_per_tick=audio_tokens_per_tick,
+            contiguous_text=args.contiguous_text,
             shuffle_buf=args.sft_wds_shuffle_buf,
             rank=rank,
             world_size=world_size,
@@ -2129,6 +2253,7 @@ def main():
             n_sensory=n_sensory,
             audio_num_layers=audio_num_layers,
             audio_tokens_per_tick=audio_tokens_per_tick,
+            contiguous_text=args.contiguous_text,
             shuffle_buf=0,
             rank=0,
             world_size=1,
@@ -2145,6 +2270,7 @@ def main():
             rank=rank, cache_mode=cache_mode,
             n_sensory=n_sensory, audio_num_layers=audio_num_layers,
             audio_tokens_per_tick=audio_tokens_per_tick,
+            contiguous_text=args.contiguous_text,
         )
         val_ds = SftMixedDataset(
             sources, present, tok, split="val", num_ticks=args.num_ticks,
@@ -2152,6 +2278,7 @@ def main():
             length=max(1, args.val_max_examples), rank=rank, cache_mode=cache_mode,
             n_sensory=n_sensory, audio_num_layers=audio_num_layers,
             audio_tokens_per_tick=audio_tokens_per_tick,
+            contiguous_text=args.contiguous_text,
         )
         # Cap validation examples deterministically if available > cap.
         val_flat = val_ds._build_val_flat()
@@ -2256,6 +2383,14 @@ def main():
                 b = next(it)
             dv = b["drop_v_mask"].to(device)
             da = b["drop_a_mask"].to(device)
+            contig_kwargs = (
+                {
+                    "contiguous_text_after_sensory": True,
+                    "contiguous_text_label_ids": b.get("contiguous_text_label_ids"),
+                }
+                if args.contiguous_text
+                else {}
+            )
             with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=(device.type == "cuda")):
                 if cache_mode:
                     audio_kw = (
@@ -2270,6 +2405,7 @@ def main():
                         v_query_div_weight=v_div_w,
                         sensory_ticks=b["sensory_ticks"],
                         tick_text_label_ids=b["tick_text_label_ids"],
+                        **contig_kwargs,
                     )
                 else:
                     out = model.forward_batch(
@@ -2279,6 +2415,7 @@ def main():
                         v_query_div_weight=v_div_w,
                         sensory_ticks=b["sensory_ticks"],
                         tick_text_label_ids=b["tick_text_label_ids"],
+                        **contig_kwargs,
                     )
                 loss, l_aux = compute_sft_loss(
                     out, args.aux_flow_weight,
@@ -2346,6 +2483,7 @@ def main():
                 ev = eval_sft_loss(
                     model, val_loader, eot_id, device, args.max_seq_len,
                     cache_mode=cache_mode, max_batches=args.val_max_batches,
+                    contiguous_text=args.contiguous_text,
                 )
                 print(
                     f"\n[v12-sft VAL step={step}] lm={ev['lm_loss']:.4f} ppl={ev['ppl']:.3f} "
@@ -2375,6 +2513,7 @@ def main():
             final_val = eval_sft_loss(
                 model, val_loader, eot_id, device, args.max_seq_len,
                 cache_mode=cache_mode, max_batches=args.val_max_batches,
+                contiguous_text=args.contiguous_text,
             )
         except Exception as e:
             print(f"[v12-sft] WARN final eval skipped ({e}); saving final.pt with last val", flush=True)

@@ -332,6 +332,13 @@ def resolve_model_config(ckpt: dict) -> dict:
     else:
         residual_skip = any(k.startswith("audio_skip_") for k in state_keys)
 
+    has_asi, raw_asi = pick_has("audio_skip_inject_layer")
+    audio_skip_inject_layer = int(raw_asi) if (has_asi and raw_asi is not None) else -1
+    has_ct, raw_ct = pick_has("contiguous_text")
+    if not has_ct:
+        has_ct, raw_ct = pick_has("contiguous_text_after_sensory")
+    contiguous_text = bool(raw_ct) if has_ct else False
+
     return {
         "llm": str(llm),
         "vision_resampler": resolve_resampler_version(ck),
@@ -351,6 +358,8 @@ def resolve_model_config(ckpt: dict) -> dict:
         "audio_ml_sample_layers": int(pick("audio_ml_sample_layers", 3) or 3),
         "audio_ml_recon_weight": recon_w,
         "audio_ml_residual_skip": residual_skip,
+        "audio_skip_inject_layer": audio_skip_inject_layer,
+        "contiguous_text": contiguous_text,
     }
 
 
@@ -434,6 +443,60 @@ def is_backbone_active(
     return True
 
 
+def derive_contiguous_causal_labels(
+    flat_ids: List[int],
+    post_chunks: List[List[int]],
+    post_label_chunks: Optional[List[Optional[List[int]]]],
+    eot_id: Optional[int],
+) -> List[int]:
+    """Derive exact causal labels for contiguous post-sensory text tokens.
+
+    Accepts either legacy per-tick label chunks (length 1+len(chunk), slot 0 =
+    BOT and slot 1+i = token c[i]) or token-aligned label chunks (length L).
+    Prompt predictions stay -100; starting at the last prompt token every
+    position predicts the next token, with <eot> as the final target.
+    """
+    M = len(flat_ids)
+    if M == 0:
+        return []
+    has_any_label = False
+    candidates: List[int] = []
+    g0 = 0
+    for ci, c in enumerate(post_chunks):
+        L = len(c)
+        lab = None
+        if post_label_chunks is not None and ci < len(post_label_chunks):
+            lab = post_label_chunks[ci]
+        if lab is not None:
+            has_any_label = True
+            lab = [int(x) for x in lab]
+            if len(lab) == L + 1:
+                if lab[0] != -100:
+                    candidates.append(g0)
+                for i in range(L):
+                    if lab[1 + i] != -100:
+                        candidates.append(g0 + i + 1)
+            elif len(lab) == L:
+                for i in range(L):
+                    if lab[i] != -100:
+                        candidates.append(g0 + i + 1)
+        g0 += L
+    if candidates:
+        p_len = max(0, min(candidates))
+        active_start = max(0, p_len - 1) if p_len > 0 else 0
+    elif has_any_label:
+        return [-100] * M
+    else:
+        active_start = 0
+    labels = [-100] * M
+    for j in range(active_start, M):
+        if j < M - 1:
+            labels[j] = int(flat_ids[j + 1])
+        else:
+            labels[j] = int(eot_id) if eot_id is not None else -100
+    return labels
+
+
 class MimirV12Live(nn.Module):
     N_V = 16
     N_A = 12
@@ -462,6 +525,7 @@ class MimirV12Live(nn.Module):
         audio_ml_sample_layers: int = 3,
         audio_ml_recon_weight: float = 0.0,
         audio_ml_residual_skip: bool = False,
+        audio_skip_inject_layer: int = -1,
         encoder_dtype: Optional[torch.dtype] = None,
     ):
         super().__init__()
@@ -547,6 +611,16 @@ class MimirV12Live(nn.Module):
             self.llm.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
         self.d_model = int(self.llm.config.hidden_size)
         self.vocab_size = int(self.llm.config.vocab_size)
+        self.audio_skip_inject_layer = int(audio_skip_inject_layer)
+        if self.audio_skip_inject_layer < -1:
+            raise ValueError(f"audio_skip_inject_layer must be -1 or >= 0, got {audio_skip_inject_layer}")
+        if self.audio_skip_inject_layer >= 0:
+            n_llm_layers = int(getattr(self.llm.config, "num_hidden_layers", 0))
+            if self.audio_skip_inject_layer >= n_llm_layers:
+                raise ValueError(
+                    f"audio_skip_inject_layer={self.audio_skip_inject_layer} out of range for "
+                    f"{n_llm_layers} LLM layers (0..{max(0, n_llm_layers - 1)})"
+                )
 
         # 3. Learned sensory front-ends (replace dumb pooling!)
         if self.vision_pool_mode == "pool2x2":
@@ -1024,6 +1098,8 @@ class MimirV12Live(nn.Module):
         pure_text_mask: Optional[List[bool]] = None,
         a_ml13: Optional[torch.Tensor] = None,
         a_ml13_12hz: Optional[torch.Tensor] = None,
+        contiguous_text_after_sensory: bool = False,
+        contiguous_text_label_ids: Optional[List[Optional[List[int]]]] = None,
     ) -> Dict[str, torch.Tensor]:
         """Apply Foveal Resampler + Conv1D, pack [S x D], run Transformer & Flow.
 
@@ -1198,17 +1274,63 @@ class MimirV12Live(nn.Module):
 
         seq_lens = []
         used_ticks_list = []
-        for bi in range(B):
-            T = ticks_per_clip[bi]
-            s = 0; uT = 0
-            n_sens_slots = 0 if pure_text[bi] else self.N_SENSORY
-            for t in range(T):
-                w_t = tick_text_ids[bi][t][: self.max_w_per_tick] if t < len(tick_text_ids[bi]) else []
-                need = n_sens_slots + 1 + len(w_t)
-                if s + need > max_seq_len and uT > 0:
-                    break
-                s += need; uT += 1
-            seq_lens.append(max(1, s)); used_ticks_list.append(uT)
+        contiguous_mode = bool(contiguous_text_after_sensory)
+        contig_ids: List[List[int]] = [[] for _ in range(B)]
+        contig_labels: List[List[int]] = [[] for _ in range(B)]
+        contig_keep: List[int] = [0] * B
+        if contiguous_mode:
+            for bi in range(B):
+                S_idx = int(S_ticks[bi])
+                chunks_all = (
+                    tick_text_ids[bi]
+                    if (tick_text_ids is not None and bi < len(tick_text_ids))
+                    else []
+                )
+                post_chunks = (
+                    [list(ch or []) for ch in chunks_all[S_idx:]]
+                    if S_idx < len(chunks_all)
+                    else []
+                )
+                flat_ids = [int(t) for ch in post_chunks for t in ch]
+                explicit = None
+                if contiguous_text_label_ids is not None and bi < len(contiguous_text_label_ids):
+                    explicit = contiguous_text_label_ids[bi]
+                if explicit is not None:
+                    labs = [int(x) for x in explicit]
+                    if len(labs) != len(flat_ids):
+                        raise ValueError(
+                            f"contiguous_text_label_ids[{bi}] length {len(labs)} != flat text tokens {len(flat_ids)}"
+                        )
+                else:
+                    post_labs_raw = None
+                    if tick_text_label_ids is not None and bi < len(tick_text_label_ids):
+                        post_labs_raw = list(tick_text_label_ids[bi][S_idx:])
+                    labs = derive_contiguous_causal_labels(
+                        flat_ids, post_chunks, post_labs_raw, eot_id
+                    )
+                contig_ids[bi] = flat_ids
+                contig_labels[bi] = labs
+                S_pack = 0 if pure_text[bi] else S_idx
+                sens_len = S_pack * (self.N_SENSORY + 1)
+                if max_seq_len > 0:
+                    keep = max(0, min(len(flat_ids), max_seq_len - sens_len))
+                else:
+                    keep = len(flat_ids)
+                contig_keep[bi] = keep
+                seq_lens.append(max(1, sens_len + keep))
+                used_ticks_list.append(S_pack)
+        else:
+            for bi in range(B):
+                T = ticks_per_clip[bi]
+                s = 0; uT = 0
+                n_sens_slots = 0 if pure_text[bi] else self.N_SENSORY
+                for t in range(T):
+                    w_t = tick_text_ids[bi][t][: self.max_w_per_tick] if t < len(tick_text_ids[bi]) else []
+                    need = n_sens_slots + 1 + len(w_t)
+                    if s + need > max_seq_len and uT > 0:
+                        break
+                    s += need; uT += 1
+                seq_lens.append(max(1, s)); used_ticks_list.append(uT)
 
         S = max(seq_lens)
         x = torch.zeros(B, S, D, device=device, dtype=out_dtype)
@@ -1216,6 +1338,7 @@ class MimirV12Live(nn.Module):
         slot_ids = torch.zeros(B, S, device=device, dtype=torch.long)
         tick_ids = torch.zeros(B, S, device=device, dtype=torch.long)
         valid_tok = torch.zeros(B, S, device=device, dtype=torch.bool)
+        contig_mask = torch.zeros(B, S, device=device, dtype=torch.bool)
         tgt_w_ids = torch.full((B, S), -100, device=device, dtype=torch.long)
 
         horizons = self.parse_flow_horizons()
@@ -1338,7 +1461,10 @@ class MimirV12Live(nn.Module):
                     pos += self.N_A
 
                 # Text slots: BOT + W_t
-                w_t = tick_text_ids[bi][t][: self.max_w_per_tick] if t < len(tick_text_ids[bi]) else []
+                if contiguous_mode:
+                    w_t = []
+                else:
+                    w_t = tick_text_ids[bi][t][: self.max_w_per_tick] if t < len(tick_text_ids[bi]) else []
                 n_w = 1 + len(w_t)
                 x[bi, pos] = bot_e
                 if w_t:
@@ -1348,22 +1474,46 @@ class MimirV12Live(nn.Module):
                 slot_ids[bi, pos : pos + n_w] = torch.arange(n_w, device=device)
                 tick_ids[bi, pos : pos + n_w] = t
                 valid_tok[bi, pos : pos + n_w] = True
-                lab_t = None
-                if tick_text_label_ids is not None and bi < len(tick_text_label_ids) and t < len(tick_text_label_ids[bi]):
-                    lab_t = tick_text_label_ids[bi][t]
-                if lab_t is not None:
-                    if len(lab_t) != n_w:
-                        raise ValueError(f"tick_text_label_ids[{bi}][{t}] length {len(lab_t)} != text slots {n_w}")
-                    tgt_w_ids[bi, pos : pos + n_w] = torch.tensor(lab_t, device=device, dtype=torch.long)
+                if contiguous_mode:
+                    # Sensory-tick BOT slots carry no LM target in contiguous mode.
+                    tgt_w_ids[bi, pos : pos + n_w] = -100
                 else:
-                    tgt_w_ids[bi, pos : pos + n_w] = torch.tensor(w_t + [eot_id], device=device, dtype=torch.long)
+                    lab_t = None
+                    if tick_text_label_ids is not None and bi < len(tick_text_label_ids) and t < len(tick_text_label_ids[bi]):
+                        lab_t = tick_text_label_ids[bi][t]
+                    if lab_t is not None:
+                        if len(lab_t) != n_w:
+                            raise ValueError(f"tick_text_label_ids[{bi}][{t}] length {len(lab_t)} != text slots {n_w}")
+                        tgt_w_ids[bi, pos : pos + n_w] = torch.tensor(lab_t, device=device, dtype=torch.long)
+                    else:
+                        tgt_w_ids[bi, pos : pos + n_w] = torch.tensor(w_t + [eot_id], device=device, dtype=torch.long)
                 pos += n_w
+
+            if contiguous_mode:
+                keep = contig_keep[bi]
+                if keep > 0:
+                    cids = torch.tensor(contig_ids[bi][:keep], device=device, dtype=torch.long)
+                    x[bi, pos : pos + keep] = emb_layer(cids.clamp(0, self.vocab_size - 1))
+                    mod_type[bi, pos : pos + keep] = CH_TEXT
+                    slot_ids[bi, pos : pos + keep] = torch.arange(keep, device=device)
+                    tick_ids[bi, pos : pos + keep] = int(S_ticks[bi])
+                    valid_tok[bi, pos : pos + keep] = True
+                    contig_mask[bi, pos : pos + keep] = True
+                    tgt_w_ids[bi, pos : pos + keep] = torch.tensor(
+                        contig_labels[bi][:keep], device=device, dtype=torch.long
+                    )
+                    pos += keep
 
         # Add slot embeddings + optional modality input adapters + dropout
         is_w = mod_type == CH_TEXT
         sens_emb = self.sensory_slot_emb[slot_ids.clamp(0, self.N_SENSORY - 1)].to(out_dtype)
         w_emb = self.w_subpos_emb[slot_ids.clamp(0, self.max_w_per_tick + 1)].to(out_dtype)
-        x = x + torch.where(is_w.unsqueeze(-1), w_emb, sens_emb)
+        slot_emb = torch.where(is_w.unsqueeze(-1), w_emb, sens_emb)
+        if contiguous_mode:
+            # Contiguous post-sensory text keeps SmolLM2's native token embeddings
+            # + RoPE positions undisturbed: add ZERO (no w_subpos_emb).
+            slot_emb = torch.where(contig_mask.unsqueeze(-1), torch.zeros_like(slot_emb), slot_emb)
+        x = x + slot_emb
         x = self.apply_input_adapters(x, mod_type)
         x = self.in_drop(x)
 
@@ -1372,10 +1522,51 @@ class MimirV12Live(nn.Module):
         neg_inf = torch.finfo(out_dtype).min
         attn_mask_4d = torch.where(allowed, torch.zeros(1, device=device, dtype=out_dtype), torch.tensor(neg_inf, device=device, dtype=out_dtype))
         pos_ids = torch.arange(S, device=device, dtype=torch.long).unsqueeze(0).expand(B, S)
-        h = self.llm.model(inputs_embeds=x, attention_mask=attn_mask_4d, position_ids=pos_ids, use_cache=False, return_dict=True).last_hidden_state
-        # v14 residual skip wire: add learned skip strictly on live audio tokens,
-        # right after the LLM backbone and before flow/recon/downstream probes.
-        if skip_seq is not None:
+        inject_layer = int(getattr(self, "audio_skip_inject_layer", -1))
+        inject_hook = None
+        if skip_seq is not None and inject_layer >= 0:
+            layers = self.llm.model.layers
+            def _add_skip(t: torch.Tensor) -> torch.Tensor:
+                sk = skip_seq.to(device=t.device, dtype=t.dtype)
+                return t + sk
+            if inject_layer == len(layers) - 1:
+                # Edge case: injecting after the final layer would be indistinguishable
+                # from the legacy post-L31 trap (zero lm_head gradient). Add the skip
+                # to the final layer's input instead so text tokens attend to it.
+                def _inject_audio_skip_pre_hook(_module, args, kwargs):
+                    if args:
+                        args_list = list(args)
+                        args_list[0] = _add_skip(args_list[0])
+                        return tuple(args_list), kwargs
+                    if "hidden_states" in kwargs:
+                        kw = dict(kwargs)
+                        kw["hidden_states"] = _add_skip(kw["hidden_states"])
+                        return args, kw
+                    return args, kwargs
+
+                inject_hook = layers[inject_layer].register_forward_pre_hook(
+                    _inject_audio_skip_pre_hook, with_kwargs=True
+                )
+            else:
+                def _inject_audio_skip_hook(_module, _inputs, output):
+                    if isinstance(output, tuple):
+                        return (_add_skip(output[0]),) + output[1:]
+                    if isinstance(output, list):
+                        out_list = list(output)
+                        out_list[0] = _add_skip(out_list[0])
+                        return out_list
+                    return _add_skip(output)
+
+                inject_hook = layers[inject_layer].register_forward_hook(_inject_audio_skip_hook)
+        try:
+            h = self.llm.model(inputs_embeds=x, attention_mask=attn_mask_4d, position_ids=pos_ids, use_cache=False, return_dict=True).last_hidden_state
+        finally:
+            if inject_hook is not None:
+                inject_hook.remove()
+        # Legacy/default v14 residual skip wire: post-Layer-31 addition only.
+        # When audio_skip_inject_layer >= 0 the temporary hook above already
+        # injected skip_seq mid-stack, so do NOT add it again after the last layer.
+        if skip_seq is not None and inject_layer < 0:
             h = h + skip_seq
 
         # Losses
