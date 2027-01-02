@@ -1,0 +1,563 @@
+{
+  "issue": "mimir-24",
+  "experiment": "Mimir v15 Fixed Confirmation: Decoupled V->A_t Head + Centered A->V_t InfoNCE (local RTX 3060)",
+  "generated_at_utc": "2027-01-02T06:06:33Z",
+  "wall_time_s": 993.2,
+  "device": {
+    "name": "NVIDIA GeForce RTX 3060",
+    "torch": "2.16.0+cu132",
+    "cuda": "13.2"
+  },
+  "config": {
+    "llm": "HuggingFaceTB/SmolLM2-135M",
+    "vision_encoder": "facebook/dinov2-with-registers-base (frozen)",
+    "audio_encoder": "microsoft/wavlm-base-plus 13-layer MLF (frozen)",
+    "audio_target_hz": 12.0,
+    "vision_tokens_per_tick": 4,
+    "vision_resampler": "fovea_v2",
+    "modality_decoupled_norm": true,
+    "delta_flow_target": true,
+    "audio_ml_target_mode": "all",
+    "audio_ml_sample_layers": 3,
+    "audio_ml_recon_weight": 0.25,
+    "audio_ml_residual_skip": true,
+    "audio_skip_inject_layer": 15,
+    "vision_state_recon": true,
+    "cross_modal_masked_state_arms": [
+      "v15_fixed"
+    ],
+    "xmodal_state_weight": 0.5,
+    "xmodal_state_nce_weight": 0.25,
+    "xmodal_state_nce_temp": 0.07,
+    "drop_text_input_prob": 0.5,
+    "state_wavlm_layers": "sampled K=audio_ml_sample_layers (3) during train; all 13 deterministic at eval",
+    "steps": 800,
+    "micro_bs": 8,
+    "grad_accum": 2,
+    "global_bs": 16,
+    "max_seq_len": 768,
+    "lr": 0.0003,
+    "lr_warmup_steps": 100,
+    "freeze_backbone_steps": 120,
+    "grad_checkpoint": false,
+    "p_drop_audio": 0.25,
+    "p_drop_vision": 0.25,
+    "v_cut_cos_thresh": 0.5,
+    "flow_noise_seed_base": 7001,
+    "surprise_noise_seed_base": 9001,
+    "shift_seconds": 2.5,
+    "shift_sign_rule": "alternating +2.5s (even clip idx) / -2.5s (odd clip idx) applied to both audio waveform and vision tick features",
+    "feature_cache": "RAM pre-extracted frozen DINOv2 patches + 13L WavLM frames (identical across all arms)",
+    "v15_fixed_arm_config": {
+      "vision_state_recon": true,
+      "cross_modal_masked_state": true,
+      "xmodal_state_weight": 0.5,
+      "xmodal_state_nce_weight": 0.5,
+      "xmodal_state_nce_temp": 0.07,
+      "drop_text_input_prob": 0.5,
+      "xmodal_v2a_separate_head": true,
+      "xmodal_a2v_centered": true
+    }
+  },
+  "dataset": {
+    "subset": {
+      "root": "data/wds_3060_pilot",
+      "total_bytes": 1329356800,
+      "note": "skip_download",
+      "total_gb": 1.329
+    },
+    "train_clips": 1500,
+    "train_per_dataset": {
+      "realtalk": 500,
+      "seamless_interaction": 500,
+      "finevideo": 500
+    },
+    "val_clips": 96,
+    "val_dataset": "realtalk_val",
+    "zero_leakage": true
+  },
+  "arms": {
+    "v15_fixed": {
+      "arm": "v15_fixed",
+      "config": {
+        "vision_state_recon": true,
+        "cross_modal_masked_state": true,
+        "xmodal_state_weight": 0.5,
+        "xmodal_state_nce_weight": 0.5,
+        "xmodal_state_nce_temp": 0.07,
+        "drop_text_input_prob": 0.5,
+        "xmodal_v2a_separate_head": true,
+        "xmodal_a2v_centered": true
+      },
+      "train": {
+        "steps": 800,
+        "micro_bs": 8,
+        "grad_accum": 2,
+        "global_bs": 16,
+        "lr": 0.0003,
+        "lr_warmup_steps": 100,
+        "freeze_backbone_steps": 120,
+        "max_seq_len": 768,
+        "grad_checkpoint": false,
+        "wall_time_s": 750.6,
+        "s_per_step": 0.938,
+        "peak_vram_gib": 6.93,
+        "final_loss": 6.28619,
+        "final_lm": 3.12516,
+        "final_v_flow": 0.60072,
+        "final_a_flow": 1.34005,
+        "final_a_recon": 0.64868,
+        "final_v2a_state": 0.87172,
+        "final_a2v_state": 0.49509,
+        "final_v2a_nce": 3.62618,
+        "final_a2v_nce": 3.11625,
+        "loss_curve": [
+          12.88418,
+          11.98438,
+          11.39425,
+          10.91936,
+          9.66778,
+          9.12739,
+          8.66921,
+          7.70753,
+          7.49048,
+          6.81565,
+          6.19368,
+          5.90393,
+          6.73437,
+          8.18541,
+          6.89651,
+          5.73422,
+          6.24802,
+          6.34571,
+          6.51978,
+          5.87188,
+          5.83642,
+          6.0823,
+          5.98214,
+          6.07014,
+          6.48443,
+          6.5823,
+          6.39891,
+          6.02586,
+          6.24356,
+          5.54398,
+          6.32903,
+          5.21371,
+          6.02085,
+          5.85873,
+          6.24187,
+          6.57397,
+          5.88279,
+          6.15668,
+          6.84918,
+          6.09157,
+          6.27306,
+          5.8065,
+          5.73387,
+          6.16249,
+          6.28309,
+          5.86983,
+          5.43564,
+          5.90852,
+          6.1496,
+          5.65519
+        ]
+      },
+      "eval": {
+        "xmodal_a2v_centered": true,
+        "a2v_target_space": "centered_clip_dynamics",
+        "ppl": {
+          "full": {
+            "ppl": 12.3858,
+            "lm_loss": 2.51655,
+            "n_clips": 96
+          },
+          "blind": {
+            "ppl": 13.07,
+            "lm_loss": 2.57032,
+            "n_clips": 96
+          },
+          "deaf": {
+            "ppl": 13.3539,
+            "lm_loss": 2.59181,
+            "n_clips": 96
+          },
+          "deaf_no_text_in": {
+            "ppl": 61.9994,
+            "lm_loss": 4.12712,
+            "n_clips": 96
+          }
+        },
+        "non_regression": {
+          "a_recon": 0.65985,
+          "v_flow": 0.58818,
+          "a_flow": 1.32496
+        },
+        "cross_modal_state": {
+          "v2a_mse": 0.23299,
+          "v2a_cos": 0.15378,
+          "a2v_mse": 0.01541,
+          "a2v_cos": 0.00889
+        },
+        "surprise": {
+          "v2a": {
+            "match_vs_swap": {
+              "mse": {
+                "pairwise_acc": 0.5417,
+                "auroc": 0.5067,
+                "mean_err_matched": 0.23299,
+                "mean_err_swapped": 0.23396,
+                "mean_mse_matched": 0.23299,
+                "mean_mse_swapped": 0.23396
+              },
+              "cosine": {
+                "pairwise_acc": 0.6354,
+                "auroc": 0.6489,
+                "mean_cos_matched": 0.15378,
+                "mean_cos_swapped": 0.14628,
+                "mean_cos_err_matched": 0.84622,
+                "mean_cos_err_swapped": 0.85372
+              }
+            },
+            "sync_vs_shift_2p5s": {
+              "mse": {
+                "pairwise_acc": 0.5521,
+                "auroc": 0.5043,
+                "mean_err_matched": 0.23299,
+                "mean_err_shifted": 0.23312,
+                "mean_mse_matched": 0.23299,
+                "mean_mse_shifted": 0.23312
+              },
+              "cosine": {
+                "pairwise_acc": 0.625,
+                "auroc": 0.5544,
+                "mean_cos_matched": 0.15378,
+                "mean_cos_shifted": 0.15146,
+                "mean_cos_err_matched": 0.84622,
+                "mean_cos_err_shifted": 0.84854
+              }
+            },
+            "n_clips": 96
+          },
+          "a2v": {
+            "match_vs_swap": {
+              "mse": {
+                "pairwise_acc": 0.6146,
+                "auroc": 0.5046,
+                "mean_err_matched": 0.01541,
+                "mean_err_swapped": 0.01545,
+                "mean_mse_matched": 0.01541,
+                "mean_mse_swapped": 0.01545
+              },
+              "cosine": {
+                "pairwise_acc": 0.6042,
+                "auroc": 0.6201,
+                "mean_cos_matched": 0.00889,
+                "mean_cos_swapped": 0.00404,
+                "mean_cos_err_matched": 0.99111,
+                "mean_cos_err_swapped": 0.99596
+              }
+            },
+            "sync_vs_shift_2p5s": {
+              "mse": {
+                "pairwise_acc": 0.7917,
+                "auroc": 0.5232,
+                "mean_err_matched": 0.01541,
+                "mean_err_shifted": 0.0155,
+                "mean_mse_matched": 0.01541,
+                "mean_mse_shifted": 0.0155
+              },
+              "cosine": {
+                "pairwise_acc": 0.7812,
+                "auroc": 0.7426,
+                "mean_cos_matched": 0.00889,
+                "mean_cos_shifted": -0.00086,
+                "mean_cos_err_matched": 0.99111,
+                "mean_cos_err_shifted": 1.00086
+              }
+            },
+            "n_clips": 96
+          }
+        },
+        "retrieval": {
+          "v2a": {
+            "clip_level": {
+              "r1": 0.0208,
+              "r5": 0.0938,
+              "n": 96,
+              "chance_r1": 0.0104
+            },
+            "within_clip_tick": {
+              "r1": 0.1495,
+              "r5": 0.437,
+              "n": 1920,
+              "chance_r1": 0.05,
+              "chance_r5": 0.25
+            }
+          },
+          "a2v": {
+            "clip_level": {
+              "r1": 0.0208,
+              "r5": 0.0521,
+              "n": 96,
+              "chance_r1": 0.0104
+            },
+            "within_clip_tick": {
+              "r1": 0.074,
+              "r5": 0.3375,
+              "n": 1920,
+              "chance_r1": 0.05,
+              "chance_r5": 0.25
+            }
+          }
+        },
+        "cross_modal_state_with_text_input": {
+          "v2a_mse": 0.23269,
+          "v2a_cos": 0.15677,
+          "a2v_mse": 0.01713,
+          "a2v_cos": 0.00881
+        },
+        "surprise_with_text_input": {
+          "v2a": {
+            "match_vs_swap": {
+              "mse": {
+                "pairwise_acc": 0.5521,
+                "auroc": 0.5078,
+                "mean_err_matched": 0.23269,
+                "mean_err_swapped": 0.23396,
+                "mean_mse_matched": 0.23269,
+                "mean_mse_swapped": 0.23396
+              },
+              "cosine": {
+                "pairwise_acc": 0.6771,
+                "auroc": 0.6989,
+                "mean_cos_matched": 0.15677,
+                "mean_cos_swapped": 0.14586,
+                "mean_cos_err_matched": 0.84323,
+                "mean_cos_err_swapped": 0.85414
+              }
+            },
+            "sync_vs_shift_2p5s": {
+              "mse": {
+                "pairwise_acc": 0.5833,
+                "auroc": 0.5065,
+                "mean_err_matched": 0.23269,
+                "mean_err_shifted": 0.23312,
+                "mean_mse_matched": 0.23269,
+                "mean_mse_shifted": 0.23312
+              },
+              "cosine": {
+                "pairwise_acc": 0.6354,
+                "auroc": 0.6224,
+                "mean_cos_matched": 0.15677,
+                "mean_cos_shifted": 0.15129,
+                "mean_cos_err_matched": 0.84323,
+                "mean_cos_err_shifted": 0.84871
+              }
+            },
+            "n_clips": 96
+          },
+          "a2v": {
+            "match_vs_swap": {
+              "mse": {
+                "pairwise_acc": 0.5938,
+                "auroc": 0.5133,
+                "mean_err_matched": 0.01713,
+                "mean_err_swapped": 0.01716,
+                "mean_mse_matched": 0.01713,
+                "mean_mse_swapped": 0.01716
+              },
+              "cosine": {
+                "pairwise_acc": 0.625,
+                "auroc": 0.5999,
+                "mean_cos_matched": 0.00881,
+                "mean_cos_swapped": 0.00446,
+                "mean_cos_err_matched": 0.99119,
+                "mean_cos_err_swapped": 0.99554
+              }
+            },
+            "sync_vs_shift_2p5s": {
+              "mse": {
+                "pairwise_acc": 0.7708,
+                "auroc": 0.5276,
+                "mean_err_matched": 0.01713,
+                "mean_err_shifted": 0.01723,
+                "mean_mse_matched": 0.01713,
+                "mean_mse_shifted": 0.01723
+              },
+              "cosine": {
+                "pairwise_acc": 0.7396,
+                "auroc": 0.751,
+                "mean_cos_matched": 0.00881,
+                "mean_cos_shifted": -0.00161,
+                "mean_cos_err_matched": 0.99119,
+                "mean_cos_err_shifted": 1.00161
+              }
+            },
+            "n_clips": 96
+          }
+        },
+        "retrieval_with_text_input": {
+          "v2a": {
+            "clip_level": {
+              "r1": 0.0104,
+              "r5": 0.0938,
+              "n": 96,
+              "chance_r1": 0.0104
+            },
+            "within_clip_tick": {
+              "r1": 0.1495,
+              "r5": 0.4531,
+              "n": 1920,
+              "chance_r1": 0.05,
+              "chance_r5": 0.25
+            }
+          },
+          "a2v": {
+            "clip_level": {
+              "r1": 0.0104,
+              "r5": 0.0729,
+              "n": 96,
+              "chance_r1": 0.0104
+            },
+            "within_clip_tick": {
+              "r1": 0.0781,
+              "r5": 0.3411,
+              "n": 1920,
+              "chance_r1": 0.05,
+              "chance_r5": 0.25
+            }
+          }
+        }
+      }
+    }
+  },
+  "mimir23_reference": {
+    "path": "/home/hungphongtrn/workspace/mimir/docs/results/mimir23_3060_xmodal_state_ab.json",
+    "arm0_control": {
+      "a_recon": 0.63773,
+      "ppl_full": 12.533,
+      "ppl_deaf_no_text_in": 196.8263,
+      "v2a_sync_acc": 0.5625,
+      "v2a_tick_r1": 0.0531,
+      "a2v_sync_acc": 0.5104,
+      "a2v_tick_r1": 0.0536
+    },
+    "arm2_shared_head": {
+      "a_recon": 0.84178,
+      "ppl_full": 12.4003,
+      "ppl_deaf_no_text_in": 61.1452,
+      "v2a_sync_acc": 0.7188,
+      "v2a_tick_r1": 0.1214,
+      "a2v_sync_acc": 0.5,
+      "a2v_tick_r1": 0.0568
+    }
+  },
+  "pass_gates_vs_mimir23": {
+    "gate1_full_a_recon_recovery": {
+      "description": "Full-mode a_recon recovers toward Arm 0 0.64 (vs Arm 2 0.842); pass if <= 0.70 and within 0.05 of Arm 0",
+      "arm0_control": 0.63773,
+      "arm2_shared_head": 0.84178,
+      "arm3_v15_fixed": 0.65985,
+      "threshold_le_0p70": true,
+      "within_0p05_of_arm0": true,
+      "passed": true
+    },
+    "gate2_pure_v2a_sync_and_tick_r1": {
+      "description": "Pure V->A_t cosine Sync vs +-2.5s Shift >= 0.72 AND within-clip Tick R@1 >= 0.12",
+      "arm2_shared_head": {
+        "sync_acc": 0.7188,
+        "tick_r1": 0.1214
+      },
+      "arm3_v15_fixed": {
+        "sync_acc": 0.625,
+        "tick_r1": 0.1495
+      },
+      "sync_threshold": 0.72,
+      "tick_r1_threshold": 0.12,
+      "sync_passed": false,
+      "tick_r1_passed": true,
+      "passed": false
+    },
+    "centered_a2v_signal_report": {
+      "description": "Honest report of whether centered A->V_t dynamics unlock >0.50 Sync vs Shift and >0.05 Tick R@1",
+      "arm2_shared_head": {
+        "sync_acc": 0.5,
+        "tick_r1": 0.0568
+      },
+      "arm3_v15_fixed_centered": {
+        "sync_acc": 0.7812,
+        "tick_r1": 0.074
+      },
+      "sync_acc_gt_0p50": true,
+      "tick_r1_gt_0p05": true
+    }
+  },
+  "delta_v15_fixed_minus_mimir23_arm0": {
+    "ppl_full": -0.1472,
+    "ppl_blind": 0.0388,
+    "ppl_deaf": 0.7384,
+    "ppl_deaf_no_text_in": -134.8269,
+    "a_recon": 0.02212,
+    "v_flow": -0.00041,
+    "a_flow": -5e-05,
+    "surprise_v2a_match_vs_swap_mse_pairwise_acc": 0.0625,
+    "surprise_v2a_match_vs_swap_mse_auroc": 0.0183,
+    "surprise_v2a_match_vs_swap_cosine_pairwise_acc": 0.125,
+    "surprise_v2a_match_vs_swap_cosine_auroc": 0.1454,
+    "surprise_v2a_sync_vs_shift_2p5s_mse_pairwise_acc": 0.0417,
+    "surprise_v2a_sync_vs_shift_2p5s_mse_auroc": -0.0152,
+    "surprise_v2a_sync_vs_shift_2p5s_cosine_pairwise_acc": 0.0625,
+    "surprise_v2a_sync_vs_shift_2p5s_cosine_auroc": 0.0399,
+    "retrieval_clip_v2a_r1": 0.0104,
+    "retrieval_clip_v2a_r5": 0.0521,
+    "retrieval_tick_v2a_r1": 0.0964,
+    "retrieval_tick_v2a_r5": 0.175,
+    "surprise_a2v_match_vs_swap_mse_pairwise_acc": 0.0938,
+    "surprise_a2v_match_vs_swap_mse_auroc": 0.0005,
+    "surprise_a2v_match_vs_swap_cosine_pairwise_acc": 0.0834,
+    "surprise_a2v_match_vs_swap_cosine_auroc": 0.115,
+    "surprise_a2v_sync_vs_shift_2p5s_mse_pairwise_acc": 0.3021,
+    "surprise_a2v_sync_vs_shift_2p5s_mse_auroc": 0.0219,
+    "surprise_a2v_sync_vs_shift_2p5s_cosine_pairwise_acc": 0.2708,
+    "surprise_a2v_sync_vs_shift_2p5s_cosine_auroc": 0.2413,
+    "retrieval_clip_a2v_r1": 0.0104,
+    "retrieval_clip_a2v_r5": 0.0,
+    "retrieval_tick_a2v_r1": 0.0204,
+    "retrieval_tick_a2v_r5": 0.0839
+  },
+  "delta_v15_fixed_minus_mimir23_arm2": {
+    "ppl_full": -0.0145,
+    "ppl_blind": 0.2724,
+    "ppl_deaf": -0.2385,
+    "ppl_deaf_no_text_in": 0.8542,
+    "a_recon": -0.18193,
+    "v_flow": 0.0006,
+    "a_flow": -0.00731,
+    "surprise_v2a_match_vs_swap_mse_pairwise_acc": -0.0208,
+    "surprise_v2a_match_vs_swap_mse_auroc": -0.0061,
+    "surprise_v2a_match_vs_swap_cosine_pairwise_acc": 0.0625,
+    "surprise_v2a_match_vs_swap_cosine_auroc": 0.0372,
+    "surprise_v2a_sync_vs_shift_2p5s_mse_pairwise_acc": -0.125,
+    "surprise_v2a_sync_vs_shift_2p5s_mse_auroc": -0.0083,
+    "surprise_v2a_sync_vs_shift_2p5s_cosine_pairwise_acc": -0.0938,
+    "surprise_v2a_sync_vs_shift_2p5s_cosine_auroc": -0.0102,
+    "retrieval_clip_v2a_r1": 0.0,
+    "retrieval_clip_v2a_r5": 0.0209,
+    "retrieval_tick_v2a_r1": 0.0281,
+    "retrieval_tick_v2a_r5": 0.0755,
+    "surprise_a2v_match_vs_swap_mse_pairwise_acc": 0.125,
+    "surprise_a2v_match_vs_swap_mse_auroc": -0.0236,
+    "surprise_a2v_match_vs_swap_cosine_pairwise_acc": 0.1146,
+    "surprise_a2v_match_vs_swap_cosine_auroc": 0.0946,
+    "surprise_a2v_sync_vs_shift_2p5s_mse_pairwise_acc": 0.3021,
+    "surprise_a2v_sync_vs_shift_2p5s_mse_auroc": 0.0229,
+    "surprise_a2v_sync_vs_shift_2p5s_cosine_pairwise_acc": 0.2812,
+    "surprise_a2v_sync_vs_shift_2p5s_cosine_auroc": 0.241,
+    "retrieval_clip_a2v_r1": 0.0104,
+    "retrieval_clip_a2v_r5": -0.0104,
+    "retrieval_tick_a2v_r1": 0.0172,
+    "retrieval_tick_a2v_r5": 0.0682
+  }
+}

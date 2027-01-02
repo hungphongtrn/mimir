@@ -1316,7 +1316,7 @@ def collate_cache(batch: List[dict], audio_num_layers: int = 1, n_a: int = 6) ->
 
 
 @torch.inference_mode()
-def eval_heldout_realtalk(model: MimirV12Live, loader: DataLoader, eot_id: int, device: torch.device, max_seq_len: int, v_cut_cos_thresh: float = 0.50, v_flow_huber_beta: float = 1.0) -> dict:
+def eval_heldout_realtalk(model: MimirV12Live, loader: DataLoader, eot_id: int, device: torch.device, max_seq_len: int, v_cut_cos_thresh: float = 0.50, v_flow_huber_beta: float = 1.0, xmodal_a2v_centered: bool = False) -> dict:
     model.eval()
     results = {}
     for name, drop_v, drop_a in [("full_VA", False, False), ("blind_A", True, False), ("deaf_V", False, True), ("text_only", True, True)]:
@@ -1335,9 +1335,10 @@ def eval_heldout_realtalk(model: MimirV12Live, loader: DataLoader, eot_id: int, 
                         a_ml13=b.get("a_ml13").to(device) if b.get("a_ml13") is not None else None,
                         v_cut_cos_thresh=v_cut_cos_thresh, v_flow_huber_beta=v_flow_huber_beta,
                         pure_text_mask=b.get("pure_text_mask"),
+                        xmodal_a2v_centered=xmodal_a2v_centered,
                     )
                 else:
-                    out = model.forward_batch(b["frames_list"], b["wavs"].to(device), b["ticks_per_clip"], b["tick_text_ids"], eot_id, drop_v_mask=dv, drop_a_mask=da, max_seq_len=max_seq_len, v_cut_cos_thresh=v_cut_cos_thresh, v_flow_huber_beta=v_flow_huber_beta, pure_text_mask=b.get("pure_text_mask"))
+                    out = model.forward_batch(b["frames_list"], b["wavs"].to(device), b["ticks_per_clip"], b["tick_text_ids"], eot_id, drop_v_mask=dv, drop_a_mask=da, max_seq_len=max_seq_len, v_cut_cos_thresh=v_cut_cos_thresh, v_flow_huber_beta=v_flow_huber_beta, pure_text_mask=b.get("pure_text_mask"), xmodal_a2v_centered=xmodal_a2v_centered)
             sum_lm += float(out["l_lm"].item()); nb += 1
             if bool(out["has_v"].item()):
                 sum_v += float(out["l_v"].item()); nv += 1
@@ -1365,6 +1366,289 @@ def eval_heldout_realtalk(model: MimirV12Live, loader: DataLoader, eot_id: int, 
             "a_skill": round(float(a_skill), 4),
         }
     return results
+
+
+def _xmodal_auroc_pairwise(pos_err: np.ndarray, neg_err: np.ndarray) -> Tuple[float, float]:
+    """Pairwise accuracy + AUROC where lower error means 'more matched'."""
+    pos = np.asarray(pos_err, dtype=np.float64)
+    neg = np.asarray(neg_err, dtype=np.float64)
+    if pos.size == 0 or neg.size == 0:
+        return 0.0, 0.0
+    pair_acc = float(np.mean(pos < neg))
+    scores = np.concatenate([-pos, -neg])
+    labels = np.concatenate([np.ones(pos.size), np.zeros(neg.size)])
+    order = np.argsort(scores, kind="mergesort")
+    ranks = np.empty_like(order, dtype=np.float64)
+    sorted_scores = scores[order]
+    i = 0
+    while i < len(scores):
+        j = i + 1
+        while j < len(scores) and sorted_scores[j] == sorted_scores[i]:
+            j += 1
+        avg_rank = 0.5 * (i + 1 + j)
+        ranks[order[i:j]] = avg_rank
+        i = j
+    n_pos = float(pos.size)
+    n_neg = float(neg.size)
+    sum_pos_ranks = float(ranks[labels == 1].sum())
+    auc = (sum_pos_ranks - n_pos * (n_pos + 1.0) / 2.0) / max(1.0, n_pos * n_neg)
+    return pair_acc, float(auc)
+
+
+def _xmodal_tick_r1(pred: np.ndarray, tgt: np.ndarray) -> Tuple[int, int, int]:
+    """Within-clip tick retrieval: returns (r1_hits, r5_hits, n_ticks)."""
+    if pred.shape[0] == 0:
+        return 0, 0, 0
+    pn = pred / np.maximum(np.linalg.norm(pred, axis=-1, keepdims=True), 1e-8)
+    tn = tgt / np.maximum(np.linalg.norm(tgt, axis=-1, keepdims=True), 1e-8)
+    sims = pn @ tn.T
+    n = int(pn.shape[0])
+    r1_hits = 0
+    r5_hits = 0
+    for t in range(n):
+        row = sims[t]
+        rank = int((row > row[t] + 1e-12).sum()) + 1
+        r1_hits += int(rank <= 1)
+        r5_hits += int(rank <= min(5, n))
+    return r1_hits, r5_hits, n
+
+
+def _xmodal_mse_cos(pred: np.ndarray, tgt: np.ndarray, mask: Optional[np.ndarray] = None) -> Tuple[float, float]:
+    if mask is None:
+        mask = np.ones(pred.shape[0], dtype=bool)
+    if pred.shape[0] == 0 or not bool(mask.any()):
+        return 0.0, 0.0
+    p = pred[mask].astype(np.float64)
+    t = tgt[mask].astype(np.float64)
+    mse = float(np.mean((p - t) ** 2))
+    pn = p / np.maximum(np.linalg.norm(p, axis=-1, keepdims=True), 1e-12)
+    tn = t / np.maximum(np.linalg.norm(t, axis=-1, keepdims=True), 1e-12)
+    cos = float(np.mean(np.sum(pn * tn, axis=-1)))
+    return mse, cos
+
+
+@torch.inference_mode()
+def evaluate_xmodal_surprise(
+    model: MimirV12Live,
+    loader: DataLoader,
+    eot_id: int,
+    device: torch.device,
+    max_seq_len: int,
+    max_clips: int = 64,
+    shift_seconds: float = 2.5,
+    xmodal_a2v_centered: bool = False,
+    nce_temp: float = 0.07,
+) -> dict:
+    """Zero-leakage live zero-shot cross-modal state surprise + within-clip tick R@1.
+
+    Strictly masks target modality input AND text input on held-out realtalk_val,
+    using deterministic +-2.5s shift (even=+2.5s, odd=-2.5s) and swap=(i+17)%N.
+    """
+    model.eval()
+    shift_ticks_mag = int(round(float(shift_seconds) / 0.5))
+    shift_samples_mag = int(round(float(shift_seconds) * 16000.0))
+    clips: List[dict] = []
+    for b in loader:
+        ticks_b = b["ticks_per_clip"]
+        B = len(ticks_b)
+        for i in range(B):
+            if len(clips) >= max_clips:
+                break
+            T = int(ticks_b[i])
+            if T <= 0:
+                continue
+            idx = len(clips)
+            shift_ticks = shift_ticks_mag if (idx % 2 == 0) else -shift_ticks_mag
+            shift_samples = shift_samples_mag if (idx % 2 == 0) else -shift_samples_mag
+            text_ids = b["tick_text_ids"][i]
+            if "v_patches_list" in b:
+                vp = b["v_patches_list"][i]
+                aml_all = b.get("a_ml13")
+                if vp is None or aml_all is None:
+                    continue
+                vp = vp[:T]
+                aml = aml_all[i][: T * model.N_A]
+                if vp.shape[0] < T or aml.shape[0] < T * model.N_A:
+                    continue
+                vp_c = vp.to(torch.float16).cpu().contiguous()
+                aml_c = aml.to(torch.float16).cpu().contiguous()
+                aml_shift_c = torch.roll(aml_c, shifts=shift_ticks * model.N_A, dims=0).contiguous()
+            else:
+                fr = b["frames_list"][i]
+                wav = b["wavs"][i][: T * 8000].to(device)
+                if fr is None or fr.shape[0] < T:
+                    continue
+                with torch.no_grad():
+                    vp, _ = model.extract_live_vision(fr[:T].to(device))
+                    aml = model.extract_live_audio_ml13(wav.unsqueeze(0), T)[0]
+                    wav_shift = torch.roll(wav, shifts=shift_samples, dims=0)
+                    aml_shift = model.extract_live_audio_ml13(wav_shift.unsqueeze(0), T)[0]
+                vp_c = vp.to(torch.float16).cpu().contiguous()
+                aml_c = aml.to(torch.float16).cpu().contiguous()
+                aml_shift_c = aml_shift.to(torch.float16).cpu().contiguous()
+            clips.append({
+                "T": T,
+                "tick_text_ids": text_ids,
+                "v_patches": vp_c,
+                "a_ml13": aml_c,
+                "a_ml13_shift": aml_shift_c,
+                "shift_ticks": shift_ticks,
+            })
+        if len(clips) >= max_clips:
+            break
+    n_val = len(clips)
+    empty_dir = {
+        "sync_acc": 0.0, "sync_auroc": 0.0, "swap_auroc": 0.0, "swap_acc": 0.0,
+        "tick_r1": 0.0, "tick_r5": 0.0, "n_clips": 0,
+    }
+    result = {"v2a": dict(empty_dir), "a2v": dict(empty_dir)}
+    if n_val < 2:
+        return result
+
+    def _audio_targets(a_ml13: torch.Tensor, T: int) -> np.ndarray:
+        normed = model.normalize_audio_ml13(a_ml13.to(device).unsqueeze(0), T)
+        # [1, T, N_A, L, 768] -> mean over N_A and all 13 layers -> [T, 768]
+        return normed[0].float().mean(dim=(1, 2)).detach().cpu().numpy()
+
+    def _vision_targets(vp: torch.Tensor, T: int) -> Tuple[np.ndarray, np.ndarray]:
+        vt = model.patches_to_flow_target(vp[:T].to(device))
+        vstate = F.layer_norm(vt.float().mean(dim=1), (768,))
+        if xmodal_a2v_centered:
+            dyn = vstate - vstate.mean(dim=0, keepdim=True)
+            norms = torch.linalg.vector_norm(dyn, dim=-1)
+            active = norms >= 1e-4
+            unit = F.normalize(dyn, dim=-1, eps=1e-6) * active.to(dyn.dtype).unsqueeze(-1)
+            return unit.detach().cpu().numpy(), active.detach().cpu().numpy()
+        active = torch.ones(T, dtype=torch.bool, device=device)
+        return vstate.detach().cpu().numpy(), active.cpu().numpy()
+
+    def _run_pred(clip: dict, drop_v: bool, drop_a: bool):
+        T = int(clip["T"])
+        dv = torch.full((1,), bool(drop_v), dtype=torch.bool, device=device)
+        da = torch.full((1,), bool(drop_a), dtype=torch.bool, device=device)
+        dt = torch.full((1,), True, dtype=torch.bool, device=device)
+        av = torch.ones((1,), dtype=torch.bool, device=device)
+        aa = torch.ones((1,), dtype=torch.bool, device=device)
+        vp = clip["v_patches"].to(device)
+        aml = clip["a_ml13"].to(device).unsqueeze(0)
+        with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=(device.type == "cuda")):
+            out = model.forward_batch(
+                None, None, [T], [clip["tick_text_ids"]], eot_id,
+                drop_v_mask=dv, drop_a_mask=da, max_seq_len=max_seq_len,
+                v_patches_list=[vp], a_ml13=aml,
+                v_cut_cos_thresh=0.50, v_flow_huber_beta=1.0,
+                v_query_div_weight=0.0,
+                cross_modal_masked_flow=False,
+                cross_modal_masked_state=True,
+                cross_modal_state_nce_weight=0.0,
+                cross_modal_state_nce_temp=float(nce_temp),
+                xmodal_a2v_centered=False,
+                return_xmodal_state_preds=True,
+                avail_v_mask=av, avail_a_mask=aa, drop_text_in_mask=dt,
+            )
+        return out["xmodal_state_preds"]
+
+    def _pred_by_tick(preds: dict, key_pred: str, key_meta: str, T: int) -> np.ndarray:
+        arr = np.full((T, 768), np.nan, dtype=np.float32)
+        p = preds[key_pred].float().detach().cpu().numpy()
+        meta = preds[key_meta].detach().cpu().numpy()
+        for row, (m, t) in enumerate(meta.reshape(-1, 2)):
+            tt = int(t)
+            if 0 <= tt < T and row < p.shape[0]:
+                arr[tt] = p[row]
+        return arr
+
+    v2a_entries: List[dict] = []
+    a2v_entries: List[dict] = []
+    preds_v2a = [_run_pred(c, False, True) for c in clips]
+    preds_a2v = [_run_pred(c, True, False) for c in clips]
+
+    for i, clip in enumerate(clips):
+        T = int(clip["T"])
+        j = (i + 17) % n_val
+        partner = clips[j]
+        # ---- V -> A_t (no audio input, no text input; targets are WavLM states) ----
+        p_v2a = _pred_by_tick(preds_v2a[i], "v2a_pred_tick", "v2a_meta", T)
+        p_mask = ~np.isnan(p_v2a[:, 0])
+        if bool(p_mask.any()):
+            tgt_a_m = _audio_targets(clip["a_ml13"], T)
+            tgt_a_s = _audio_targets(partner["a_ml13"], T)
+            tgt_a_sh = _audio_targets(clip["a_ml13_shift"], T)
+            e_v2a = {"mse": {}, "cos": {}}
+            for tag, tgt in (("matched", tgt_a_m), ("swapped", tgt_a_s), ("shifted", tgt_a_sh)):
+                mse, cos = _xmodal_mse_cos(p_v2a, tgt, p_mask)
+                e_v2a["mse"][tag] = mse
+                e_v2a["cos"][tag] = cos
+            r1, r5, nt = _xmodal_tick_r1(p_v2a[p_mask], tgt_a_m[p_mask])
+            v2a_entries.append({
+                "err": e_v2a,
+                "tick_pred": p_v2a[p_mask],
+                "tick_tgt": tgt_a_m[p_mask],
+                "r1": r1, "r5": r5, "nt": nt,
+            })
+        # ---- A -> V_t (no vision input, no text input; targets are DINOv2 states) ----
+        p_a2v = _pred_by_tick(preds_a2v[i], "a2v_pred_tick", "a2v_meta", T)
+        p_mask_v = ~np.isnan(p_a2v[:, 0])
+        if bool(p_mask_v.any()):
+            v_shift = torch.roll(clip["v_patches"], shifts=int(clip["shift_ticks"]), dims=0)
+            tgt_v = {}
+            act_v = {}
+            valid_all = True
+            for tag, vp_tag in (("matched", clip["v_patches"]), ("swapped", partner["v_patches"]), ("shifted", v_shift)):
+                tv, av = _vision_targets(vp_tag, T)
+                mask_tag = p_mask_v & av.astype(bool)
+                if not bool(mask_tag.any()):
+                    valid_all = False
+                    break
+                mse, cos = _xmodal_mse_cos(p_a2v, tv, mask_tag)
+                tgt_v[tag] = (tv, av, mask_tag, mse, cos)
+            if valid_all:
+                e_a2v = {"mse": {}, "cos": {}}
+                for tag in ("matched", "swapped", "shifted"):
+                    tv, av, mask_tag, mse, cos = tgt_v[tag]
+                    e_a2v["mse"][tag] = mse
+                    e_a2v["cos"][tag] = cos
+                tv_m, av_m, mask_m, _, _ = tgt_v["matched"]
+                r1, r5, nt = _xmodal_tick_r1(p_a2v[mask_m], tv_m[mask_m])
+                a2v_entries.append({
+                    "err": e_a2v,
+                    "tick_pred": p_a2v[mask_m],
+                    "tick_tgt": tv_m[mask_m],
+                    "r1": r1, "r5": r5, "nt": nt,
+                })
+
+    def _summarize(entries: List[dict], metric_key: str) -> dict:
+        if not entries:
+            return dict(empty_dir)
+        m_mse = np.array([e["err"]["mse"]["matched"] for e in entries], dtype=np.float64)
+        m_cos = np.array([e["err"]["cos"]["matched"] for e in entries], dtype=np.float64)
+        s_mse = np.array([e["err"]["mse"]["swapped"] for e in entries], dtype=np.float64)
+        s_cos = np.array([e["err"]["cos"]["swapped"] for e in entries], dtype=np.float64)
+        sh_mse = np.array([e["err"]["mse"]["shifted"] for e in entries], dtype=np.float64)
+        sh_cos = np.array([e["err"]["cos"]["shifted"] for e in entries], dtype=np.float64)
+        if metric_key == "cos":
+            swap_acc, swap_auc = _xmodal_auroc_pairwise(1.0 - m_cos, 1.0 - s_cos)
+            sync_acc, sync_auc = _xmodal_auroc_pairwise(1.0 - m_cos, 1.0 - sh_cos)
+        else:
+            swap_acc, swap_auc = _xmodal_auroc_pairwise(m_mse, s_mse)
+            sync_acc, sync_auc = _xmodal_auroc_pairwise(m_mse, sh_mse)
+        n_ticks = sum(int(e["nt"]) for e in entries)
+        r1 = sum(int(e["r1"]) for e in entries) / max(1, n_ticks)
+        r5 = sum(int(e["r5"]) for e in entries) / max(1, n_ticks)
+        return {
+            "sync_acc": round(float(sync_acc), 4),
+            "sync_auroc": round(float(sync_auc), 4),
+            "swap_acc": round(float(swap_acc), 4),
+            "swap_auroc": round(float(swap_auc), 4),
+            "tick_r1": round(float(r1), 4),
+            "tick_r5": round(float(r5), 4),
+            "n_clips": len(entries),
+            "n_ticks": n_ticks,
+        }
+
+    result["v2a"] = _summarize(v2a_entries, "cos")
+    result["a2v"] = _summarize(a2v_entries, "cos")
+    return result
 
 
 def compute_lr_scale(
@@ -1468,6 +1752,12 @@ def main():
     ap.add_argument("--xmodal-state-weight", type=float, default=0.5, help="Weight for v15b cross-modal masked state MSE+cos losses (default 0.5)")
     ap.add_argument("--xmodal-state-nce-weight", type=float, default=0.0, help="Weight for v15b within+cross-clip tick-level InfoNCE (default 0.0)")
     ap.add_argument("--xmodal-state-nce-temp", type=float, default=0.07, help="Temperature for v15b cross-modal state tick InfoNCE (default 0.07)")
+    ap.add_argument("--xmodal-v2a-separate-head", action="store_true", default=False, help="v15: decouple Deaf-mode V->A_t state prediction + InfoNCE into dedicated xmodal_v2a_state_head MLP (never touches Full-mode audio_ml_recon_head; default OFF)")
+    ap.add_argument("--xmodal-a2v-centered", action="store_true", default=False, help="v15: center A->V_t visual state targets per clip (subtract clip mean, L2-normalize, skip frozen ticks; default OFF)")
+    ap.add_argument("--xmodal-v2a-nce-weight", type=float, default=None, help="v15: independent V->A_t tick InfoNCE weight (default None -> falls back to --xmodal-state-nce-weight)")
+    ap.add_argument("--xmodal-val-max-clips", type=int, default=64, help="Max realtalk_val clips for live zero-shot cross-modal val (default 64)")
+    ap.add_argument("--xmodal-a2v-nce-weight", type=float, default=None, help="v15: independent A->V_t tick InfoNCE weight (default None -> falls back to --xmodal-state-nce-weight)")
+    ap.add_argument("--leading-space-text", action="store_true", default=False, help="v15: WDS tokenize_tick_text prepends natural BPE leading spaces to non-first ticks (default OFF for v14/v14.5 bit-identical compat)")
     ap.add_argument("--log-every", type=int, default=25, help="Log train running averages every N steps (default 25)")
     ap.add_argument("--save-every", type=int, default=0, help="Also save checkpoint every N steps (0=save only on --eval-every / final step)")
     # ---- Standardized Mimir WebDataset (raw MP4+FLAC+JSON, live frozen encoders) ----
@@ -1522,6 +1812,14 @@ def main():
         raise ValueError("--xmodal-state-weight must be >= 0")
     if args.xmodal_state_nce_weight < 0.0:
         raise ValueError("--xmodal-state-nce-weight must be >= 0")
+    if args.xmodal_v2a_nce_weight is None:
+        args.xmodal_v2a_nce_weight = args.xmodal_state_nce_weight
+    if args.xmodal_a2v_nce_weight is None:
+        args.xmodal_a2v_nce_weight = args.xmodal_state_nce_weight
+    if args.xmodal_v2a_nce_weight < 0.0:
+        raise ValueError("--xmodal-v2a-nce-weight must be >= 0")
+    if args.xmodal_a2v_nce_weight < 0.0:
+        raise ValueError("--xmodal-a2v-nce-weight must be >= 0")
     if args.xmodal_state_nce_temp <= 0.0:
         raise ValueError("--xmodal-state-nce-temp must be > 0")
     if args.vision_state_recon and not args.cross_modal_masked_state:
@@ -1617,9 +1915,10 @@ def main():
             world_size=world_size,
             seed=42,
             refresh_interval_s=args.wds_refresh_s,
+            preserve_leading_space=args.leading_space_text,
         )
         if is_main:
-            print(f"[MIMIR v12 LIVE] WDS train datasets={dict(train_ds.weights)} samples~{len(train_ds)} refresh={train_ds.refresh_interval_s}s", flush=True)
+            print(f"[MIMIR v12 LIVE] WDS train datasets={dict(train_ds.weights)} samples~{len(train_ds)} refresh={train_ds.refresh_interval_s}s leading_space={args.leading_space_text}", flush=True)
         # Validation: explicit --wds-val-dir / --wds-val-hf-repo, else realtalk_val from the same source.
         val_wds_dir = args.wds_val_dir or (args.wds_dir if args.wds_dir else None)
         val_wds_hf = args.wds_val_hf_repo or (args.wds_hf_repo if not args.wds_val_dir else None)
@@ -1636,6 +1935,7 @@ def main():
                     world_size=1,
                     seed=42,
                     refresh_interval_s=0.0,
+                    preserve_leading_space=args.leading_space_text,
                 )
                 if is_main:
                     print(f"[MIMIR v12 LIVE] WDS val realtalk_val samples~{len(val_ds)}", flush=True)
@@ -1716,6 +2016,7 @@ def main():
         audio_ml_residual_skip=args.audio_ml_residual_skip,
         audio_skip_inject_layer=args.audio_skip_inject_layer,
         vision_state_recon=args.vision_state_recon,
+        xmodal_v2a_separate_head=args.xmodal_v2a_separate_head,
         encoder_dtype=torch.bfloat16 if device.type == "cuda" else torch.float32,
     ).to(device)
     if device.type == "cpu":
@@ -1884,6 +2185,7 @@ def main():
                         cross_modal_masked_state=args.cross_modal_masked_state,
                         cross_modal_state_nce_weight=args.xmodal_state_nce_weight,
                         cross_modal_state_nce_temp=args.xmodal_state_nce_temp,
+                        xmodal_a2v_centered=args.xmodal_a2v_centered,
                     )
                 else:
                     out = model.forward_batch(
@@ -1902,6 +2204,7 @@ def main():
                         cross_modal_masked_state=args.cross_modal_masked_state,
                         cross_modal_state_nce_weight=args.xmodal_state_nce_weight,
                         cross_modal_state_nce_temp=args.xmodal_state_nce_temp,
+                        xmodal_a2v_centered=args.xmodal_a2v_centered,
                     )
                 a_flow_total = out["l_a"]
                 if args.a_flow_horizon_ticks > 0:
@@ -1929,14 +2232,24 @@ def main():
                         xms_terms.append(out["l_a2v_state"])
                     if xms_terms:
                         loss = loss + args.xmodal_state_weight * (sum(xms_terms) / len(xms_terms))
-                    if args.xmodal_state_nce_weight > 0.0:
-                        xmn_terms = []
-                        if bool(out["has_v2a_nce"].item()):
-                            xmn_terms.append(out["l_v2a_nce"])
-                        if bool(out["has_a2v_nce"].item()):
-                            xmn_terms.append(out["l_a2v_nce"])
-                        if xmn_terms:
-                            loss = loss + args.xmodal_state_nce_weight * (sum(xmn_terms) / len(xmn_terms))
+                    if (
+                        args.xmodal_v2a_nce_weight == args.xmodal_state_nce_weight
+                        and args.xmodal_a2v_nce_weight == args.xmodal_state_nce_weight
+                    ):
+                        # Legacy combined path (bit-identical when both flags fall back).
+                        if args.xmodal_state_nce_weight > 0.0:
+                            xmn_terms = []
+                            if bool(out["has_v2a_nce"].item()):
+                                xmn_terms.append(out["l_v2a_nce"])
+                            if bool(out["has_a2v_nce"].item()):
+                                xmn_terms.append(out["l_a2v_nce"])
+                            if xmn_terms:
+                                loss = loss + args.xmodal_state_nce_weight * (sum(xmn_terms) / len(xmn_terms))
+                    else:
+                        if args.xmodal_v2a_nce_weight > 0.0 and bool(out["has_v2a_nce"].item()):
+                            loss = loss + args.xmodal_v2a_nce_weight * out["l_v2a_nce"]
+                        if args.xmodal_a2v_nce_weight > 0.0 and bool(out["has_a2v_nce"].item()):
+                            loss = loss + args.xmodal_a2v_nce_weight * out["l_a2v_nce"]
                 # DDP unused-param safety guard
                 if world_size > 1:
                     loss = loss + 0.0 * sum(p.sum() for p in model.parameters() if p.requires_grad)
@@ -2067,17 +2380,40 @@ def main():
         do_eval = (step % args.eval_every == 0 or step == args.steps)
         do_save = do_eval or (args.save_every > 0 and step % args.save_every == 0)
         ev = None
+        xmodal_ev = None
         if do_eval and is_main:
+            xmodal_loader = None
             if cache_mode:
                 val_root = cache_root / "realtalk_val"
                 vds = CacheValDataset(val_root, num_ticks=args.num_ticks)
                 if len(vds) > 0:
                     vloader = DataLoader(vds, batch_size=args.micro_bs, shuffle=False, num_workers=0, pin_memory=True, collate_fn=cache_collate)
-                    ev = eval_heldout_realtalk(model, vloader, eot_id, device, args.max_seq_len, v_cut_cos_thresh=args.v_cut_cos_thresh, v_flow_huber_beta=args.v_flow_huber_beta)
+                    ev = eval_heldout_realtalk(model, vloader, eot_id, device, args.max_seq_len, v_cut_cos_thresh=args.v_cut_cos_thresh, v_flow_huber_beta=args.v_flow_huber_beta, xmodal_a2v_centered=args.xmodal_a2v_centered)
+                    xmodal_loader = vloader
                 else:
                     print(f"[v12 VAL step={step}] WARNING: no realtalk_val shards in {val_root} yet; skipping validation", flush=True)
             elif val_ds is not None and len(val_ds) > 0:
-                ev = eval_heldout_realtalk(model, val_loader, eot_id, device, args.max_seq_len, v_cut_cos_thresh=args.v_cut_cos_thresh, v_flow_huber_beta=args.v_flow_huber_beta)
+                ev = eval_heldout_realtalk(model, val_loader, eot_id, device, args.max_seq_len, v_cut_cos_thresh=args.v_cut_cos_thresh, v_flow_huber_beta=args.v_flow_huber_beta, xmodal_a2v_centered=args.xmodal_a2v_centered)
+                xmodal_loader = val_loader
+            if args.cross_modal_masked_state and xmodal_loader is not None:
+                try:
+                    t_xm = time.time()
+                    xmodal_ev = evaluate_xmodal_surprise(
+                        model, xmodal_loader, eot_id, device, args.max_seq_len,
+                        max_clips=min(64, int(args.xmodal_val_max_clips)),
+                        shift_seconds=2.5,
+                        xmodal_a2v_centered=args.xmodal_a2v_centered,
+                        nce_temp=args.xmodal_state_nce_temp,
+                    )
+                    print(
+                        f"[v12 XMODAL VAL step={step}] ({time.time()-t_xm:.1f}s, n={xmodal_ev['v2a'].get('n_clips', 0)}) | "
+                        f"V2A sync_acc={xmodal_ev['v2a']['sync_acc']:.4f} swap_auroc={xmodal_ev['v2a']['swap_auroc']:.4f} tick_r1={xmodal_ev['v2a']['tick_r1']:.4f} | "
+                        f"A2V sync_acc={xmodal_ev['a2v']['sync_acc']:.4f} tick_r1={xmodal_ev['a2v']['tick_r1']:.4f}",
+                        flush=True,
+                    )
+                except Exception as e:
+                    print(f"[v12 XMODAL VAL step={step}] WARNING: cross-modal live validation failed: {e}", flush=True)
+                    xmodal_ev = None
         if is_main and ev is not None:
             last_ev = ev
             print(f"\n[v12 VAL step={step}] Full={ev['full_VA']} | Blind={ev['blind_A']} | Deaf={ev['deaf_V']} | Text={ev['text_only']}\n", flush=True)
@@ -2094,6 +2430,19 @@ def main():
                 }
                 if "a_recon" in ev["full_VA"]:
                     val_log["val/a_recon"] = ev["full_VA"]["a_recon"]
+                if xmodal_ev is not None:
+                    val_log.update({
+                        "val/xmodal_v2a_sync_acc": xmodal_ev["v2a"]["sync_acc"],
+                        "val/xmodal_v2a_swap_auroc": xmodal_ev["v2a"]["swap_auroc"],
+                        "val/xmodal_v2a_tick_r1": xmodal_ev["v2a"]["tick_r1"],
+                        "val/xmodal_v2a_tick_r5": xmodal_ev["v2a"]["tick_r5"],
+                        "val/xmodal_v2a_sync_auroc": xmodal_ev["v2a"]["sync_auroc"],
+                        "val/xmodal_v2a_swap_acc": xmodal_ev["v2a"]["swap_acc"],
+                        "val/xmodal_a2v_sync_acc": xmodal_ev["a2v"]["sync_acc"],
+                        "val/xmodal_a2v_swap_auroc": xmodal_ev["a2v"]["swap_auroc"],
+                        "val/xmodal_a2v_tick_r1": xmodal_ev["a2v"]["tick_r1"],
+                        "val/xmodal_a2v_tick_r5": xmodal_ev["a2v"]["tick_r5"],
+                    })
                 wb.log(val_log, step=step)
         if is_main and do_save:
             out_dir.mkdir(parents=True, exist_ok=True)
@@ -2128,6 +2477,11 @@ def main():
                     "xmodal_state_weight": args.xmodal_state_weight,
                     "xmodal_state_nce_weight": args.xmodal_state_nce_weight,
                     "xmodal_state_nce_temp": args.xmodal_state_nce_temp,
+                    "xmodal_v2a_separate_head": args.xmodal_v2a_separate_head,
+                    "xmodal_a2v_centered": args.xmodal_a2v_centered,
+                    "xmodal_v2a_nce_weight": args.xmodal_v2a_nce_weight,
+                    "xmodal_a2v_nce_weight": args.xmodal_a2v_nce_weight,
+                    "leading_space_text": args.leading_space_text,
                     "audio_tokens_per_tick": model.N_A,
                     "vision_tokens_per_tick": model.N_V,
                     "sensory_tokens_per_tick": model.N_SENSORY,

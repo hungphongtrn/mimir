@@ -381,14 +381,31 @@ def make_backend(
 # ---------------------------------------------------------------------------
 # Sample builders (tokenization happens on the fly)
 # ---------------------------------------------------------------------------
-def tokenize_tick_text(tok, tick_text: Sequence[str], num_ticks: int) -> List[List[int]]:
+def tokenize_tick_text(
+    tok,
+    tick_text: Sequence[str],
+    num_ticks: int,
+    preserve_leading_space: bool = False,
+) -> List[List[int]]:
+    """Tokenize raw per-tick text strings into token-id chunks.
+
+    When preserve_leading_space=False (default, legacy v12/v14/v14.5 behavior)
+    every tick string is encoded exactly as stored. When True, non-first words/
+    ticks get a natural BPE leading space (matching SmolLM2's word-boundary
+    tokenization of concatenated text) without stripping any stored whitespace.
+    """
     out: List[List[int]] = []
+    emitted_text = False
     for t in range(int(num_ticks)):
         s = str(tick_text[t]) if t < len(tick_text) and tick_text[t] is not None else ""
         if not s.strip():
             out.append([])
-        else:
-            out.append([int(x) for x in tok.encode(s, add_special_tokens=False)])
+            continue
+        if preserve_leading_space:
+            if emitted_text and not s[0].isspace():
+                s = " " + s
+            emitted_text = True
+        out.append([int(x) for x in tok.encode(s, add_special_tokens=False)])
     return out
 
 
@@ -413,7 +430,13 @@ def _decode_meta_media(meta: dict, raw: dict, *, mp4_size: int = 224) -> Tuple[O
     return frames, wav
 
 
-def build_pretrain_sample(raw: dict, tok, *, mp4_size: int = 224) -> Optional[dict]:
+def build_pretrain_sample(
+    raw: dict,
+    tok,
+    *,
+    mp4_size: int = 224,
+    preserve_leading_space: bool = False,
+) -> Optional[dict]:
     meta = raw.get("meta")
     if not isinstance(meta, dict):
         return None
@@ -428,7 +451,9 @@ def build_pretrain_sample(raw: dict, tok, *, mp4_size: int = 224) -> Optional[di
         return None
     frames, wav = _decode_meta_media(meta, raw, mp4_size=mp4_size)
     tick_strings = list(meta.get("tick_text") or [])
-    tick_ids = tokenize_tick_text(tok, tick_strings, num_ticks)
+    tick_ids = tokenize_tick_text(
+        tok, tick_strings, num_ticks, preserve_leading_space=preserve_leading_space
+    )
     has_v = bool(meta.get("has_vision", False)) and frames is not None
     has_a = bool(meta.get("has_audio", False)) and wav is not None
     ds = str(meta.get("dataset", ""))
@@ -1184,12 +1209,14 @@ class MimirWdsPretrainDataset(_WdsBaseDataset):
         mp4_size: int = 224,
         backend=None,
         refresh_interval_s: float = 60.0,
+        preserve_leading_space: bool = False,
     ):
         if tokenizer is None:
             raise ValueError("MimirWdsPretrainDataset requires a tokenizer")
         self.tok = tokenizer
         self.num_ticks = int(num_ticks)
         self.mp4_size = int(mp4_size)
+        self.preserve_leading_space = bool(preserve_leading_space)
         super().__init__(
             wds_dir=wds_dir,
             hf_repo=hf_repo,
@@ -1209,7 +1236,10 @@ class MimirWdsPretrainDataset(_WdsBaseDataset):
         )
 
     def _build_sample(self, raw: dict) -> Optional[dict]:
-        return build_pretrain_sample(raw, self.tok, mp4_size=self.mp4_size)
+        return build_pretrain_sample(
+            raw, self.tok, mp4_size=self.mp4_size,
+            preserve_leading_space=self.preserve_leading_space,
+        )
 
 
 class MimirWdsValDataset(MimirWdsPretrainDataset):

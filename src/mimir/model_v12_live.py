@@ -357,6 +357,12 @@ def resolve_model_config(ckpt: dict) -> dict:
     else:
         vision_state_recon = any(k.startswith("vision_state_recon_head.") for k in state_keys)
 
+    has_sep_head, raw_sep_head = pick_has("xmodal_v2a_separate_head")
+    if has_sep_head:
+        xmodal_v2a_separate_head = bool(raw_sep_head)
+    else:
+        xmodal_v2a_separate_head = any(k.startswith("xmodal_v2a_state_head.") for k in state_keys)
+
     return {
         "llm": str(llm),
         "vision_resampler": resolve_resampler_version(ck),
@@ -380,6 +386,7 @@ def resolve_model_config(ckpt: dict) -> dict:
         "audio_skip_inject_layer": audio_skip_inject_layer,
         "contiguous_text": contiguous_text,
         "vision_state_recon": vision_state_recon,
+        "xmodal_v2a_separate_head": xmodal_v2a_separate_head,
     }
 
 
@@ -563,6 +570,7 @@ class MimirV12Live(nn.Module):
         audio_ml_residual_skip: bool = False,
         audio_skip_inject_layer: int = -1,
         vision_state_recon: bool = False,
+        xmodal_v2a_separate_head: bool = False,
         encoder_dtype: Optional[torch.dtype] = None,
     ):
         super().__init__()
@@ -628,6 +636,7 @@ class MimirV12Live(nn.Module):
         self.cross_modal_infonce_weight = float(cross_modal_infonce_weight or 0.0)
         self.pair_swap_weight = float(pair_swap_weight or 0.0)
         self.vision_state_recon = bool(vision_state_recon)
+        self.xmodal_v2a_separate_head = bool(xmodal_v2a_separate_head)
 
         # 1. Frozen live self-supervised encoders (bf16, no_grad).
         # Consumer mode (load_frozen_encoders=False) skips both encoders completely
@@ -680,6 +689,7 @@ class MimirV12Live(nn.Module):
         self.audio_layer_emb = None
         self.audio_horizon_emb = None
         self.audio_ml_recon_head = None
+        self.xmodal_v2a_state_head = None
         self.vision_state_recon_head = None
         self.audio_skip_proj = None
         self.audio_skip_norm = None
@@ -708,6 +718,18 @@ class MimirV12Live(nn.Module):
         else:
             self.audio_conv = nn.Conv1d(768, 768, kernel_size=3, stride=2, padding=1)
             self.audio_proj = nn.Sequential(nn.LayerNorm(768), nn.SiLU(), nn.Linear(768, self.d_model))
+
+        # Optional v15b decoupled V->A_t cross-modal state head. When enabled,
+        # Deaf-mode V->A_t state prediction + tick InfoNCE use ONLY this MLP,
+        # never touching Full-mode audio_ml_recon_head (keeps a_recon intact).
+        if self.xmodal_v2a_separate_head:
+            L_v2a = max(1, int(self.audio_num_layers))
+            self.xmodal_v2a_state_head = nn.Sequential(
+                nn.LayerNorm(self.d_model),
+                nn.Linear(self.d_model, self.d_model),
+                nn.GELU(),
+                nn.Linear(self.d_model, L_v2a * 768),
+            )
 
         # Optional v15 cross-modal masked STATE head: predict current normalized
         # DINOv2 pooled visual state V_t from masked vision hidden states.
@@ -1226,6 +1248,7 @@ class MimirV12Live(nn.Module):
         cross_modal_masked_state: bool = False,
         cross_modal_state_nce_weight: float = 0.0,
         cross_modal_state_nce_temp: float = 0.07,
+        xmodal_a2v_centered: bool = False,
         return_xmodal_state_preds: bool = False,
     ) -> Dict[str, torch.Tensor]:
         """Apply Foveal Resampler + Conv1D, pack [S x D], run Transformer & Flow.
@@ -1241,6 +1264,8 @@ class MimirV12Live(nn.Module):
             masked V<->A<->W cross-modal predictive flow (default OFF).
           - v15b cross_modal_masked_state / cross_modal_state_nce_weight / temp:
             masked current-state prediction V->A_t, A->V_t + tick InfoNCE (default OFF).
+          - xmodal_a2v_centered: center A->V_t visual state targets per clip
+            (V_t - mean(V_clip), L2-normalized, skipping frozen ticks) (default OFF).
         """
         if a_ml13 is None and a_ml13_12hz is not None:
             a_ml13 = a_ml13_12hz
@@ -1272,6 +1297,7 @@ class MimirV12Live(nn.Module):
         cross_modal_state_nce_temp = float(cross_modal_state_nce_temp or 0.07)
         if cross_modal_state_nce_temp <= 0.0:
             raise ValueError(f"cross_modal_state_nce_temp must be > 0, got {cross_modal_state_nce_temp}")
+        xmodal_a2v_centered = bool(xmodal_a2v_centered)
         return_xmodal_state_preds = bool(return_xmodal_state_preds)
 
         def _as_bool_list(x) -> List[bool]:
@@ -1448,6 +1474,28 @@ class MimirV12Live(nn.Module):
             v_state_tgt_flat = F.layer_norm(v_tgt_flat.float().mean(dim=1), (768,))
         else:
             v_state_tgt_flat = v_tgt_flat.float().new_zeros((0, 768))
+        # Optional v15 clip-centered visual dynamics targets for A->V_t:
+        # subtract the clip mean (removes static room/clothing) and L2-normalize;
+        # ticks whose residual norm is < 1e-4 (frozen frames) are skipped cleanly.
+        v_state_dyn_flat = None
+        v_state_dyn_active = None
+        if xmodal_a2v_centered and v_state_tgt_flat.numel() > 0:
+            v_state_dyn_flat = torch.zeros_like(v_state_tgt_flat)
+            v_state_dyn_active = torch.zeros(v_state_tgt_flat.shape[0], device=device, dtype=torch.bool)
+            for bi in range(B):
+                sl = v_slices[bi]
+                if sl is None:
+                    continue
+                s0, s1 = int(sl[0]), int(sl[1])
+                if s1 <= s0:
+                    continue
+                clip_v = v_state_tgt_flat[s0:s1].float()
+                dyn = clip_v - clip_v.mean(dim=0, keepdim=True)
+                dyn_norm = torch.linalg.vector_norm(dyn, dim=-1)
+                active = dyn_norm >= 1e-4
+                dyn_unit = F.normalize(dyn, dim=-1, eps=1e-6) * active.to(dyn.dtype).unsqueeze(-1)
+                v_state_dyn_flat[s0:s1] = dyn_unit.to(v_state_dyn_flat.dtype)
+                v_state_dyn_active[s0:s1] = active
 
         # 3. Pack unified [B, S, D] sequence
         emb_layer = self.llm.get_input_embeddings()
@@ -1653,6 +1701,14 @@ class MimirV12Live(nn.Module):
                             and t < v_clip_tgt.shape[0]
                             and v_sl is not None
                             and (v_sl[0] + t) < v_state_tgt_flat.shape[0]
+                            and (
+                                (not xmodal_a2v_centered)
+                                or (
+                                    v_state_dyn_active is not None
+                                    and (v_sl[0] + t) < v_state_dyn_active.shape[0]
+                                    and bool(v_state_dyn_active[v_sl[0] + t].item())
+                                )
+                            )
                         ):
                             state_a2v_pos.append((bi, t, pos, v_sl[0] + t))
                         if (
@@ -1987,15 +2043,20 @@ class MimirV12Live(nn.Module):
                 state_ml_layers = sel_ml_layers if self.training else list(range(self.audio_num_layers))
             else:
                 state_ml_layers = [self.audio_num_layers - 1]
+            v2a_state_head = (
+                self.xmodal_v2a_state_head
+                if self.xmodal_v2a_separate_head
+                else self.audio_ml_recon_head
+            )
             if (
-                self.audio_ml_recon_head is not None
+                v2a_state_head is not None
                 and audio_ml_norm_all is not None
                 and state_v2a_pos
             ):
                 conds_a = torch.cat(
                     [h[bi, st : st + self.N_A] for bi, _t, st in state_v2a_pos], dim=0
                 ).float()
-                pred_a = self.audio_ml_recon_head(conds_a).view(
+                pred_a = v2a_state_head(conds_a).view(
                     len(state_v2a_pos), self.N_A, self.audio_num_layers, 768
                 )
                 tgt_a = torch.stack(
@@ -2026,8 +2087,13 @@ class MimirV12Live(nn.Module):
                     dim=0,
                 )
                 pred_v = self.vision_state_recon_head(conds_v)
+                tgt_src = (
+                    v_state_dyn_flat
+                    if (xmodal_a2v_centered and v_state_dyn_flat is not None)
+                    else v_state_tgt_flat
+                )
                 tgt_v = torch.stack(
-                    [v_state_tgt_flat[gi].float() for _bi, _t, _st, gi in state_a2v_pos], dim=0
+                    [tgt_src[gi].float() for _bi, _t, _st, gi in state_a2v_pos], dim=0
                 ).detach()
                 mse_v = F.mse_loss(pred_v, tgt_v)
                 cos_v = F.cosine_similarity(pred_v, tgt_v, dim=-1).mean()

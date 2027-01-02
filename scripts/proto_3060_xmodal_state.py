@@ -324,7 +324,12 @@ def pre_extract_clips(args, device: torch.device, tokenizer) -> Tuple[List[dict]
 # ---------------------------------------------------------------------------
 # 3. Model / batching / training helpers
 # ---------------------------------------------------------------------------
-def build_model(args, device: torch.device, vision_state_recon: bool = False) -> MimirV12Live:
+def build_model(
+    args,
+    device: torch.device,
+    vision_state_recon: bool = False,
+    xmodal_v2a_separate_head: bool = False,
+) -> MimirV12Live:
     model = MimirV12Live(
         hf_model_name=args.llm,
         grad_checkpoint=bool(args.grad_checkpoint),
@@ -343,6 +348,7 @@ def build_model(args, device: torch.device, vision_state_recon: bool = False) ->
         audio_ml_residual_skip=True,
         audio_skip_inject_layer=15,
         vision_state_recon=bool(vision_state_recon),
+        xmodal_v2a_separate_head=bool(xmodal_v2a_separate_head),
         encoder_dtype=torch.bfloat16,
     ).to(device)
     return model
@@ -378,6 +384,7 @@ def _single_forward(
     cross_modal_state: bool = False,
     nce_weight: float = 0.0,
     nce_temp: float = 0.07,
+    xmodal_a2v_centered: bool = False,
     return_xmodal_state_preds: bool = False,
     seed: Optional[int] = None,
     max_seq_len: int = 768,
@@ -408,6 +415,7 @@ def _single_forward(
             cross_modal_masked_state=bool(cross_modal_state),
             cross_modal_state_nce_weight=float(nce_weight),
             cross_modal_state_nce_temp=float(nce_temp),
+            xmodal_a2v_centered=bool(xmodal_a2v_centered),
             return_xmodal_state_preds=bool(return_xmodal_state_preds),
         )
     return out
@@ -452,7 +460,11 @@ def train_arm(
     torch.cuda.manual_seed_all(args.seed)
     random.seed(args.seed)
     np.random.seed(args.seed)
-    model = build_model(args, device, vision_state_recon=bool(arm_cfg.get("vision_state_recon", False)))
+    model = build_model(
+        args, device,
+        vision_state_recon=bool(arm_cfg.get("vision_state_recon", False)),
+        xmodal_v2a_separate_head=bool(arm_cfg.get("xmodal_v2a_separate_head", False)),
+    )
     eot_id = int(tokenizer.eos_token_id if tokenizer.eos_token_id is not None else 0)
 
     llm_p = [p for n, p in model.named_parameters() if n.startswith("llm.")]
@@ -493,12 +505,14 @@ def train_arm(
     if args.wandb_mode != "disabled":
         try:
             import wandb
+            issue_tag = "mimir-24" if arm_name == "v15_fixed" else "mimir-23"
+            wb_tag = "mimir24" if arm_name == "v15_fixed" else "mimir23"
             wb = wandb.init(
                 project="mimir",
-                name=f"mimir23-3060-{arm_name}",
+                name=f"{wb_tag}-3060-{arm_name}",
                 mode=args.wandb_mode,
                 config={**vars(args), **arm_cfg},
-                tags=["mimir-23", "v15b-xmodal-state", "3060-ab", arm_name],
+                tags=[issue_tag, "v15b-xmodal-state", "3060-ab", arm_name],
                 reinit=True,
             )
         except Exception as e:
@@ -552,6 +566,7 @@ def train_arm(
                     cross_modal_masked_state=arm_cfg["cross_modal_masked_state"],
                     cross_modal_state_nce_weight=arm_cfg["xmodal_state_nce_weight"],
                     cross_modal_state_nce_temp=arm_cfg["xmodal_state_nce_temp"],
+                    xmodal_a2v_centered=bool(arm_cfg.get("xmodal_a2v_centered", False)),
                     avail_v_mask=is_rt,
                     avail_a_mask=torch.ones(B, dtype=torch.bool, device=device),
                     drop_text_in_mask=drop_text,
@@ -649,7 +664,10 @@ def train_arm(
     train_time_s = time.time() - t_train
     peak_vram = torch.cuda.max_memory_allocated(device) / 1024**3 if device.type == "cuda" else 0.0
 
-    eval_res = evaluate_arm(model, val_clips, args, device, eot_id)
+    eval_res = evaluate_arm(
+        model, val_clips, args, device, eot_id,
+        xmodal_a2v_centered=bool(arm_cfg.get("xmodal_a2v_centered", False)),
+    )
     if wb is not None:
         ppl = eval_res["ppl"]
         nr = eval_res["non_regression"]
@@ -780,6 +798,7 @@ def evaluate_arm(
     args,
     device: torch.device,
     eot_id: int,
+    xmodal_a2v_centered: bool = False,
 ) -> dict:
     model.eval()
     n_val = len(val_clips)
@@ -806,6 +825,7 @@ def evaluate_arm(
                     drop_v=cond["drop_v"], drop_a=cond["drop_a"],
                     drop_text_in=cond["drop_text_in"], cross_modal=False,
                     cross_modal_state=False, max_seq_len=max_seq_len,
+                    xmodal_a2v_centered=xmodal_a2v_centered,
                 )
                 lm_losses.append(float(out["l_lm"].item()))
                 if cond_name == "full":
@@ -894,6 +914,7 @@ def evaluate_arm(
                         drop_v=False, drop_a=True, drop_text_in=drop_text_in,
                         cross_modal=False, cross_modal_state=True, nce_weight=0.0,
                         nce_temp=args.xmodal_state_nce_temp,
+                        xmodal_a2v_centered=xmodal_a2v_centered,
                         return_xmodal_state_preds=True,
                         seed=args.surprise_seed + i, max_seq_len=max_seq_len,
                     )
@@ -922,6 +943,7 @@ def evaluate_arm(
                         drop_v=True, drop_a=False, drop_text_in=drop_text_in,
                         cross_modal=False, cross_modal_state=True, nce_weight=0.0,
                         nce_temp=args.xmodal_state_nce_temp,
+                        xmodal_a2v_centered=xmodal_a2v_centered,
                         return_xmodal_state_preds=True,
                         seed=args.surprise_seed + i, max_seq_len=max_seq_len,
                     )
@@ -993,6 +1015,8 @@ def evaluate_arm(
         }
 
     return {
+        "xmodal_a2v_centered": bool(xmodal_a2v_centered),
+        "a2v_target_space": "centered_clip_dynamics" if xmodal_a2v_centered else "raw_layer_norm_state",
         "ppl": ppl_res,
         "non_regression": {
             "a_recon": round(float(np.mean(full_recon_vals)) if full_recon_vals else 0.0, 5),
@@ -1098,7 +1122,9 @@ def _delta_summary(a: dict, b: dict) -> dict:
 def parse_args(argv=None):
     ap = argparse.ArgumentParser(description="Mimir v15b 3060 Cross-Modal Masked STATE + Tick InfoNCE A/B")
     ap.add_argument("--data-dir", default="data/wds_3060_pilot")
-    ap.add_argument("--out-json", default="docs/results/mimir23_3060_xmodal_state_ab.json")
+    ap.add_argument("--out-json", default=None, help="Output JSON path (default: mimir23 A/B or mimir24 v15_fixed confirmation path)")
+    ap.add_argument("--arms", default="all", choices=["all", "v15_fixed"], help="Which arm set to run: all (mimir-23 3-arm A/B) or v15_fixed (only fixed v15 arm 3)")
+    ap.add_argument("--single-arm-v15-fixed", action="store_true", default=False, help="Alias for --arms v15_fixed")
     ap.add_argument("--llm", default="HuggingFaceTB/SmolLM2-135M")
     ap.add_argument("--hf-token-file", default=None, help="Optional path to HF token file for private subset download")
     ap.add_argument("--steps", type=int, default=800)
@@ -1157,7 +1183,9 @@ def main():
     preextract_peak = torch.cuda.max_memory_allocated(device) / 1024**3 if device.type == "cuda" else 0.0
     log(f"Pre-extraction done: {split_meta} (peak {preextract_peak:.2f} GiB)")
 
-    arm_cfgs = {
+    if args.single_arm_v15_fixed:
+        args.arms = "v15_fixed"
+    all_arm_cfgs = {
         "control_unimodal": {
             "vision_state_recon": True,  # present but unused for Arm 0
             "cross_modal_masked_state": False,
@@ -1165,6 +1193,8 @@ def main():
             "xmodal_state_nce_weight": 0.0,
             "xmodal_state_nce_temp": args.xmodal_state_nce_temp,
             "drop_text_input_prob": 0.0,
+            "xmodal_v2a_separate_head": False,
+            "xmodal_a2v_centered": False,
         },
         "xmodal_state_mse": {
             "vision_state_recon": True,
@@ -1173,6 +1203,8 @@ def main():
             "xmodal_state_nce_weight": 0.0,
             "xmodal_state_nce_temp": args.xmodal_state_nce_temp,
             "drop_text_input_prob": args.drop_text_input_prob,
+            "xmodal_v2a_separate_head": False,
+            "xmodal_a2v_centered": False,
         },
         "xmodal_state_nce": {
             "vision_state_recon": True,
@@ -1181,8 +1213,24 @@ def main():
             "xmodal_state_nce_weight": args.xmodal_state_nce_weight,
             "xmodal_state_nce_temp": args.xmodal_state_nce_temp,
             "drop_text_input_prob": args.drop_text_input_prob,
+            "xmodal_v2a_separate_head": False,
+            "xmodal_a2v_centered": False,
+        },
+        "v15_fixed": {
+            "vision_state_recon": True,
+            "cross_modal_masked_state": True,
+            "xmodal_state_weight": 0.5,
+            "xmodal_state_nce_weight": 0.5,
+            "xmodal_state_nce_temp": args.xmodal_state_nce_temp,
+            "drop_text_input_prob": args.drop_text_input_prob,
+            "xmodal_v2a_separate_head": True,
+            "xmodal_a2v_centered": True,
         },
     }
+    if args.arms == "v15_fixed":
+        arm_cfgs = {"v15_fixed": all_arm_cfgs["v15_fixed"]}
+    else:
+        arm_cfgs = {k: all_arm_cfgs[k] for k in ("control_unimodal", "xmodal_state_mse", "xmodal_state_nce")}
     arms_results = {}
     for arm_name, cfg in arm_cfgs.items():
         log(f"=== Training arm: {arm_name} (steps={args.steps}, micro_bs={args.micro_bs}, grad_accum={args.grad_accum}) ===")
@@ -1199,9 +1247,20 @@ def main():
         if scratch.exists():
             shutil.rmtree(scratch, ignore_errors=True)
 
+    is_v15_fixed = args.arms == "v15_fixed"
+    if args.out_json:
+        out_json_path = Path(args.out_json)
+    elif is_v15_fixed:
+        out_json_path = Path("docs/results/mimir24_3060_v15_fixed_confirm.json")
+    else:
+        out_json_path = Path("docs/results/mimir23_3060_xmodal_state_ab.json")
     results = {
-        "issue": "mimir-23",
-        "experiment": "Mimir v15 Prototype B: Cross-Modal Masked STATE Prediction + Tick InfoNCE A/B (local RTX 3060)",
+        "issue": "mimir-24" if is_v15_fixed else "mimir-23",
+        "experiment": (
+            "Mimir v15 Fixed Confirmation: Decoupled V->A_t Head + Centered A->V_t InfoNCE (local RTX 3060)"
+            if is_v15_fixed
+            else "Mimir v15 Prototype B: Cross-Modal Masked STATE Prediction + Tick InfoNCE A/B (local RTX 3060)"
+        ),
         "generated_at_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "wall_time_s": round(time.time() - t_all, 1),
         "device": {
@@ -1224,7 +1283,7 @@ def main():
             "audio_ml_residual_skip": True,
             "audio_skip_inject_layer": 15,
             "vision_state_recon": True,
-            "cross_modal_masked_state_arms": ["xmodal_state_mse", "xmodal_state_nce"],
+            "cross_modal_masked_state_arms": list(arm_cfgs.keys()),
             "xmodal_state_weight": args.xmodal_state_weight,
             "xmodal_state_nce_weight": args.xmodal_state_nce_weight,
             "xmodal_state_nce_temp": args.xmodal_state_nce_temp,
@@ -1257,17 +1316,91 @@ def main():
             "zero_leakage": True,
         },
         "arms": arms_results,
-        "delta_arm1_minus_arm0": _delta_summary(
-            arms_results["control_unimodal"], arms_results["xmodal_state_mse"]
-        ),
-        "delta_arm2_minus_arm1": _delta_summary(
-            arms_results["xmodal_state_mse"], arms_results["xmodal_state_nce"]
-        ),
-        "delta_arm2_minus_arm0": _delta_summary(
-            arms_results["control_unimodal"], arms_results["xmodal_state_nce"]
-        ),
     }
-    out_path = Path(args.out_json)
+    if is_v15_fixed:
+        results["config"]["v15_fixed_arm_config"] = arm_cfgs["v15_fixed"]
+        ref_path = ROOT / "docs/results/mimir23_3060_xmodal_state_ab.json"
+        if ref_path.exists():
+            try:
+                ref = json.loads(ref_path.read_text(encoding="utf-8"))
+                a0 = ref["arms"]["control_unimodal"]
+                a2 = ref["arms"]["xmodal_state_nce"]
+                a3 = arms_results["v15_fixed"]
+                ar0 = a0["eval"]["non_regression"]["a_recon"]
+                ar2 = a2["eval"]["non_regression"]["a_recon"]
+                ar3 = a3["eval"]["non_regression"]["a_recon"]
+                a2v2_sync = a2["eval"]["surprise"]["a2v"]["sync_vs_shift_2p5s"]["cosine"]["pairwise_acc"]
+                a2v3_sync = a3["eval"]["surprise"]["a2v"]["sync_vs_shift_2p5s"]["cosine"]["pairwise_acc"]
+                a2v2_r1 = a2["eval"]["retrieval"]["a2v"]["within_clip_tick"]["r1"]
+                a2v3_r1 = a3["eval"]["retrieval"]["a2v"]["within_clip_tick"]["r1"]
+                v2a2_sync = a2["eval"]["surprise"]["v2a"]["sync_vs_shift_2p5s"]["cosine"]["pairwise_acc"]
+                v2a3_sync = a3["eval"]["surprise"]["v2a"]["sync_vs_shift_2p5s"]["cosine"]["pairwise_acc"]
+                v2a2_r1 = a2["eval"]["retrieval"]["v2a"]["within_clip_tick"]["r1"]
+                v2a3_r1 = a3["eval"]["retrieval"]["v2a"]["within_clip_tick"]["r1"]
+                results["mimir23_reference"] = {
+                    "path": str(ref_path),
+                    "arm0_control": {
+                        "a_recon": ar0,
+                        "ppl_full": a0["eval"]["ppl"]["full"]["ppl"],
+                        "ppl_deaf_no_text_in": a0["eval"]["ppl"]["deaf_no_text_in"]["ppl"],
+                        "v2a_sync_acc": a0["eval"]["surprise"]["v2a"]["sync_vs_shift_2p5s"]["cosine"]["pairwise_acc"],
+                        "v2a_tick_r1": a0["eval"]["retrieval"]["v2a"]["within_clip_tick"]["r1"],
+                        "a2v_sync_acc": a0["eval"]["surprise"]["a2v"]["sync_vs_shift_2p5s"]["cosine"]["pairwise_acc"],
+                        "a2v_tick_r1": a0["eval"]["retrieval"]["a2v"]["within_clip_tick"]["r1"],
+                    },
+                    "arm2_shared_head": {
+                        "a_recon": ar2,
+                        "ppl_full": a2["eval"]["ppl"]["full"]["ppl"],
+                        "ppl_deaf_no_text_in": a2["eval"]["ppl"]["deaf_no_text_in"]["ppl"],
+                        "v2a_sync_acc": v2a2_sync,
+                        "v2a_tick_r1": v2a2_r1,
+                        "a2v_sync_acc": a2v2_sync,
+                        "a2v_tick_r1": a2v2_r1,
+                    },
+                }
+                results["pass_gates_vs_mimir23"] = {
+                    "gate1_full_a_recon_recovery": {
+                        "description": "Full-mode a_recon recovers toward Arm 0 0.64 (vs Arm 2 0.842); pass if <= 0.70 and within 0.05 of Arm 0",
+                        "arm0_control": ar0,
+                        "arm2_shared_head": ar2,
+                        "arm3_v15_fixed": ar3,
+                        "threshold_le_0p70": bool(ar3 <= 0.70),
+                        "within_0p05_of_arm0": bool(abs(ar3 - ar0) <= 0.05),
+                        "passed": bool(ar3 <= 0.70 and abs(ar3 - ar0) <= 0.05),
+                    },
+                    "gate2_pure_v2a_sync_and_tick_r1": {
+                        "description": "Pure V->A_t cosine Sync vs +-2.5s Shift >= 0.72 AND within-clip Tick R@1 >= 0.12",
+                        "arm2_shared_head": {"sync_acc": v2a2_sync, "tick_r1": v2a2_r1},
+                        "arm3_v15_fixed": {"sync_acc": v2a3_sync, "tick_r1": v2a3_r1},
+                        "sync_threshold": 0.72,
+                        "tick_r1_threshold": 0.12,
+                        "sync_passed": bool(v2a3_sync >= 0.72),
+                        "tick_r1_passed": bool(v2a3_r1 >= 0.12),
+                        "passed": bool(v2a3_sync >= 0.72 and v2a3_r1 >= 0.12),
+                    },
+                    "centered_a2v_signal_report": {
+                        "description": "Honest report of whether centered A->V_t dynamics unlock >0.50 Sync vs Shift and >0.05 Tick R@1",
+                        "arm2_shared_head": {"sync_acc": a2v2_sync, "tick_r1": a2v2_r1},
+                        "arm3_v15_fixed_centered": {"sync_acc": a2v3_sync, "tick_r1": a2v3_r1},
+                        "sync_acc_gt_0p50": bool(a2v3_sync > 0.50),
+                        "tick_r1_gt_0p05": bool(a2v3_r1 > 0.05),
+                    },
+                }
+                results["delta_v15_fixed_minus_mimir23_arm0"] = _delta_summary(a0, a3)
+                results["delta_v15_fixed_minus_mimir23_arm2"] = _delta_summary(a2, a3)
+            except Exception as e:
+                log(f"WARNING: could not compute mimir-23 reference gates: {e}")
+    else:
+        results["delta_arm1_minus_arm0"] = _delta_summary(
+            arms_results["control_unimodal"], arms_results["xmodal_state_mse"]
+        )
+        results["delta_arm2_minus_arm1"] = _delta_summary(
+            arms_results["xmodal_state_mse"], arms_results["xmodal_state_nce"]
+        )
+        results["delta_arm2_minus_arm0"] = _delta_summary(
+            arms_results["control_unimodal"], arms_results["xmodal_state_nce"]
+        )
+    out_path = out_json_path
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text(json.dumps(results, indent=2), encoding="utf-8")
     log(f"Saved {out_path} ({out_path.stat().st_size} bytes) in {results['wall_time_s']}s total")
