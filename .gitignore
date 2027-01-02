@@ -4,6 +4,7 @@ __pycache__/
 data/features/
 data/val_clips/
 data/raw_tmp/
+data/wds_3060_pilot/
 checkpoints/
 .cache/
 *.mp4

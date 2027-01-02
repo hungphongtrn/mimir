@@ -1459,6 +1459,10 @@ def main():
     ap.add_argument("--audio-ml-sample-layers", type=int, default=3, help="Layers sampled per step for --audio-ml-target-mode all (default 3)")
     ap.add_argument("--audio-ml-recon-weight", type=float, default=0.0, help="Weight for current-tick 13-layer WavLM reconstruction MSE (0=off)")
     ap.add_argument("--audio-ml-residual-skip", action="store_true", default=False, help="Learned residual skip wire around LLM for audio tokens")
+    ap.add_argument("--audio-skip-inject-layer", type=int, default=-1, help="Inject audio residual skip mid-stack after this LLM layer (-1=legacy post-L31)")
+    ap.add_argument("--cross-modal-masked-flow", action="store_true", default=False, help="v15: train masked V->dA and A->dV cross-modal predictive flow (default OFF)")
+    ap.add_argument("--xmodal-flow-weight", type=float, default=0.5, help="Weight for v15 cross-modal masked flow losses (default 0.5)")
+    ap.add_argument("--drop-text-input-prob", type=float, default=0.0, help="v15: probability to mask prior word input embeddings on A/V-dropped clips (default 0.0)")
     ap.add_argument("--log-every", type=int, default=25, help="Log train running averages every N steps (default 25)")
     ap.add_argument("--save-every", type=int, default=0, help="Also save checkpoint every N steps (0=save only on --eval-every / final step)")
     # ---- Standardized Mimir WebDataset (raw MP4+FLAC+JSON, live frozen encoders) ----
@@ -1505,6 +1509,12 @@ def main():
         raise ValueError("--audio-ml-recon-weight must be >= 0")
     if args.audio_ml_residual_skip and args.audio_num_layers < 2:
         raise ValueError("--audio-ml-residual-skip requires --audio-num-layers >= 2")
+    if args.audio_skip_inject_layer < -1:
+        raise ValueError("--audio-skip-inject-layer must be -1 or >= 0")
+    if args.xmodal_flow_weight < 0.0:
+        raise ValueError("--xmodal-flow-weight must be >= 0")
+    if not (0.0 <= args.drop_text_input_prob <= 1.0):
+        raise ValueError("--drop-text-input-prob must be in [0, 1]")
     if args.log_every < 1:
         raise ValueError("--log-every must be >= 1")
     if args.save_every < 0:
@@ -1691,6 +1701,7 @@ def main():
         audio_ml_sample_layers=args.audio_ml_sample_layers,
         audio_ml_recon_weight=args.audio_ml_recon_weight,
         audio_ml_residual_skip=args.audio_ml_residual_skip,
+        audio_skip_inject_layer=args.audio_skip_inject_layer,
         encoder_dtype=torch.bfloat16 if device.type == "cuda" else torch.float32,
     ).to(device)
     if device.type == "cpu":
@@ -1769,6 +1780,8 @@ def main():
     win_inf = deque(maxlen=25)
     win_pair = deque(maxlen=25)
     win_ar = deque(maxlen=25)
+    win_v2a = deque(maxlen=25)
+    win_a2v = deque(maxlen=25)
     last_ev = None
 
     for step in range(start_step + 1, args.steps + 1):
@@ -1806,9 +1819,9 @@ def main():
         opt.param_groups[1]["lr"] = lr_adapter
 
         opt.zero_grad(set_to_none=True)
-        acc = {"lm": 0.0, "v": 0.0, "a": 0.0, "a_h": 0.0, "a_recon": 0.0, "v_cut": 0.0, "v_div": 0.0, "inf": 0.0, "pair": 0.0}
+        acc = {"lm": 0.0, "v": 0.0, "a": 0.0, "a_h": 0.0, "a_recon": 0.0, "v_cut": 0.0, "v_div": 0.0, "inf": 0.0, "pair": 0.0, "v2a": 0.0, "a2v": 0.0}
         n_lm = 0; n_v = 0; n_a = 0; n_a_h = 0; n_a_recon = 0; n_v_cut = 0
-        n_drop_a = 0; n_drop_v = 0; n_samples = 0
+        n_drop_a = 0; n_drop_v = 0; n_samples = 0; n_v2a = 0; n_a2v = 0
         for _ in range(args.grad_accum):
             try:
                 b = next(it)
@@ -1825,6 +1838,12 @@ def main():
             n_drop_a += int(drop_a.sum().item())
             n_drop_v += int(drop_v.sum().item())
             n_samples += B
+            drop_text_in = None
+            if args.drop_text_input_prob > 0.0:
+                dropped_av = is_rt & (drop_a | drop_v)
+                drop_text_in = dropped_av & (torch.rand(B, device=device) < args.drop_text_input_prob)
+            avail_v_mask = is_rt
+            avail_a_mask = (~b["drop_a"].to(device)).bool()
 
             with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=(device.type == "cuda")):
                 if cache_mode:
@@ -1839,6 +1858,10 @@ def main():
                         v_query_div_weight=args.v_query_div_weight,
                         a_flow_horizon_ticks=args.a_flow_horizon_ticks,
                         pure_text_mask=b.get("pure_text_mask"),
+                        cross_modal_masked_flow=args.cross_modal_masked_flow,
+                        avail_v_mask=avail_v_mask,
+                        avail_a_mask=avail_a_mask,
+                        drop_text_in_mask=drop_text_in,
                     )
                 else:
                     out = model.forward_batch(
@@ -1850,6 +1873,10 @@ def main():
                         v_query_div_weight=args.v_query_div_weight,
                         a_flow_horizon_ticks=args.a_flow_horizon_ticks,
                         pure_text_mask=b.get("pure_text_mask"),
+                        cross_modal_masked_flow=args.cross_modal_masked_flow,
+                        avail_v_mask=avail_v_mask,
+                        avail_a_mask=avail_a_mask,
+                        drop_text_in_mask=drop_text_in,
                     )
                 a_flow_total = out["l_a"]
                 if args.a_flow_horizon_ticks > 0:
@@ -1861,6 +1888,14 @@ def main():
                     loss = loss + args.cross_modal_infonce_weight * out["l_infonce"]
                 if args.pair_swap_weight > 0.0:
                     loss = loss + args.pair_swap_weight * out["l_pair_swap"]
+                if args.cross_modal_masked_flow:
+                    xm_terms = []
+                    if bool(out["has_v2a"].item()):
+                        xm_terms.append(out["l_v2a"])
+                    if bool(out["has_a2v"].item()):
+                        xm_terms.append(out["l_a2v"])
+                    if xm_terms:
+                        loss = loss + args.xmodal_flow_weight * (sum(xm_terms) / len(xm_terms))
                 # DDP unused-param safety guard
                 if world_size > 1:
                     loss = loss + 0.0 * sum(p.sum() for p in model.parameters() if p.requires_grad)
@@ -1881,6 +1916,11 @@ def main():
                 acc["inf"] += float(out["l_infonce"].item())
             if args.pair_swap_weight > 0.0:
                 acc["pair"] += float(out["l_pair_swap"].item())
+            if args.cross_modal_masked_flow:
+                if bool(out["has_v2a"].item()):
+                    acc["v2a"] += float(out["l_v2a"].item()); n_v2a += 1
+                if bool(out["has_a2v"].item()):
+                    acc["a2v"] += float(out["l_a2v"].item()); n_a2v += 1
 
         if world_size > 1:
             for p in model.parameters():
@@ -1908,6 +1948,10 @@ def main():
         win_drop_v.append(n_drop_v / max(1, n_samples))
         win_inf.append(acc["inf"] / max(1, n_lm))
         win_pair.append(acc["pair"] / max(1, n_lm))
+        if n_v2a:
+            win_v2a.append(acc["v2a"] / n_v2a)
+        if n_a2v:
+            win_a2v.append(acc["a2v"] / n_a2v)
         if is_main and args.log_every > 0 and step % args.log_every == 0:
             el = time.time() - t0
             log_lm = sum(win_lm) / max(1, len(win_lm))
@@ -1921,6 +1965,8 @@ def main():
             log_drop_v = sum(win_drop_v) / max(1, len(win_drop_v))
             log_inf = sum(win_inf) / max(1, len(win_inf))
             log_pair = sum(win_pair) / max(1, len(win_pair))
+            log_v2a = sum(win_v2a) / max(1, len(win_v2a)) if win_v2a else 0.0
+            log_a2v = sum(win_a2v) / max(1, len(win_a2v)) if win_a2v else 0.0
             horizon_s = f" | a_flow_h={log_a_h:.4f}" if args.a_flow_horizon_ticks > 0 else ""
             recon_s = f" | a_recon={log_a_recon:.4f}" if args.audio_ml_recon_weight > 0.0 else ""
             aux_s = ""
@@ -1928,6 +1974,8 @@ def main():
                 aux_s += f" | infonce={log_inf:.4f}"
             if args.pair_swap_weight > 0.0:
                 aux_s += f" | pair_swap={log_pair:.4f}"
+            if args.cross_modal_masked_flow:
+                aux_s += f" | v2a_flow={log_v2a:.4f} | a2v_flow={log_a2v:.4f}"
             print(f"[v12] step={step:4d}/{args.steps} | lm={log_lm:.4f} | v_flow={log_v:.4f} | a_flow={log_a:.4f}{horizon_s}{recon_s} | v_cut={log_v_cut:.4f} | v_div={log_v_div:.4f}{aux_s} | drop_a={log_drop_a:.3f} | drop_v={log_drop_v:.3f} | lr_bb={lr_bb:.2e} | lr_adapter={lr_adapter:.2e} | bb={bb_status} | {el:.1f}s ({el/max(1, step - steps_at_start):.2f}s/st)", flush=True)
             if wb is not None:
                 log_obj = {"train/lm_loss": log_lm, "train/v_flow": log_v, "train/a_flow": log_a, "train/v_cut_frac": log_v_cut, "train/v_query_div": log_v_div, "train/drop_audio_frac": log_drop_a, "train/drop_vision_frac": log_drop_v, "train/lr": lr_adapter, "train/lr_bb": lr_bb, "train/lr_adapter": lr_adapter}
@@ -1939,6 +1987,9 @@ def main():
                     log_obj["train/infonce"] = log_inf
                 if args.pair_swap_weight > 0.0:
                     log_obj["train/pair_swap"] = log_pair
+                if args.cross_modal_masked_flow:
+                    log_obj["train/v2a_flow"] = log_v2a
+                    log_obj["train/a2v_flow"] = log_a2v
                 wb.log(log_obj, step=step)
 
         do_eval = (step % args.eval_every == 0 or step == args.steps)
@@ -1996,6 +2047,10 @@ def main():
                     "audio_ml_sample_layers": args.audio_ml_sample_layers,
                     "audio_ml_recon_weight": args.audio_ml_recon_weight,
                     "audio_ml_residual_skip": args.audio_ml_residual_skip,
+                    "audio_skip_inject_layer": args.audio_skip_inject_layer,
+                    "cross_modal_masked_flow": args.cross_modal_masked_flow,
+                    "xmodal_flow_weight": args.xmodal_flow_weight,
+                    "drop_text_input_prob": args.drop_text_input_prob,
                     "audio_tokens_per_tick": model.N_A,
                     "vision_tokens_per_tick": model.N_V,
                     "sensory_tokens_per_tick": model.N_SENSORY,

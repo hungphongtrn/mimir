@@ -1,0 +1,472 @@
+{
+  "issue": "mimir-21",
+  "experiment": "Mimir v15 Cross-Modal Masked Predictive Flow A/B (local RTX 3060)",
+  "generated_at_utc": "2027-01-02T04:17:07Z",
+  "wall_time_s": 2115.1,
+  "device": {
+    "name": "NVIDIA GeForce RTX 3060",
+    "torch": "2.16.0+cu132",
+    "cuda": "13.2"
+  },
+  "config": {
+    "llm": "HuggingFaceTB/SmolLM2-135M",
+    "vision_encoder": "facebook/dinov2-with-registers-base (frozen)",
+    "audio_encoder": "microsoft/wavlm-base-plus 13-layer MLF (frozen)",
+    "audio_target_hz": 12.0,
+    "vision_tokens_per_tick": 4,
+    "vision_resampler": "fovea_v2",
+    "modality_decoupled_norm": true,
+    "delta_flow_target": true,
+    "audio_ml_target_mode": "all",
+    "audio_ml_sample_layers": 3,
+    "audio_ml_recon_weight": 0.25,
+    "audio_ml_residual_skip": true,
+    "audio_skip_inject_layer": 15,
+    "steps": 1000,
+    "micro_bs": 4,
+    "grad_accum": 4,
+    "global_bs": 16,
+    "max_seq_len": 768,
+    "lr": 0.0003,
+    "freeze_backbone_steps": 150,
+    "grad_checkpoint": false,
+    "p_drop_audio": 0.25,
+    "p_drop_vision": 0.25,
+    "xmodal_flow_weight": 0.5,
+    "drop_text_input_prob": 0.5,
+    "v_cut_cos_thresh": 0.5,
+    "flow_noise_seed_base": 7001,
+    "surprise_noise_seed_base": 9001,
+    "shift_seconds": 2.5,
+    "shift_sign_rule": "alternating +2.5s (even clip idx) / -2.5s (odd clip idx)",
+    "feature_cache": "RAM pre-extracted frozen DINOv2 patches + 13L WavLM frames (both arms identical)"
+  },
+  "dataset": {
+    "subset": {
+      "root": "data/wds_3060_pilot",
+      "total_bytes": 1329356800,
+      "total_gb": 1.329,
+      "per_dataset": {
+        "finevideo": {
+          "shards": 10,
+          "clips_in_metadata": 1284,
+          "files": [
+            "train-000090-p2.tar",
+            "train-000125-p2.tar",
+            "train-000156-p2.tar",
+            "train-000176-p2.tar",
+            "train-000181-p2.tar",
+            "train-000233-p2.tar",
+            "train-000279-p2.tar",
+            "train-000313-p2.tar",
+            "train-000321-p2.tar",
+            "train-000179.tar"
+          ]
+        },
+        "realtalk": {
+          "shards": 2,
+          "clips_in_metadata": 2000,
+          "files": [
+            "train-000021.tar",
+            "train-000028.tar"
+          ]
+        },
+        "realtalk_val": {
+          "shards": 1,
+          "clips_in_metadata": 96,
+          "files": [
+            "val-000000.tar"
+          ]
+        },
+        "seamless_interaction": {
+          "shards": 10,
+          "clips_in_metadata": 1765,
+          "files": [
+            "train-000007.tar",
+            "train-000044.tar",
+            "train-000063.tar",
+            "train-000068.tar",
+            "train-000072.tar",
+            "train-000073.tar",
+            "train-000078.tar",
+            "train-000095.tar",
+            "train-000101.tar",
+            "train-000114.tar"
+          ]
+        }
+      }
+    },
+    "train_clips": 510,
+    "train_per_dataset": {
+      "realtalk": 170,
+      "seamless_interaction": 170,
+      "finevideo": 170
+    },
+    "val_clips": 96,
+    "val_dataset": "realtalk_val",
+    "zero_leakage": true
+  },
+  "arms": {
+    "control_unimodal": {
+      "arm": "control_unimodal",
+      "config": {
+        "cross_modal_masked_flow": false,
+        "xmodal_flow_weight": 0.5,
+        "drop_text_input_prob": 0.0
+      },
+      "train": {
+        "steps": 1000,
+        "micro_bs": 4,
+        "grad_accum": 4,
+        "global_bs": 16,
+        "lr": 0.0003,
+        "lr_warmup_steps": 100,
+        "freeze_backbone_steps": 150,
+        "max_seq_len": 768,
+        "grad_checkpoint": false,
+        "wall_time_s": 937.61,
+        "s_per_step": 0.938,
+        "peak_vram_gib": 3.946,
+        "final_loss": 2.16998,
+        "final_lm": 1.06201,
+        "final_v_flow": 0.5927,
+        "final_a_flow": 1.3177,
+        "final_a_recon": 0.6054,
+        "final_v2a_flow": 0.0,
+        "final_a2v_flow": 0.0,
+        "loss_curve": [
+          10.52987,
+          9.79346,
+          10.0438,
+          7.07012,
+          5.6059,
+          5.40188,
+          4.86104,
+          4.3747,
+          4.36661,
+          4.6153,
+          4.18039,
+          3.85192,
+          4.0846,
+          3.49201,
+          3.83711,
+          3.50289,
+          3.92795,
+          3.42389,
+          2.89535,
+          3.37177,
+          3.76149,
+          3.52681,
+          3.13543,
+          3.09058,
+          3.01125,
+          3.05642,
+          2.79362,
+          2.90685,
+          2.66991,
+          2.87532,
+          2.47586,
+          2.31499,
+          2.5439,
+          2.92952,
+          2.30486,
+          2.44066,
+          2.78754,
+          2.46462,
+          2.02276,
+          1.88832,
+          2.28108,
+          2.23603,
+          2.05857,
+          2.13467,
+          2.07124,
+          1.97106,
+          1.9902,
+          2.71008,
+          2.08875,
+          2.26235
+        ]
+      },
+      "eval": {
+        "ppl": {
+          "full": {
+            "ppl": 63.4966,
+            "lm_loss": 4.15099,
+            "n_clips": 96
+          },
+          "blind": {
+            "ppl": 61.6205,
+            "lm_loss": 4.12099,
+            "n_clips": 96
+          },
+          "deaf": {
+            "ppl": 14.0656,
+            "lm_loss": 2.64373,
+            "n_clips": 96
+          },
+          "deaf_no_text_in": {
+            "ppl": 312.4855,
+            "lm_loss": 5.74456,
+            "n_clips": 96
+          }
+        },
+        "cross_modal_flow": {
+          "v2a": 1.39352,
+          "a2v": 0.59628,
+          "v2a_copy": 1.0,
+          "a2v_copy": 0.99015,
+          "v2a_skill": -0.3935,
+          "a2v_skill": 0.3978,
+          "a_recon": 0.63554
+        },
+        "surprise": {
+          "v2a": {
+            "match_vs_swap": {
+              "pairwise_acc": 0.5104,
+              "auroc": 0.5053,
+              "mean_err_matched": 1.3942,
+              "mean_err_swapped": 1.39489
+            },
+            "sync_vs_shift_2p5s": {
+              "pairwise_acc": 0.4896,
+              "auroc": 0.4975,
+              "mean_err_matched": 1.3942,
+              "mean_err_shifted": 1.39404
+            },
+            "n_clips": 96
+          },
+          "a2v": {
+            "match_vs_swap": {
+              "pairwise_acc": 0.5417,
+              "auroc": 0.5035,
+              "mean_err_matched": 0.59676,
+              "mean_err_swapped": 0.59711
+            },
+            "sync_vs_shift_2p5s": {
+              "pairwise_acc": 0.5625,
+              "auroc": 0.5093,
+              "mean_err_matched": 0.59676,
+              "mean_err_shifted": 0.597
+            },
+            "n_clips": 96
+          }
+        },
+        "retrieval": {
+          "clip_level": {
+            "v2a": {
+              "r1": 0.3333,
+              "r5": 0.6146,
+              "n": 96
+            },
+            "a2v": {
+              "r1": 0.2708,
+              "r5": 0.5625,
+              "n": 96
+            }
+          },
+          "tick_level": {
+            "v2a": {
+              "r1": 0.2245,
+              "r5": 0.5943,
+              "n": 1920
+            },
+            "a2v": {
+              "r1": 0.3781,
+              "r5": 0.7885,
+              "n": 1920
+            }
+          }
+        }
+      }
+    },
+    "xmodal_masked_flow": {
+      "arm": "xmodal_masked_flow",
+      "config": {
+        "cross_modal_masked_flow": true,
+        "xmodal_flow_weight": 0.5,
+        "drop_text_input_prob": 0.5
+      },
+      "train": {
+        "steps": 1000,
+        "micro_bs": 4,
+        "grad_accum": 4,
+        "global_bs": 16,
+        "lr": 0.0003,
+        "lr_warmup_steps": 100,
+        "freeze_backbone_steps": 150,
+        "max_seq_len": 768,
+        "grad_checkpoint": false,
+        "wall_time_s": 982.2,
+        "s_per_step": 0.982,
+        "peak_vram_gib": 3.981,
+        "final_loss": 2.85132,
+        "final_lm": 1.30447,
+        "final_v_flow": 0.59215,
+        "final_a_flow": 1.31688,
+        "final_a_recon": 0.59966,
+        "final_v2a_flow": 1.31987,
+        "final_a2v_flow": 0.48722,
+        "loss_curve": [
+          12.01358,
+          9.9719,
+          8.94148,
+          7.47662,
+          6.2131,
+          6.08885,
+          5.55811,
+          5.44185,
+          5.00996,
+          5.63033,
+          5.24675,
+          4.16332,
+          4.99179,
+          4.34405,
+          5.01021,
+          4.39037,
+          5.20339,
+          3.8612,
+          3.76858,
+          4.2727,
+          4.36848,
+          3.98367,
+          3.76925,
+          4.36401,
+          3.81222,
+          3.92401,
+          3.51415,
+          3.61093,
+          3.40139,
+          3.78144,
+          3.12504,
+          2.90536,
+          3.50592,
+          3.61646,
+          2.85649,
+          2.99125,
+          3.64431,
+          3.28085,
+          2.33518,
+          2.4099,
+          2.88846,
+          2.92642,
+          2.70747,
+          2.91813,
+          2.75974,
+          2.52686,
+          2.45508,
+          3.64094,
+          3.13776,
+          3.08482
+        ]
+      },
+      "eval": {
+        "ppl": {
+          "full": {
+            "ppl": 62.095,
+            "lm_loss": 4.12867,
+            "n_clips": 96
+          },
+          "blind": {
+            "ppl": 55.0715,
+            "lm_loss": 4.00863,
+            "n_clips": 96
+          },
+          "deaf": {
+            "ppl": 14.8147,
+            "lm_loss": 2.69562,
+            "n_clips": 96
+          },
+          "deaf_no_text_in": {
+            "ppl": 64.6278,
+            "lm_loss": 4.16864,
+            "n_clips": 96
+          }
+        },
+        "cross_modal_flow": {
+          "v2a": 1.32857,
+          "a2v": 0.58677,
+          "v2a_copy": 1.0,
+          "a2v_copy": 0.99015,
+          "v2a_skill": -0.3286,
+          "a2v_skill": 0.4074,
+          "a_recon": 0.64151
+        },
+        "surprise": {
+          "v2a": {
+            "match_vs_swap": {
+              "pairwise_acc": 0.4792,
+              "auroc": 0.5082,
+              "mean_err_matched": 1.32899,
+              "mean_err_swapped": 1.32943
+            },
+            "sync_vs_shift_2p5s": {
+              "pairwise_acc": 0.5104,
+              "auroc": 0.5011,
+              "mean_err_matched": 1.32899,
+              "mean_err_shifted": 1.32924
+            },
+            "n_clips": 96
+          },
+          "a2v": {
+            "match_vs_swap": {
+              "pairwise_acc": 0.5312,
+              "auroc": 0.5034,
+              "mean_err_matched": 0.58722,
+              "mean_err_swapped": 0.58738
+            },
+            "sync_vs_shift_2p5s": {
+              "pairwise_acc": 0.5417,
+              "auroc": 0.5013,
+              "mean_err_matched": 0.58722,
+              "mean_err_shifted": 0.58726
+            },
+            "n_clips": 96
+          }
+        },
+        "retrieval": {
+          "clip_level": {
+            "v2a": {
+              "r1": 0.4271,
+              "r5": 0.6562,
+              "n": 96
+            },
+            "a2v": {
+              "r1": 0.1667,
+              "r5": 0.4688,
+              "n": 96
+            }
+          },
+          "tick_level": {
+            "v2a": {
+              "r1": 0.2896,
+              "r5": 0.6776,
+              "n": 1920
+            },
+            "a2v": {
+              "r1": 0.4016,
+              "r5": 0.7651,
+              "n": 1920
+            }
+          }
+        }
+      }
+    }
+  },
+  "delta_arm1_minus_arm0": {
+    "ppl_full": -1.4016,
+    "ppl_blind": -6.549,
+    "ppl_deaf": 0.7491,
+    "ppl_deaf_no_text_in": -247.8577,
+    "v2a_flow": -0.06495,
+    "a2v_flow": -0.00951,
+    "a_recon": 0.00597,
+    "surprise_v2a_match_swap_acc": -0.0312,
+    "surprise_v2a_match_swap_auroc": 0.0029,
+    "surprise_a2v_match_swap_acc": -0.0105,
+    "surprise_a2v_match_swap_auroc": -0.0001,
+    "surprise_v2a_sync_shift_acc": 0.0208,
+    "surprise_v2a_sync_shift_auroc": 0.0036,
+    "surprise_a2v_sync_shift_acc": -0.0208,
+    "surprise_a2v_sync_shift_auroc": -0.008
+  }
+}

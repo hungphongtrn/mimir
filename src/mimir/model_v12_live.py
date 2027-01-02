@@ -1194,6 +1194,10 @@ class MimirV12Live(nn.Module):
         contiguous_text_after_sensory: bool = False,
         contiguous_text_label_ids: Optional[List[Optional[List[int]]]] = None,
         skip_aux_flow_mask: Optional[List[bool]] = None,
+        cross_modal_masked_flow: bool = False,
+        avail_v_mask: Optional[torch.Tensor] = None,
+        avail_a_mask: Optional[torch.Tensor] = None,
+        drop_text_in_mask: Optional[torch.Tensor] = None,
     ) -> Dict[str, torch.Tensor]:
         """Apply Foveal Resampler + Conv1D, pack [S x D], run Transformer & Flow.
 
@@ -1204,6 +1208,8 @@ class MimirV12Live(nn.Module):
           - cross_modal_infonce_weight / pair_swap_weight auxiliary cross-modal losses
           - pure_text_mask: clips packed with ONLY text slots (true zero sensory tokens)
           - modality_decoupled_norm / modality_lora_rank input adapters
+          - v15 cross_modal_masked_flow / avail_*_mask / drop_text_in_mask:
+            masked V<->A<->W cross-modal predictive flow (default OFF).
         """
         if a_ml13 is None and a_ml13_12hz is not None:
             a_ml13 = a_ml13_12hz
@@ -1229,6 +1235,34 @@ class MimirV12Live(nn.Module):
         skip_aux = [bool(x) for x in skip_aux_flow_mask] if skip_aux_flow_mask is not None else [False] * B
         if len(skip_aux) != B:
             raise ValueError(f"skip_aux_flow_mask length {len(skip_aux)} != batch size {B}")
+        cross_modal_masked_flow = bool(cross_modal_masked_flow)
+
+        def _as_bool_list(x) -> List[bool]:
+            if isinstance(x, torch.Tensor):
+                vals = x.detach().to("cpu").reshape(-1).tolist()
+            else:
+                vals = list(x)
+            out = [bool(v) for v in vals]
+            if len(out) != B:
+                raise ValueError(f"availability/text-mask length {len(out)} != batch size {B}")
+            return out
+
+        if avail_a_mask is not None:
+            avail_a = _as_bool_list(avail_a_mask)
+        elif cross_modal_masked_flow:
+            # Assume real audio unless the caller explicitly marks clips silent.
+            avail_a = [not pure_text[i] for i in range(B)]
+        else:
+            avail_a = [
+                (not pure_text[i])
+                and (not (drop_a_mask is not None and bool(drop_a_mask[i].item())))
+                for i in range(B)
+            ]
+        if drop_text_in_mask is not None:
+            drop_text_in = _as_bool_list(drop_text_in_mask)
+        else:
+            drop_text_in = [False] * B
+        avail_v = _as_bool_list(avail_v_mask) if avail_v_mask is not None else None
         effective_S_ticks = [0 if pure_text[i] else S_ticks[i] for i in range(B)]
         S_max = max(effective_S_ticks) if effective_S_ticks else 0
         want_v_div = (
@@ -1263,7 +1297,8 @@ class MimirV12Live(nn.Module):
                     if pure_text[bi] or int(S_ticks[bi]) <= 0:
                         continue
                     if drop_a_mask is not None and bool(drop_a_mask[bi].item()):
-                        continue
+                        if not (cross_modal_masked_flow and avail_a[bi]):
+                            continue
                     groups.setdefault(int(S_ticks[bi]), []).append(bi)
                 for Tlen, idxs in groups.items():
                     sub_wav = torch.zeros((len(idxs), Tlen * 8000), dtype=wavs.dtype, device=wavs.device)
@@ -1300,7 +1335,8 @@ class MimirV12Live(nn.Module):
                 if pure_text[bi] or int(S_ticks[bi]) <= 0:
                     continue
                 if drop_a_mask is not None and bool(drop_a_mask[bi].item()):
-                    continue
+                    if not (cross_modal_masked_flow and avail_a[bi]):
+                        continue
                 groups.setdefault(int(S_ticks[bi]), []).append(bi)
             for Tlen, idxs in groups.items():
                 sub_wav = torch.zeros((len(idxs), Tlen * 8000), dtype=wavs.dtype, device=wavs.device)
@@ -1362,6 +1398,12 @@ class MimirV12Live(nn.Module):
             else:
                 v_in_flat = a_in_all.new_zeros((0, self.N_V, D))
                 v_tgt_flat = a_tgt_all.new_zeros((0, self.N_V, 768))
+
+        if avail_v is None:
+            avail_v = [
+                (not pure_text[i]) and (v_slices[i] is not None)
+                for i in range(B)
+            ]
 
         # 3. Pack unified [B, S, D] sequence
         emb_layer = self.llm.get_input_embeddings()
@@ -1457,6 +1499,24 @@ class MimirV12Live(nn.Module):
         a_horizon = max(0, int(a_flow_horizon_ticks))
         tgt_a_h = torch.zeros(B, S, 768, device=device, dtype=torch.float32) if a_horizon > 0 else None
         has_tgt_a_h = torch.zeros(B, S, device=device, dtype=torch.bool) if a_horizon > 0 else None
+        if cross_modal_masked_flow:
+            v2a_tgts = {hz: torch.zeros(B, S, 768, device=device, dtype=torch.float32) for hz in horizons}
+            v2a_masks = {hz: torch.zeros(B, S, device=device, dtype=torch.bool) for hz in horizons}
+            a2v_tgts = {hz: torch.zeros(B, S, 768, device=device, dtype=torch.float32) for hz in horizons}
+            a2v_masks = {hz: torch.zeros(B, S, device=device, dtype=torch.bool) for hz in horizons}
+            v2a_tgts_ml = (
+                {
+                    hz: {
+                        int(l): torch.zeros(B, S, 768, device=device, dtype=torch.float32)
+                        for l in sel_ml_layers
+                    }
+                    for hz in horizons
+                }
+                if ml_all_mode
+                else {}
+            )
+        else:
+            v2a_tgts = v2a_masks = a2v_tgts = a2v_masks = v2a_tgts_ml = None
 
         m_vis = self.mask_tokens[CH_VISION].to(out_dtype)
         m_aud = self.mask_tokens[CH_AUDIO].to(out_dtype)
@@ -1473,10 +1533,24 @@ class MimirV12Live(nn.Module):
             v_sl = v_slices[bi]
             has_v = (not is_pure) and (v_sl is not None) and (not (drop_v_mask is not None and bool(drop_v_mask[bi].item())))
             has_a = (not is_pure) and (not (drop_a_mask is not None and bool(drop_a_mask[bi].item())))
+            cross_v2a_here = (
+                cross_modal_masked_flow
+                and has_v
+                and (not has_a)
+                and bool(avail_a[bi])
+                and (not row_skip_aux)
+            )
+            cross_a2v_here = (
+                cross_modal_masked_flow
+                and has_a
+                and (not has_v)
+                and bool(avail_v[bi])
+                and (not row_skip_aux)
+            )
             v_clip_in = v_in_flat[v_sl[0] : v_sl[1]] if v_sl is not None else None
             v_clip_tgt = v_tgt_flat[v_sl[0] : v_sl[1]] if v_sl is not None else None
             v_cut_flags = None
-            if v_sl is not None and has_v and v_cut_cos_thresh >= 0.0 and v_clip_tgt.shape[0] >= 2:
+            if v_sl is not None and (has_v or cross_a2v_here) and v_cut_cos_thresh >= 0.0 and v_clip_tgt.shape[0] >= 2:
                 v_frames = v_clip_tgt.float().mean(dim=1)
                 v_cos = F.cosine_similarity(v_frames[1:], v_frames[:-1], dim=-1)
                 v_cut_flags = v_cos < float(v_cut_cos_thresh)
@@ -1512,6 +1586,24 @@ class MimirV12Live(nn.Module):
                         v_tick_pos.append((bi, t, pos))
                     else:
                         x[bi, pos : pos + self.N_V] = m_vis
+                        if (
+                            cross_a2v_here
+                            and t < n_sens_here
+                            and v_clip_tgt is not None
+                            and t < v_clip_tgt.shape[0]
+                        ):
+                            for hz in horizons:
+                                tt = t + hz
+                                if tt < n_sens_here and tt < v_clip_tgt.shape[0]:
+                                    is_cut = bool(
+                                        v_cut_flags is not None
+                                        and t < v_cut_flags.shape[0]
+                                        and bool(v_cut_flags[t : min(tt, v_cut_flags.shape[0])].any().item())
+                                    )
+                                    if not is_cut:
+                                        tval = self.normalize_delta(v_clip_tgt[tt] - v_clip_tgt[t])
+                                        a2v_tgts[hz][bi, pos : pos + self.N_V] = tval
+                                        a2v_masks[hz][bi, pos : pos + self.N_V] = True
                     mod_type[bi, pos : pos + self.N_V] = CH_VISION
                     slot_ids[bi, pos : pos + self.N_V] = torch.arange(0, self.N_V, device=device)
                     tick_ids[bi, pos : pos + self.N_V] = t
@@ -1554,6 +1646,19 @@ class MimirV12Live(nn.Module):
                                 has_tgt_a_h[bi, pos : pos + self.N_A] = True
                     else:
                         x[bi, pos : pos + self.N_A] = m_aud
+                        if cross_v2a_here and t < n_sens_here:
+                            for hz in horizons:
+                                tt = t + hz
+                                if tt < n_sens_here:
+                                    if ml_all_mode:
+                                        for l in sel_ml_layers:
+                                            cur = audio_ml_norm_all[bi, t, :, l, :]
+                                            fut = audio_ml_norm_all[bi, tt, :, l, :]
+                                            v2a_tgts_ml[hz][int(l)][bi, pos : pos + self.N_A] = self.normalize_delta(fut - cur)
+                                    else:
+                                        tval = self.normalize_delta(a_tgt_all[bi, tt] - a_tgt_all[bi, t])
+                                        v2a_tgts[hz][bi, pos : pos + self.N_A] = tval
+                                    v2a_masks[hz][bi, pos : pos + self.N_A] = True
                     mod_type[bi, pos : pos + self.N_A] = CH_AUDIO
                     slot_ids[bi, pos : pos + self.N_A] = torch.arange(self.N_V, self.N_SENSORY, device=device)
                     tick_ids[bi, pos : pos + self.N_A] = t
@@ -1570,6 +1675,8 @@ class MimirV12Live(nn.Module):
                 if w_t:
                     w_ten = torch.tensor(w_t, device=device, dtype=torch.long).clamp(0, self.vocab_size - 1)
                     x[bi, pos + 1 : pos + n_w] = emb_layer(w_ten)
+                if drop_text_in[bi] and (not is_pure) and n_w > 1:
+                    x[bi, pos + 1 : pos + n_w] = self.mask_tokens[CH_TEXT].to(device=device, dtype=out_dtype)
                 mod_type[bi, pos : pos + n_w] = CH_TEXT
                 slot_ids[bi, pos : pos + n_w] = torch.arange(n_w, device=device)
                 tick_ids[bi, pos : pos + n_w] = t
@@ -1721,6 +1828,65 @@ class MimirV12Live(nn.Module):
         l_a = torch.stack(a_losses).mean() if a_losses else h.sum() * 0.0
         l_v_copy = torch.stack(v_copy_losses).mean() if v_copy_losses else h.sum() * 0.0
         l_a_copy = torch.stack(a_copy_losses).mean() if a_copy_losses else h.sum() * 0.0
+        if cross_modal_masked_flow:
+            v2a_losses = []
+            a2v_losses = []
+            v2a_copy_losses = []
+            a2v_copy_losses = []
+            has_v2a_any = False
+            has_a2v_any = False
+            for hz in horizons:
+                if v2a_masks[hz].any():
+                    has_v2a_any = True
+                    m = v2a_masks[hz]
+                    if ml_all_mode:
+                        layer_losses = []
+                        layer_copies = []
+                        for l in sel_ml_layers:
+                            tgt_l = v2a_tgts_ml[hz][int(l)][m]
+                            emb = (
+                                self.audio_layer_emb.weight[int(l)]
+                                + self.audio_horizon_emb.weight[hz - 1]
+                            ).unsqueeze(0)
+                            layer_losses.append(
+                                self.flow_loss(
+                                    self.audio_flow_head, h[m], tgt_l,
+                                    huber_beta=0.0, cond_add=emb,
+                                )
+                            )
+                            layer_copies.append((tgt_l.float() * tgt_l.float()).mean())
+                        v2a_losses.append(torch.stack(layer_losses).mean())
+                        v2a_copy_losses.append(torch.stack(layer_copies).mean())
+                    else:
+                        v2a_losses.append(
+                            self.flow_loss(self.audio_flow_head, h[m], v2a_tgts[hz][m], huber_beta=0.0)
+                        )
+                        tv = v2a_tgts[hz][m].float()
+                        v2a_copy_losses.append((tv * tv).mean())
+                if a2v_masks[hz].any():
+                    has_a2v_any = True
+                    m = a2v_masks[hz]
+                    a2v_losses.append(
+                        self.flow_loss(
+                            self.vision_flow_head, h[m], a2v_tgts[hz][m],
+                            huber_beta=v_flow_huber_beta,
+                        )
+                    )
+                    tv = a2v_tgts[hz][m].float()
+                    a2v_copy_losses.append((tv * tv).mean())
+            l_v2a = torch.stack(v2a_losses).mean() if v2a_losses else h.sum() * 0.0
+            l_a2v = torch.stack(a2v_losses).mean() if a2v_losses else h.sum() * 0.0
+            l_v2a_copy = torch.stack(v2a_copy_losses).mean() if v2a_copy_losses else h.sum() * 0.0
+            l_a2v_copy = torch.stack(a2v_copy_losses).mean() if a2v_copy_losses else h.sum() * 0.0
+            has_v2a_bool = torch.tensor(has_v2a_any, device=device)
+            has_a2v_bool = torch.tensor(has_a2v_any, device=device)
+        else:
+            l_v2a = h.sum() * 0.0
+            l_a2v = h.sum() * 0.0
+            l_v2a_copy = h.sum() * 0.0
+            l_a2v_copy = h.sum() * 0.0
+            has_v2a_bool = torch.zeros((), device=device, dtype=torch.bool)
+            has_a2v_bool = torch.zeros((), device=device, dtype=torch.bool)
         # Current-tick multi-layer reconstruction (masked out on dropped audio / pure text
         # and on non-positive av_necessity rows that requested skip_aux_flow_mask).
         l_a_recon = h.sum() * 0.0
@@ -1759,6 +1925,9 @@ class MimirV12Live(nn.Module):
             "has_a": torch.tensor(has_a_any, device=device),
             "has_a_horizon": has_a_h_bool, "v_cut_frac": v_cut_frac, "lm_tokens": m_w.sum(),
             "l_v_copy": l_v_copy, "l_a_copy": l_a_copy,
+            "l_v2a": l_v2a, "l_a2v": l_a2v,
+            "has_v2a": has_v2a_bool, "has_a2v": has_a2v_bool,
+            "l_v2a_copy": l_v2a_copy, "l_a2v_copy": l_a2v_copy,
             "l_infonce": l_inf, "l_pair_swap": l_pair,
         }
 
