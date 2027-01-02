@@ -1463,6 +1463,11 @@ def main():
     ap.add_argument("--cross-modal-masked-flow", action="store_true", default=False, help="v15: train masked V->dA and A->dV cross-modal predictive flow (default OFF)")
     ap.add_argument("--xmodal-flow-weight", type=float, default=0.5, help="Weight for v15 cross-modal masked flow losses (default 0.5)")
     ap.add_argument("--drop-text-input-prob", type=float, default=0.0, help="v15: probability to mask prior word input embeddings on A/V-dropped clips (default 0.0)")
+    ap.add_argument("--vision-state-recon", action="store_true", default=False, help="v15b: add MLP head predicting current normalized DINOv2 pooled visual state V_t from masked vision hidden states (default OFF)")
+    ap.add_argument("--cross-modal-masked-state", action="store_true", default=False, help="v15b: train masked V->A_t and A->V_t current-state reconstruction + optional tick InfoNCE (default OFF)")
+    ap.add_argument("--xmodal-state-weight", type=float, default=0.5, help="Weight for v15b cross-modal masked state MSE+cos losses (default 0.5)")
+    ap.add_argument("--xmodal-state-nce-weight", type=float, default=0.0, help="Weight for v15b within+cross-clip tick-level InfoNCE (default 0.0)")
+    ap.add_argument("--xmodal-state-nce-temp", type=float, default=0.07, help="Temperature for v15b cross-modal state tick InfoNCE (default 0.07)")
     ap.add_argument("--log-every", type=int, default=25, help="Log train running averages every N steps (default 25)")
     ap.add_argument("--save-every", type=int, default=0, help="Also save checkpoint every N steps (0=save only on --eval-every / final step)")
     # ---- Standardized Mimir WebDataset (raw MP4+FLAC+JSON, live frozen encoders) ----
@@ -1513,6 +1518,14 @@ def main():
         raise ValueError("--audio-skip-inject-layer must be -1 or >= 0")
     if args.xmodal_flow_weight < 0.0:
         raise ValueError("--xmodal-flow-weight must be >= 0")
+    if args.xmodal_state_weight < 0.0:
+        raise ValueError("--xmodal-state-weight must be >= 0")
+    if args.xmodal_state_nce_weight < 0.0:
+        raise ValueError("--xmodal-state-nce-weight must be >= 0")
+    if args.xmodal_state_nce_temp <= 0.0:
+        raise ValueError("--xmodal-state-nce-temp must be > 0")
+    if args.vision_state_recon and not args.cross_modal_masked_state:
+        print("[MIMIR v12 LIVE] NOTE: --vision-state-recon enabled without --cross-modal-masked-state; head will exist but receive only zero (unused) loss unless cross-modal state is enabled", flush=True)
     if not (0.0 <= args.drop_text_input_prob <= 1.0):
         raise ValueError("--drop-text-input-prob must be in [0, 1]")
     if args.log_every < 1:
@@ -1702,6 +1715,7 @@ def main():
         audio_ml_recon_weight=args.audio_ml_recon_weight,
         audio_ml_residual_skip=args.audio_ml_residual_skip,
         audio_skip_inject_layer=args.audio_skip_inject_layer,
+        vision_state_recon=args.vision_state_recon,
         encoder_dtype=torch.bfloat16 if device.type == "cuda" else torch.float32,
     ).to(device)
     if device.type == "cpu":
@@ -1782,6 +1796,10 @@ def main():
     win_ar = deque(maxlen=25)
     win_v2a = deque(maxlen=25)
     win_a2v = deque(maxlen=25)
+    win_v2a_state = deque(maxlen=25)
+    win_a2v_state = deque(maxlen=25)
+    win_v2a_nce = deque(maxlen=25)
+    win_a2v_nce = deque(maxlen=25)
     last_ev = None
 
     for step in range(start_step + 1, args.steps + 1):
@@ -1819,9 +1837,10 @@ def main():
         opt.param_groups[1]["lr"] = lr_adapter
 
         opt.zero_grad(set_to_none=True)
-        acc = {"lm": 0.0, "v": 0.0, "a": 0.0, "a_h": 0.0, "a_recon": 0.0, "v_cut": 0.0, "v_div": 0.0, "inf": 0.0, "pair": 0.0, "v2a": 0.0, "a2v": 0.0}
+        acc = {"lm": 0.0, "v": 0.0, "a": 0.0, "a_h": 0.0, "a_recon": 0.0, "v_cut": 0.0, "v_div": 0.0, "inf": 0.0, "pair": 0.0, "v2a": 0.0, "a2v": 0.0, "v2a_state": 0.0, "a2v_state": 0.0, "v2a_nce": 0.0, "a2v_nce": 0.0}
         n_lm = 0; n_v = 0; n_a = 0; n_a_h = 0; n_a_recon = 0; n_v_cut = 0
         n_drop_a = 0; n_drop_v = 0; n_samples = 0; n_v2a = 0; n_a2v = 0
+        n_v2a_state = 0; n_a2v_state = 0; n_v2a_nce = 0; n_a2v_nce = 0
         for _ in range(args.grad_accum):
             try:
                 b = next(it)
@@ -1862,6 +1881,9 @@ def main():
                         avail_v_mask=avail_v_mask,
                         avail_a_mask=avail_a_mask,
                         drop_text_in_mask=drop_text_in,
+                        cross_modal_masked_state=args.cross_modal_masked_state,
+                        cross_modal_state_nce_weight=args.xmodal_state_nce_weight,
+                        cross_modal_state_nce_temp=args.xmodal_state_nce_temp,
                     )
                 else:
                     out = model.forward_batch(
@@ -1877,6 +1899,9 @@ def main():
                         avail_v_mask=avail_v_mask,
                         avail_a_mask=avail_a_mask,
                         drop_text_in_mask=drop_text_in,
+                        cross_modal_masked_state=args.cross_modal_masked_state,
+                        cross_modal_state_nce_weight=args.xmodal_state_nce_weight,
+                        cross_modal_state_nce_temp=args.xmodal_state_nce_temp,
                     )
                 a_flow_total = out["l_a"]
                 if args.a_flow_horizon_ticks > 0:
@@ -1896,6 +1921,22 @@ def main():
                         xm_terms.append(out["l_a2v"])
                     if xm_terms:
                         loss = loss + args.xmodal_flow_weight * (sum(xm_terms) / len(xm_terms))
+                if args.cross_modal_masked_state:
+                    xms_terms = []
+                    if bool(out["has_v2a_state"].item()):
+                        xms_terms.append(out["l_v2a_state"])
+                    if bool(out["has_a2v_state"].item()):
+                        xms_terms.append(out["l_a2v_state"])
+                    if xms_terms:
+                        loss = loss + args.xmodal_state_weight * (sum(xms_terms) / len(xms_terms))
+                    if args.xmodal_state_nce_weight > 0.0:
+                        xmn_terms = []
+                        if bool(out["has_v2a_nce"].item()):
+                            xmn_terms.append(out["l_v2a_nce"])
+                        if bool(out["has_a2v_nce"].item()):
+                            xmn_terms.append(out["l_a2v_nce"])
+                        if xmn_terms:
+                            loss = loss + args.xmodal_state_nce_weight * (sum(xmn_terms) / len(xmn_terms))
                 # DDP unused-param safety guard
                 if world_size > 1:
                     loss = loss + 0.0 * sum(p.sum() for p in model.parameters() if p.requires_grad)
@@ -1921,6 +1962,15 @@ def main():
                     acc["v2a"] += float(out["l_v2a"].item()); n_v2a += 1
                 if bool(out["has_a2v"].item()):
                     acc["a2v"] += float(out["l_a2v"].item()); n_a2v += 1
+            if args.cross_modal_masked_state:
+                if bool(out["has_v2a_state"].item()):
+                    acc["v2a_state"] += float(out["l_v2a_state"].item()); n_v2a_state += 1
+                if bool(out["has_a2v_state"].item()):
+                    acc["a2v_state"] += float(out["l_a2v_state"].item()); n_a2v_state += 1
+                if bool(out["has_v2a_nce"].item()):
+                    acc["v2a_nce"] += float(out["l_v2a_nce"].item()); n_v2a_nce += 1
+                if bool(out["has_a2v_nce"].item()):
+                    acc["a2v_nce"] += float(out["l_a2v_nce"].item()); n_a2v_nce += 1
 
         if world_size > 1:
             for p in model.parameters():
@@ -1952,6 +2002,14 @@ def main():
             win_v2a.append(acc["v2a"] / n_v2a)
         if n_a2v:
             win_a2v.append(acc["a2v"] / n_a2v)
+        if n_v2a_state:
+            win_v2a_state.append(acc["v2a_state"] / n_v2a_state)
+        if n_a2v_state:
+            win_a2v_state.append(acc["a2v_state"] / n_a2v_state)
+        if n_v2a_nce:
+            win_v2a_nce.append(acc["v2a_nce"] / n_v2a_nce)
+        if n_a2v_nce:
+            win_a2v_nce.append(acc["a2v_nce"] / n_a2v_nce)
         if is_main and args.log_every > 0 and step % args.log_every == 0:
             el = time.time() - t0
             log_lm = sum(win_lm) / max(1, len(win_lm))
@@ -1967,6 +2025,10 @@ def main():
             log_pair = sum(win_pair) / max(1, len(win_pair))
             log_v2a = sum(win_v2a) / max(1, len(win_v2a)) if win_v2a else 0.0
             log_a2v = sum(win_a2v) / max(1, len(win_a2v)) if win_a2v else 0.0
+            log_v2a_state = sum(win_v2a_state) / max(1, len(win_v2a_state)) if win_v2a_state else 0.0
+            log_a2v_state = sum(win_a2v_state) / max(1, len(win_a2v_state)) if win_a2v_state else 0.0
+            log_v2a_nce = sum(win_v2a_nce) / max(1, len(win_v2a_nce)) if win_v2a_nce else 0.0
+            log_a2v_nce = sum(win_a2v_nce) / max(1, len(win_a2v_nce)) if win_a2v_nce else 0.0
             horizon_s = f" | a_flow_h={log_a_h:.4f}" if args.a_flow_horizon_ticks > 0 else ""
             recon_s = f" | a_recon={log_a_recon:.4f}" if args.audio_ml_recon_weight > 0.0 else ""
             aux_s = ""
@@ -1976,6 +2038,10 @@ def main():
                 aux_s += f" | pair_swap={log_pair:.4f}"
             if args.cross_modal_masked_flow:
                 aux_s += f" | v2a_flow={log_v2a:.4f} | a2v_flow={log_a2v:.4f}"
+            if args.cross_modal_masked_state:
+                aux_s += f" | v2a_state={log_v2a_state:.4f} | a2v_state={log_a2v_state:.4f}"
+                if args.xmodal_state_nce_weight > 0.0:
+                    aux_s += f" | v2a_nce={log_v2a_nce:.4f} | a2v_nce={log_a2v_nce:.4f}"
             print(f"[v12] step={step:4d}/{args.steps} | lm={log_lm:.4f} | v_flow={log_v:.4f} | a_flow={log_a:.4f}{horizon_s}{recon_s} | v_cut={log_v_cut:.4f} | v_div={log_v_div:.4f}{aux_s} | drop_a={log_drop_a:.3f} | drop_v={log_drop_v:.3f} | lr_bb={lr_bb:.2e} | lr_adapter={lr_adapter:.2e} | bb={bb_status} | {el:.1f}s ({el/max(1, step - steps_at_start):.2f}s/st)", flush=True)
             if wb is not None:
                 log_obj = {"train/lm_loss": log_lm, "train/v_flow": log_v, "train/a_flow": log_a, "train/v_cut_frac": log_v_cut, "train/v_query_div": log_v_div, "train/drop_audio_frac": log_drop_a, "train/drop_vision_frac": log_drop_v, "train/lr": lr_adapter, "train/lr_bb": lr_bb, "train/lr_adapter": lr_adapter}
@@ -1990,6 +2056,12 @@ def main():
                 if args.cross_modal_masked_flow:
                     log_obj["train/v2a_flow"] = log_v2a
                     log_obj["train/a2v_flow"] = log_a2v
+                if args.cross_modal_masked_state:
+                    log_obj["train/v2a_state"] = log_v2a_state
+                    log_obj["train/a2v_state"] = log_a2v_state
+                    if args.xmodal_state_nce_weight > 0.0:
+                        log_obj["train/v2a_nce"] = log_v2a_nce
+                        log_obj["train/a2v_nce"] = log_a2v_nce
                 wb.log(log_obj, step=step)
 
         do_eval = (step % args.eval_every == 0 or step == args.steps)
@@ -2051,6 +2123,11 @@ def main():
                     "cross_modal_masked_flow": args.cross_modal_masked_flow,
                     "xmodal_flow_weight": args.xmodal_flow_weight,
                     "drop_text_input_prob": args.drop_text_input_prob,
+                    "vision_state_recon": args.vision_state_recon,
+                    "cross_modal_masked_state": args.cross_modal_masked_state,
+                    "xmodal_state_weight": args.xmodal_state_weight,
+                    "xmodal_state_nce_weight": args.xmodal_state_nce_weight,
+                    "xmodal_state_nce_temp": args.xmodal_state_nce_temp,
                     "audio_tokens_per_tick": model.N_A,
                     "vision_tokens_per_tick": model.N_V,
                     "sensory_tokens_per_tick": model.N_SENSORY,
