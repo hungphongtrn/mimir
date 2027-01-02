@@ -370,18 +370,34 @@ class TestStrictAllowlistAndLoader(unittest.TestCase):
 
     def test_feature_store_disk_cache_roundtrip(self):
         with tempfile.TemporaryDirectory() as tmp:
+            # Default: never persist raw 40-60 MB/clip tensors; only compact pooled baselines.
             s1 = ssb.FeatureStore(tmp, "video", "tagA")
             vp = torch.randn(2, 256, 768).to(torch.float16)
-            s1.put("clip-x", {"S": 2, "v_patches": vp, "a_ml13": None, "a_feats": None})
-            self.assertTrue(s1.has("clip-x"))
+            am = torch.randn(4, 2, 768).to(torch.float16)
+            s1.put("clip-x", {"S": 2, "v_patches": vp, "a_ml13": am, "a_feats": None})
+            self.assertTrue(s1.has("clip-x"))  # still in this instance's RAM
+            self.assertFalse((Path(tmp) / "encoder_features").exists())
+            self.assertTrue((Path(tmp) / "encoder_pooled").is_dir())
             s2 = ssb.FeatureStore(tmp, "video", "tagA")
-            self.assertTrue(s2.has("clip-x"))
-            e = s2.get("clip-x")
-            self.assertEqual(e["S"], 2)
-            self.assertTrue(torch.equal(e["v_patches"], vp))
+            self.assertFalse(s2.has("clip-x"))  # raw tensors NOT cached by default
+            pooled = s2.get_pooled("clip-x")
+            self.assertIsNotNone(pooled)
+            self.assertEqual(pooled["S"], 2)
+            self.assertEqual(pooled["dino_mean"].shape, (768,))
+            self.assertEqual(pooled["wavlm_mean"].shape, (768,))
+            self.assertTrue(np.allclose(pooled["dino_mean"], vp.float().mean(dim=(0, 1)).numpy(), atol=2e-2))
             # Different encoder tag must not reuse stale cache entries.
             s3 = ssb.FeatureStore(tmp, "video", "tagB")
             self.assertFalse(s3.has("clip-x"))
+            self.assertIsNone(s3.get_pooled("clip-x"))
+            # Explicit opt-in still supports full raw feature cache roundtrip.
+            sraw = ssb.FeatureStore(tmp, "video", "tagRaw", cache_raw_features=True)
+            sraw.put("clip-raw", {"S": 2, "v_patches": vp, "a_ml13": None, "a_feats": None})
+            sraw2 = ssb.FeatureStore(tmp, "video", "tagRaw", cache_raw_features=True)
+            self.assertTrue(sraw2.has("clip-raw"))
+            e = sraw2.get("clip-raw")
+            self.assertEqual(e["S"], 2)
+            self.assertTrue(torch.equal(e["v_patches"], vp))
 
     def test_cli_help_lists_required_flags(self):
         proc = subprocess.run(
@@ -393,7 +409,7 @@ class TestStrictAllowlistAndLoader(unittest.TestCase):
         for flag in [
             "--ckpt", "--data-dir", "--config", "--max-train", "--max-val",
             "--batch-size", "--device", "--seed", "--out-json", "--mode",
-            "--cache-dir", "--include-raw-baselines",
+            "--cache-dir", "--cache-raw-features", "--chunk-size", "--include-raw-baselines",
         ]:
             self.assertIn(flag, proc.stdout)
 
@@ -619,6 +635,137 @@ class TestEndToEndSmoke(unittest.TestCase):
                     device=torch.device("cpu"), batch_size=2,
                 )
                 self.assertFalse(np.allclose(scored_full[0], scored_full[1], rtol=0.0, atol=1e-7))
+        finally:
+            ssb.decode_video_embedded_mp4 = orig_v
+            ssb.decode_audio_embedded_wav = orig_a
+
+    def test_streaming_memory_bounded_no_raw_disk_and_matches_reference(self):
+        orig_v = ssb.decode_video_embedded_mp4
+        orig_a = ssb.decode_audio_embedded_wav
+        ssb.decode_video_embedded_mp4 = _fake_decode_video
+        ssb.decode_audio_embedded_wav = _fake_decode_audio
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp) / "ssb"
+                _make_synthetic_dataset(root, config="video", n_train=8, n_val=8)
+                cache_dir = Path(tmp) / "cache"
+                args = ssb.parse_args([
+                    "--data-dir", str(root), "--config", "video", "--mode", "both",
+                    "--max-train", "8", "--max-val", "8",
+                    "--batch-size", "3", "--encode-batch-size", "3",
+                    "--chunk-size", "4",
+                    "--cache-dir", str(cache_dir),
+                    "--device", "cpu", "--seed", "11",
+                    "--include-raw-baselines",
+                    "--out-json", str(Path(tmp) / "out.json"),
+                ])
+                mcfg = {
+                    "contiguous_text": True,
+                    "audio_num_layers": 2,
+                    "vision_resampler": "v1",
+                    "vision_pool_mode": "fovea",
+                }
+
+                instances = []
+                OrigStore = ssb.FeatureStore
+
+                class SpyStore(OrigStore):
+                    def __init__(self, *a, **kw):
+                        super().__init__(*a, **kw)
+                        self.peak_mem = 0
+                        self.clear_calls = 0
+                        instances.append(self)
+
+                    def put(self, *a, **kw):
+                        super().put(*a, **kw)
+                        self.peak_mem = max(self.peak_mem, len(self.memory))
+
+                    def clear_memory(self):
+                        super().clear_memory()
+                        self.clear_calls += 1
+                        self.peak_mem = max(self.peak_mem, len(self.memory))
+
+                ssb.FeatureStore = SpyStore
+                try:
+                    res = ssb.evaluate_config(
+                        "video", self.model, self.tok, mcfg, args, torch.device("cpu")
+                    )
+                finally:
+                    ssb.FeatureStore = OrigStore
+
+                # Raw tensors never persist across mini-batches/chunks.
+                self.assertTrue(instances)
+                for st in instances:
+                    self.assertLessEqual(st.peak_mem, 2 * 3 + 1)
+                    self.assertGreater(st.clear_calls, 1)
+                    self.assertEqual(len(st.memory), 0)
+
+                # Default --cache-dir writes compact pooled cache only (<100 KB here),
+                # never the giant raw encoder_features tree.
+                self.assertFalse((cache_dir / "encoder_features").exists())
+                pooled_dir = cache_dir / "encoder_pooled"
+                self.assertTrue(pooled_dir.is_dir())
+                total_size = sum(p.stat().st_size for p in pooled_dir.rglob("*"))
+                self.assertLess(total_size, 2_000_000)
+
+                # Reference non-streaming pipeline (old all-in-memory helpers) must
+                # produce identical probe/zeroshot/raw-baseline outputs.
+                ref_args = ssb.parse_args([
+                    "--data-dir", str(root), "--config", "video", "--mode", "both",
+                    "--max-train", "8", "--max-val", "8",
+                    "--batch-size", "3", "--encode-batch-size", "3",
+                    "--device", "cpu", "--seed", "11",
+                    "--include-raw-baselines",
+                    "--out-json", str(Path(tmp) / "ref.json"),
+                ])
+                val_recs = ssb.load_split_records(root, "video", "val", val_label_source="human")
+                train_recs = ssb.load_split_records(root, "video", "train")
+                ref_store = OrigStore(None, "video", ssb._model_feature_tag(mcfg, self.model))
+                val_recs, _ = ssb.encode_records_to_store(
+                    val_recs, "video", self.model, ref_store, torch.device("cpu"), ref_args
+                )
+                train_recs, _ = ssb.encode_records_to_store(
+                    train_recs, "video", self.model, ref_store, torch.device("cpu"), ref_args
+                )
+                partner_val = ssb.build_pair_swap_indices([r["channel_id"] for r in val_recs], seed=11)
+                partner_train = ssb.build_pair_swap_indices([r["channel_id"] for r in train_recs], seed=11)
+                ytr_sig = np.asarray([r["signals"] for r in train_recs], dtype=int)
+                yva_sig = np.asarray([r["signals"] for r in val_recs], dtype=int)
+                ytr_eng = np.asarray([r["engagement"] for r in train_recs], dtype=int)
+                yva_eng = np.asarray([r["engagement"] for r in val_recs], dtype=int)
+                blend = bool(mcfg["contiguous_text"])
+                eot = int(self.tok.eos_token_id)
+                for cond in ssb.CONDITIONS_BY_CONFIG["video"]:
+                    ref_ptr = ssb.extract_pooled_features(
+                        self.model, train_recs, "video", cond, partner_train, ref_store,
+                        torch.device("cpu"), contiguous=blend, eot_id=eot,
+                        max_seq_len=2048, batch_size=3,
+                        pools=ssb._parse_pools(ssb.PROBE_POOLS_DEFAULT),
+                    )
+                    ref_pva = ssb.extract_pooled_features(
+                        self.model, val_recs, "video", cond, partner_val, ref_store,
+                        torch.device("cpu"), contiguous=blend, eot_id=eot,
+                        max_seq_len=2048, batch_size=3,
+                        pools=ssb._parse_pools(ssb.PROBE_POOLS_DEFAULT),
+                    )
+                    ref_probe = ssb.evaluate_probe_condition(
+                        ref_ptr, ref_pva, ytr_sig, yva_sig, ytr_eng, yva_eng,
+                        ssb.SIGNALS_BY_CONFIG["video"], ssb._parse_pools(ssb.PROBE_POOLS_DEFAULT),
+                        C=1.0, max_iter=500, primary_pool="all_sensory",
+                    )
+                    self.assertEqual(res["probe"]["conditions"][cond], ref_probe)
+                    ref_zs = ssb.run_zeroshot_condition(
+                        self.model, self.tok, val_recs, ref_store, "video", cond,
+                        partner_val, contiguous=blend, eot_id=eot, max_seq_len=2048,
+                        device=torch.device("cpu"), batch_size=3,
+                    )
+                    self.assertEqual(res["zeroshot"]["conditions"][cond], ref_zs)
+                ref_raw = ssb.evaluate_raw_baselines(
+                    ref_store, train_recs, val_recs, "video",
+                    ytr_sig, yva_sig, ytr_eng, yva_eng,
+                    ssb.SIGNALS_BY_CONFIG["video"], C=1.0, max_iter=500,
+                )
+                self.assertEqual(res["raw_baselines"], ref_raw)
         finally:
             ssb.decode_video_embedded_mp4 = orig_v
             ssb.decode_audio_embedded_wav = orig_a

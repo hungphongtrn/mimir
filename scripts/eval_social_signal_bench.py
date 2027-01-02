@@ -32,12 +32,14 @@ from __future__ import annotations
 
 import argparse
 import csv
+import gc
 import hashlib
 import io
 import json
 import math
 import os
 import re
+import sqlite3
 import sys
 import time
 from collections import defaultdict
@@ -137,6 +139,11 @@ def parse_args(argv: Optional[Sequence[str]] = None):
     ap.add_argument("--out-json", default="docs/results/eval_social_signal_bench.json")
     ap.add_argument("--mode", choices=["probe", "zeroshot", "both"], default="both")
     ap.add_argument("--cache-dir", default="", help="Optional directory caching extracted frozen encoder features")
+    ap.add_argument("--cache-raw-features", action="store_true",
+                    help="With --cache-dir, also persist full raw v_patches/a_ml13 tensors "
+                         "(~60 MB/clip; OFF by default so disk stays lean)")
+    ap.add_argument("--chunk-size", type=int, default=0,
+                    help="Streaming clip chunk size (0 = auto max(batch_size*4, 32))")
     ap.add_argument("--include-raw-baselines", action="store_true",
                     help="Also fit raw frozen DINOv2/WavLM reference probes")
     ap.add_argument("--probe-c", type=float, default=1.0, help="LogisticRegression C for probes")
@@ -612,26 +619,108 @@ def build_pair_swap_indices(channels: Sequence[str], seed: int = 0) -> List[int]
 # ---------------------------------------------------------------------------
 # Frozen encoder feature store (optional disk cache)
 # ---------------------------------------------------------------------------
-class FeatureStore:
-    """In-memory (+ optional disk) store of per-clip frozen encoder features."""
+def _raw_pooled_baselines(entry: dict, config: str) -> Dict[str, Any]:
+    """Compute compact [768] raw encoder pooled baselines from one clip entry."""
+    out: Dict[str, Any] = {
+        "dino_mean": None,
+        "wavlm_last": None,
+        "wavlm_mean": None,
+    }
+    if config == "video":
+        vp = entry.get("v_patches")
+        if vp is not None and torch.is_tensor(vp) and vp.numel() > 0:
+            out["dino_mean"] = vp.float().mean(dim=tuple(range(vp.ndim - 1))).numpy().astype(np.float32)
+    a_ml = entry.get("a_ml13")
+    if a_ml is not None and torch.is_tensor(a_ml) and a_ml.numel() > 0:
+        a = a_ml.float()
+        out["wavlm_last"] = a[..., -1, :].mean(dim=0).numpy().astype(np.float32)
+        out["wavlm_mean"] = a.mean(dim=tuple(range(a.ndim - 1))).numpy().astype(np.float32)
+    else:
+        af = entry.get("a_feats")
+        if af is not None and torch.is_tensor(af) and af.numel() > 0:
+            mean = af.float().mean(dim=tuple(range(af.ndim - 1))).numpy().astype(np.float32)
+            out["wavlm_mean"] = mean
+            out["wavlm_last"] = mean
+    return out
 
-    def __init__(self, cache_dir: Optional[str], config: str, tag: str):
+
+def _pack_fp16(vec: Optional[np.ndarray]) -> Optional[bytes]:
+    if vec is None:
+        return None
+    return np.asarray(vec, dtype=np.float16).reshape(-1).tobytes()
+
+
+def _unpack_fp16(blob: Optional[bytes]) -> Optional[np.ndarray]:
+    if blob is None:
+        return None
+    return np.frombuffer(blob, dtype=np.float16).astype(np.float32)
+
+
+class FeatureStore:
+    """Per-clip frozen encoder feature store.
+
+    Full raw features (v_patches/a_ml13, ~40-60 MB/clip) are NEVER persisted or
+    retained across streaming chunks unless ``cache_raw_features=True`` is
+    explicitly requested.  By default an optional ``cache_dir`` only keeps a
+    compact SQLite cache of pooled [768] raw encoder baselines (~4-5 KB/clip).
+    """
+
+    def __init__(
+        self,
+        cache_dir: Optional[str],
+        config: str,
+        tag: str,
+        *,
+        cache_raw_features: bool = False,
+        cache_pooled: bool = True,
+    ):
         self.config = str(config)
         self.tag = str(tag)
         self.memory: Dict[str, dict] = {}
+        self.cache_raw_features = bool(cache_raw_features)
         self.cache_dir: Optional[Path] = None
+        self.pooled_db_path: Optional[Path] = None
+        self._conn: Optional[sqlite3.Connection] = None
         if cache_dir:
             safe_tag = re.sub(r"[^a-zA-Z0-9_.-]+", "_", self.tag)[:80]
-            self.cache_dir = Path(cache_dir) / "encoder_features" / f"{self.config}_{safe_tag}"
-            self.cache_dir.mkdir(parents=True, exist_ok=True)
+            if self.cache_raw_features:
+                self.cache_dir = Path(cache_dir) / "encoder_features" / f"{self.config}_{safe_tag}"
+                self.cache_dir.mkdir(parents=True, exist_ok=True)
+            if cache_pooled:
+                pooled_dir = Path(cache_dir) / "encoder_pooled"
+                pooled_dir.mkdir(parents=True, exist_ok=True)
+                self.pooled_db_path = pooled_dir / f"{self.config}_{safe_tag}.sqlite"
+                self._conn = sqlite3.connect(str(self.pooled_db_path), timeout=30.0)
+                self._conn.execute(
+                    "CREATE TABLE IF NOT EXISTS pooled ("
+                    "clip_id TEXT PRIMARY KEY, tag TEXT, config TEXT, S INTEGER, "
+                    "dino_mean BLOB, wavlm_last BLOB, wavlm_mean BLOB)"
+                )
+                self._conn.commit()
         self.hits = 0
         self.misses = 0
+
+    def __del__(self):
+        conn = getattr(self, "_conn", None)
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+    def clear_memory(self) -> None:
+        """Drop all raw feature tensors currently held in RAM."""
+        self.memory.clear()
 
     def _path(self, clip_id: str) -> Optional[Path]:
         if self.cache_dir is None:
             return None
         h = hashlib.sha1(str(clip_id).encode("utf-8")).hexdigest()[:16]
         return self.cache_dir / f"{h}.pt"
+
+    def has_raw_disk(self, clip_id: str) -> bool:
+        p = self._path(clip_id)
+        return bool(p is not None and p.is_file())
 
     def has(self, clip_id: str) -> bool:
         cid = str(clip_id)
@@ -654,24 +743,71 @@ class FeatureStore:
                 return False
         return False
 
-    def put(self, clip_id: str, entry: dict) -> None:
+    def _write_pooled(self, cid: str, entry: dict) -> None:
+        if self._conn is None:
+            return
+        pooled = _raw_pooled_baselines(entry, self.config)
+        self._conn.execute(
+            "INSERT OR REPLACE INTO pooled "
+            "(clip_id, tag, config, S, dino_mean, wavlm_last, wavlm_mean) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (
+                cid, self.tag, self.config, int(entry.get("S", 0)),
+                _pack_fp16(pooled["dino_mean"]),
+                _pack_fp16(pooled["wavlm_last"]),
+                _pack_fp16(pooled["wavlm_mean"]),
+            ),
+        )
+        self._conn.commit()
+
+    def get_pooled(self, clip_id: str) -> Optional[dict]:
+        """Read compact pooled raw encoder baselines (never full patch tensors)."""
+        if self._conn is None:
+            return None
+        cid = str(clip_id)
+        row = self._conn.execute(
+            "SELECT tag, config, S, dino_mean, wavlm_last, wavlm_mean "
+            "FROM pooled WHERE clip_id = ?", (cid,)
+        ).fetchone()
+        if row is None or row[0] != self.tag or row[1] != self.config:
+            return None
+        return {
+            "S": int(row[2]),
+            "dino_mean": _unpack_fp16(row[3]),
+            "wavlm_last": _unpack_fp16(row[4]),
+            "wavlm_mean": _unpack_fp16(row[5]),
+        }
+
+    def put(
+        self,
+        clip_id: str,
+        entry: dict,
+        *,
+        persist: bool = True,
+        count_miss: bool = True,
+    ) -> None:
         cid = str(clip_id)
         self.memory[cid] = entry
-        self.misses += 1
-        p = self._path(cid)
-        if p is not None:
-            payload = {
-                "tag": self.tag,
-                "config": self.config,
-                "clip_id": cid,
-                "S": int(entry["S"]),
-                "v_patches": entry.get("v_patches"),
-                "a_ml13": entry.get("a_ml13"),
-                "a_feats": entry.get("a_feats"),
-            }
-            tmp = p.with_suffix(".tmp")
-            torch.save(payload, str(tmp))
-            os.replace(str(tmp), str(p))
+        if count_miss:
+            self.misses += 1
+        if not persist:
+            return
+        if self.cache_dir is not None:
+            p = self._path(cid)
+            if p is not None:
+                payload = {
+                    "tag": self.tag,
+                    "config": self.config,
+                    "clip_id": cid,
+                    "S": int(entry["S"]),
+                    "v_patches": entry.get("v_patches"),
+                    "a_ml13": entry.get("a_ml13"),
+                    "a_feats": entry.get("a_feats"),
+                }
+                tmp = p.with_suffix(".tmp")
+                torch.save(payload, str(tmp))
+                os.replace(str(tmp), str(p))
+        self._write_pooled(cid, entry)
 
     def get(self, clip_id: str) -> dict:
         cid = str(clip_id)
@@ -695,8 +831,15 @@ def _encode_uncached_batch(
     model: MimirV12Live,
     device: torch.device,
     args,
+    *,
+    audio_only: bool = False,
 ) -> Dict[str, dict]:
-    """Decode + encode a batch of clips with batched frozen DINOv2/WavLM calls."""
+    """Decode + encode a batch of clips with batched frozen DINOv2/WavLM calls.
+
+    ``audio_only`` skips the vision tower (used for pair-swapped partner clips
+    whose video is never needed) and returns a partial entry suitable only for
+    the in-memory chunk store.
+    """
     def _decode_one(rec: dict) -> Tuple[str, Optional[torch.Tensor], Optional[np.ndarray]]:
         cid = rec["clip_id"]
         if config == "video":
@@ -721,7 +864,7 @@ def _encode_uncached_batch(
     L = int(model.audio_num_layers)
 
     # Batch vision frames across clips in chunks to keep VRAM bounded.
-    if config == "video":
+    if config == "video" and not audio_only:
         frame_chunks: List[torch.Tensor] = []
         slices: List[Tuple[str, int, int]] = []
         offset = 0
@@ -730,8 +873,9 @@ def _encode_uncached_batch(
             n = int(frames.shape[0])
             slices.append((cid, offset, offset + n))
             offset += n
-        # flatten and chunk encode
+        # flatten and chunk encode; drop per-clip frame refs immediately
         all_frames = torch.cat([f for _cid, f, _w in decoded if f is not None], dim=0)
+        decoded = [(cid, None, wav) for cid, _fr, wav in decoded]
         chunk_size = 64
         patch_chunks = []
         for start in range(0, all_frames.shape[0], chunk_size):
@@ -739,10 +883,17 @@ def _encode_uncached_batch(
             with torch.no_grad():
                 patches, _ = model.extract_live_vision(fr)
             patch_chunks.append(patches.detach().to(torch.float16).cpu())
+            del fr
+        del all_frames
         all_patches = torch.cat(patch_chunks, dim=0) if patch_chunks else torch.zeros((0, 256, 768), dtype=torch.float16)
+        del patch_chunks
         for cid, a, b in slices:
             out.setdefault(cid, {})["v_patches"] = all_patches[a:b].contiguous()
             out[cid]["S"] = int(b - a)
+        del all_patches
+    elif config == "video" and audio_only:
+        # Release decoded video frames; only the waveform is needed for partner audio.
+        decoded = [(cid, None, wav) for cid, _fr, wav in decoded]
 
     # Batch audio grouped by exact tick count S so WavLM context matches per-clip.
     by_S: Dict[int, List[str]] = defaultdict(list)
@@ -1014,6 +1165,67 @@ def _empty_text_item(model: MimirV12Live, contiguous: bool, S: int, cond_input: 
     return item
 
 
+def _extract_pooled_for_indices(
+    model: MimirV12Live,
+    records: List[dict],
+    indices: Sequence[int],
+    config: str,
+    condition: str,
+    partner_indices: Optional[Sequence[int]],
+    store: FeatureStore,
+    device: torch.device,
+    *,
+    contiguous: bool,
+    eot_id: int,
+    max_seq_len: int,
+    batch_size: int,
+    pools: Sequence[str],
+) -> Dict[str, np.ndarray]:
+    """Extract pooled hidden states for a subset of records (streaming chunk)."""
+    idx_list = [int(i) for i in indices]
+    n = len(idx_list)
+    D = int(model.d_model)
+    out = {p: np.zeros((n, D), dtype=np.float32) for p in pools}
+    if n == 0:
+        return out
+    cond_inputs = [
+        select_condition_input(config, condition, store, records, i, partner_indices, model)
+        for i in idx_list
+    ]
+    bs = max(1, int(batch_size))
+    model.eval()
+    NS = int(model.N_SENSORY)
+    N_V = int(model.N_V)
+    N_A = int(model.N_A)
+    with torch.inference_mode():
+        for start in range(0, n, bs):
+            local_idx = list(range(start, min(start + bs, n)))
+            items = [
+                _empty_text_item(model, contiguous, cond_inputs[j]["S"], cond_inputs[j])
+                for j in local_idx
+            ]
+            h = _run_forward_batch(model, items, contiguous, eot_id, max_seq_len, device)
+            for local, j in enumerate(local_idx):
+                S = int(cond_inputs[j]["S"])
+                h_i = h[local, : S * (NS + 1)].float().view(S, NS + 1, D)
+                for pool in pools:
+                    if pool == "vis":
+                        vec = h_i[:, :N_V, :].mean(dim=(0, 1))
+                    elif pool == "aud":
+                        vec = h_i[:, N_V:N_V + N_A, :].mean(dim=(0, 1))
+                    elif pool == "bot":
+                        vec = h_i[:, NS, :].mean(dim=0)
+                    elif pool == "all_sensory":
+                        vec = h_i[:, :NS, :].mean(dim=(0, 1))
+                    elif pool == "all":
+                        vec = h_i.mean(dim=(0, 1))
+                    else:  # pragma: no cover
+                        raise ValueError(pool)
+                    out[pool][j] = vec.detach().cpu().numpy()
+            del h, items
+    return out
+
+
 def extract_pooled_features(
     model: MimirV12Live,
     records: List[dict],
@@ -1030,46 +1242,11 @@ def extract_pooled_features(
     pools: Sequence[str],
 ) -> Dict[str, np.ndarray]:
     """Extract mean-pooled last-layer sensory hidden states for all records/condition."""
-    n = len(records)
-    D = int(model.d_model)
-    out = {p: np.zeros((n, D), dtype=np.float32) for p in pools}
-    if n == 0:
-        return out
-    cond_inputs = [
-        select_condition_input(config, condition, store, records, i, partner_indices, model)
-        for i in range(n)
-    ]
-    bs = max(1, int(batch_size))
-    model.eval()
-    with torch.inference_mode():
-        for start in range(0, n, bs):
-            sub_idx = list(range(start, min(start + bs, n)))
-            items = [
-                _empty_text_item(model, contiguous, cond_inputs[i]["S"], cond_inputs[i])
-                for i in sub_idx
-            ]
-            h = _run_forward_batch(model, items, contiguous, eot_id, max_seq_len, device)
-            NS = int(model.N_SENSORY)
-            N_V = int(model.N_V)
-            N_A = int(model.N_A)
-            for local, i in enumerate(sub_idx):
-                S = int(cond_inputs[i]["S"])
-                h_i = h[local, : S * (NS + 1)].float().view(S, NS + 1, D)
-                for pool in pools:
-                    if pool == "vis":
-                        vec = h_i[:, :N_V, :].mean(dim=(0, 1))
-                    elif pool == "aud":
-                        vec = h_i[:, N_V:N_V + N_A, :].mean(dim=(0, 1))
-                    elif pool == "bot":
-                        vec = h_i[:, NS, :].mean(dim=0)
-                    elif pool == "all_sensory":
-                        vec = h_i[:, :NS, :].mean(dim=(0, 1))
-                    elif pool == "all":
-                        vec = h_i.mean(dim=(0, 1))
-                    else:  # pragma: no cover
-                        raise ValueError(pool)
-                    out[pool][i] = vec.detach().cpu().numpy()
-    return out
+    return _extract_pooled_for_indices(
+        model, records, range(len(records)), config, condition, partner_indices,
+        store, device, contiguous=contiguous, eot_id=eot_id,
+        max_seq_len=max_seq_len, batch_size=batch_size, pools=pools,
+    )
 
 
 def _make_logreg(C: float, max_iter: int) -> LogisticRegression:
@@ -1307,11 +1484,8 @@ def evaluate_probe_condition(
     }
 
 
-def evaluate_raw_baselines(
-    store: FeatureStore,
-    train_records: List[dict],
-    val_records: List[dict],
-    config: str,
+def evaluate_raw_baselines_from_arrays(
+    feats: Dict[str, Tuple[np.ndarray, np.ndarray]],
     y_train_signals: np.ndarray,
     y_val_signals: np.ndarray,
     y_train_eng: np.ndarray,
@@ -1320,41 +1494,15 @@ def evaluate_raw_baselines(
     C: float,
     max_iter: int,
 ) -> Dict[str, dict]:
-    """Raw frozen DINOv2 / WavLM mean-pooled reference probes (no LLM fusion)."""
-    feats: Dict[str, Tuple[List[np.ndarray], List[np.ndarray]]] = {}
-    if config == "video":
-        feats["raw_dino_only"] = ([], [])
-    feats["raw_wavlm_last"] = ([], [])
-    feats["raw_wavlm_mean"] = ([], [])
-    for split, records in (("train", train_records), ("val", val_records)):
-        for rec in records:
-            e = store.get(rec["clip_id"])
-            idx = 0 if split == "train" else 1
-            if config == "video":
-                vp = e.get("v_patches")
-                if vp is not None:
-                    vec = vp.float().mean(dim=(0, 1)).numpy().astype(np.float32)
-                    feats["raw_dino_only"][idx].append(vec)
-                else:
-                    feats["raw_dino_only"][idx].append(np.zeros(768, dtype=np.float32))
-            a_ml = e.get("a_ml13")
-            if a_ml is not None:
-                a = a_ml.float()
-                last = a[..., -1, :].mean(dim=0).numpy().astype(np.float32)
-                mean = a.mean(dim=(0, 1)).numpy().astype(np.float32)
-            else:
-                af = e.get("a_feats")
-                mean = af.float().mean(dim=0).numpy().astype(np.float32)
-                last = mean
-            feats["raw_wavlm_last"][idx].append(last)
-            feats["raw_wavlm_mean"][idx].append(mean)
-
+    """Fit raw frozen encoder reference probes from pre-pooled arrays."""
     out: Dict[str, dict] = {}
-    for name, (tr_list, va_list) in feats.items():
-        if not tr_list or not va_list:
+    for name, (tr_arr, va_arr) in feats.items():
+        if tr_arr is None or va_arr is None:
             continue
-        Xtr_raw = np.stack(tr_list, axis=0).astype(np.float64)
-        Xva_raw = np.stack(va_list, axis=0).astype(np.float64)
+        if int(np.asarray(tr_arr).shape[0]) == 0 or int(np.asarray(va_arr).shape[0]) == 0:
+            continue
+        Xtr_raw = np.asarray(tr_arr, dtype=np.float64)
+        Xva_raw = np.asarray(va_arr, dtype=np.float64)
         scaler = StandardScaler()
         Xtr = scaler.fit_transform(Xtr_raw)
         Xva = scaler.transform(Xva_raw)
@@ -1373,6 +1521,56 @@ def evaluate_raw_baselines(
             y_val_signals, pred_sig, prob_sig, y_val_eng, pred_eng, signal_names
         )
     return out
+
+
+def evaluate_raw_baselines(
+    store: FeatureStore,
+    train_records: List[dict],
+    val_records: List[dict],
+    config: str,
+    y_train_signals: np.ndarray,
+    y_val_signals: np.ndarray,
+    y_train_eng: np.ndarray,
+    y_val_eng: np.ndarray,
+    signal_names: Sequence[str],
+    C: float,
+    max_iter: int,
+) -> Dict[str, dict]:
+    """Raw frozen DINOv2 / WavLM mean-pooled reference probes (no LLM fusion)."""
+    feats_list: Dict[str, Tuple[List[np.ndarray], List[np.ndarray]]] = {}
+    if config == "video":
+        feats_list["raw_dino_only"] = ([], [])
+    feats_list["raw_wavlm_last"] = ([], [])
+    feats_list["raw_wavlm_mean"] = ([], [])
+    for split, records in (("train", train_records), ("val", val_records)):
+        for rec in records:
+            e = store.get(rec["clip_id"])
+            idx = 0 if split == "train" else 1
+            pooled = _raw_pooled_baselines(e, config)
+            if config == "video":
+                d = pooled["dino_mean"]
+                feats_list["raw_dino_only"][idx].append(
+                    d if d is not None else np.zeros(768, dtype=np.float32)
+                )
+            feats_list["raw_wavlm_last"][idx].append(
+                pooled["wavlm_last"] if pooled["wavlm_last"] is not None
+                else np.zeros(768, dtype=np.float32)
+            )
+            feats_list["raw_wavlm_mean"][idx].append(
+                pooled["wavlm_mean"] if pooled["wavlm_mean"] is not None
+                else np.zeros(768, dtype=np.float32)
+            )
+    feats = {
+        name: (
+            np.stack(tr_list, axis=0).astype(np.float32) if tr_list else np.zeros((0, 768), np.float32),
+            np.stack(va_list, axis=0).astype(np.float32) if va_list else np.zeros((0, 768), np.float32),
+        )
+        for name, (tr_list, va_list) in feats_list.items()
+    }
+    return evaluate_raw_baselines_from_arrays(
+        feats, y_train_signals, y_val_signals, y_train_eng, y_val_eng,
+        signal_names, C=C, max_iter=max_iter,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -1571,26 +1769,35 @@ YES_TEXT = " Yes"
 NO_TEXT = " No"
 
 
-def run_zeroshot_condition(
+def _zeroshot_scores_for_indices(
     model: MimirV12Live,
     tok,
     val_records: List[dict],
+    indices: Sequence[int],
     store: FeatureStore,
     config: str,
     condition: str,
-    partner_indices: Sequence[int],
+    partner_indices: Optional[Sequence[int]],
     *,
     contiguous: bool,
     eot_id: int,
     max_seq_len: int,
     device: torch.device,
     batch_size: int,
-) -> dict:
-    """Native lm_head yes/no + 3-way engagement scoring for one condition."""
+    log_prefix: Optional[str] = None,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Score yes/no + engagement log-probs for a subset of val records."""
     signal_names = SIGNALS_BY_CONFIG[config]
+    idx_list = [int(i) for i in indices]
+    m = len(idx_list)
+    L = len(signal_names)
+    margins = np.zeros((m, L), dtype=np.float64)
+    eng_scores = np.zeros((m, len(ENGAGEMENT_CLASSES)), dtype=np.float64)
+    if m == 0:
+        return margins, eng_scores
     cond_inputs = [
         select_condition_input(config, condition, store, val_records, i, partner_indices, model)
-        for i in range(len(val_records))
+        for i in idx_list
     ]
     yes_ids = _encode_ids(tok, YES_TEXT)
     no_ids = _encode_ids(tok, NO_TEXT)
@@ -1599,14 +1806,16 @@ def run_zeroshot_condition(
 
     rows: List[dict] = []
     row_lookup: Dict[Tuple[int, str], int] = {}
-    for i in range(len(val_records)):
-        for j, sig in enumerate(signal_names):
-            prompt = SIGNAL_PROMPT_TEMPLATE.format(signal=sig)
-            prompt_ids = _encode_ids(tok, prompt)
+    signal_prompt_ids = [
+        _encode_ids(tok, SIGNAL_PROMPT_TEMPLATE.format(signal=sig))
+        for sig in signal_names
+    ]
+    for i in range(m):
+        for j in range(L):
             row_lookup[(i, f"sig:{j}")] = len(rows)
             rows.append({
                 "record_idx": i,
-                "prompt_ids": prompt_ids,
+                "prompt_ids": signal_prompt_ids[j],
                 "candidate_ids": [yes_ids, no_ids],
                 "kind": "signal",
                 "signal_idx": j,
@@ -1619,7 +1828,8 @@ def run_zeroshot_condition(
             "kind": "engagement",
         })
 
-    _log(f"[{config}/{condition}] zeroshot scoring {len(rows)} prompt rows on {len(val_records)} clips")
+    if log_prefix:
+        _log(f"{log_prefix} zeroshot scoring {len(rows)} prompt rows on {m} clips")
     try:
         scored = score_prompt_rows(
             model, tok, rows, cond_inputs,
@@ -1628,7 +1838,8 @@ def run_zeroshot_condition(
         )
     except Exception as exc:
         # Fallback row-by-row makes rare malformed lengths diagnosable.
-        _log(f"[{config}/{condition}] batched scoring failed ({exc}); retrying per-row")
+        if log_prefix:
+            _log(f"{log_prefix} batched scoring failed ({exc}); retrying per-row")
         scored = []
         for row in rows:
             scored.extend(score_prompt_rows(
@@ -1636,18 +1847,22 @@ def run_zeroshot_condition(
                 contiguous=contiguous, eot_id=eot_id, max_seq_len=max_seq_len,
                 device=device, batch_size=1,
             ))
-
-    n = len(val_records)
-    L = len(signal_names)
-    margins = np.zeros((n, L), dtype=np.float64)
-    eng_scores = np.zeros((n, len(ENGAGEMENT_CLASSES)), dtype=np.float64)
-    for i in range(n):
+    for i in range(m):
         for j in range(L):
             vals = scored[row_lookup[(i, f"sig:{j}")]]
             # log P(Yes) - log P(No); positive => Yes more likely
             margins[i, j] = float(vals[0]) - float(vals[1])
         eng_scores[i, :] = np.asarray(scored[row_lookup[(i, "eng")]], dtype=np.float64)
+    return margins, eng_scores
 
+
+def _zeroshot_metrics_from_scores(
+    margins: np.ndarray,
+    eng_scores: np.ndarray,
+    val_records: List[dict],
+    signal_names: Sequence[str],
+) -> dict:
+    n = len(val_records)
     y_true_sig = np.asarray([r["signals"] for r in val_records], dtype=int)
     y_true_eng = np.asarray([r["engagement"] for r in val_records], dtype=int)
 
@@ -1670,9 +1885,315 @@ def run_zeroshot_condition(
     }
 
 
+def run_zeroshot_condition(
+    model: MimirV12Live,
+    tok,
+    val_records: List[dict],
+    store: FeatureStore,
+    config: str,
+    condition: str,
+    partner_indices: Sequence[int],
+    *,
+    contiguous: bool,
+    eot_id: int,
+    max_seq_len: int,
+    device: torch.device,
+    batch_size: int,
+) -> dict:
+    """Native lm_head yes/no + 3-way engagement scoring for one condition."""
+    signal_names = SIGNALS_BY_CONFIG[config]
+    margins, eng_scores = _zeroshot_scores_for_indices(
+        model, tok, val_records, range(len(val_records)), store, config, condition,
+        partner_indices, contiguous=contiguous, eot_id=eot_id,
+        max_seq_len=max_seq_len, device=device, batch_size=batch_size,
+        log_prefix=f"[{config}/{condition}]",
+    )
+    return _zeroshot_metrics_from_scores(margins, eng_scores, val_records, signal_names)
+
+
 # ---------------------------------------------------------------------------
 # Per-config orchestration
 # ---------------------------------------------------------------------------
+def _resolve_chunk_size(args) -> int:
+    raw = int(getattr(args, "chunk_size", 0) or 0)
+    if raw <= 0:
+        raw = max(int(args.batch_size) * 4, 32)
+    return max(1, raw)
+
+
+def _stream_split(
+    split_name: str,
+    records: List[dict],
+    config: str,
+    model: MimirV12Live,
+    tok,
+    store: FeatureStore,
+    device: torch.device,
+    args,
+    *,
+    contiguous: bool,
+    eot_id: int,
+    conditions: Sequence[str],
+    pools: Sequence[str],
+    do_probe_features: bool,
+    do_zeroshot_scores: bool,
+    do_raw_baselines: bool,
+    chunk_size: int,
+) -> Dict[str, Any]:
+    """Single-pass streaming encode -> immediate forward for a split.
+
+    Raw v_patches/a_ml13 live only for the current mini-batch; only tiny pooled
+    hidden-state vectors / zeroshot margins / compact raw baselines survive.
+    """
+    if model.dino is None or model.wavlm is None:
+        raise RuntimeError(
+            "Model frozen encoders are not loaded (load_frozen_encoders=False); "
+            "this evaluator needs live DINOv2/WavLM encoders to encode raw media."
+        )
+    n = len(records)
+    D = int(model.d_model)
+    signal_names = SIGNALS_BY_CONFIG[config]
+    L_sig = len(signal_names)
+    partner_indices = build_pair_swap_indices(
+        [r["channel_id"] for r in records], seed=int(args.seed)
+    )
+    has_pair = config == "video" and "pair_swapped" in conditions
+
+    probe_buf = None
+    if do_probe_features:
+        probe_buf = {
+            cond: {p: np.zeros((n, D), dtype=np.float32) for p in pools}
+            for cond in conditions
+        }
+    zs_buf = None
+    if do_zeroshot_scores:
+        zs_buf = {
+            cond: {
+                "margins": np.zeros((n, L_sig), dtype=np.float64),
+                "eng": np.zeros((n, len(ENGAGEMENT_CLASSES)), dtype=np.float64),
+            }
+            for cond in conditions
+        }
+    raw_buf = None
+    if do_raw_baselines:
+        raw_buf = {
+            "raw_wavlm_last": np.zeros((n, 768), dtype=np.float32),
+            "raw_wavlm_mean": np.zeros((n, 768), dtype=np.float32),
+        }
+        if config == "video":
+            raw_buf["raw_dino_only"] = np.zeros((n, 768), dtype=np.float32)
+
+    valid_mask = np.ones(n, dtype=bool)
+    failed_ids = set()
+    encoded_ids = set()
+    cache_hit_ids = set()
+    next_log = chunk_size
+    peak_entries = 0
+    bs_fwd = max(1, int(args.batch_size))
+    mini_size = max(1, min(bs_fwd, int(chunk_size)))
+    bs_enc = max(1, int(getattr(args, "encode_batch_size", 8)))
+    strict_decode = bool(getattr(args, "strict_decode", False))
+
+    def _encode_missing(missing_idx: List[int], audio_only: bool) -> None:
+        nonlocal failed_ids
+        for start in range(0, len(missing_idx), bs_enc):
+            idx_sub = missing_idx[start:start + bs_enc]
+            subs = [records[k] for k in idx_sub]
+            try:
+                encoded = _encode_uncached_batch(
+                    subs, config, model, device, args, audio_only=audio_only
+                )
+            except Exception as exc:
+                if strict_decode:
+                    raise
+                _log(f"batch encode failed ({exc}); retrying clips individually")
+                encoded = {}
+                for k, rec in zip(idx_sub, subs):
+                    try:
+                        one = _encode_uncached_batch(
+                            [rec], config, model, device, args, audio_only=audio_only
+                        )
+                        encoded.update(one)
+                    except Exception as exc2:
+                        if strict_decode:
+                            raise
+                        failed_ids.add(int(k))
+                        _log(f"skip clip {rec['clip_id']}: {exc2}")
+            for k, rec in zip(idx_sub, subs):
+                cid = rec["clip_id"]
+                entry = encoded.get(cid)
+                if entry is not None and int(entry.get("S", 0)) > 0:
+                    # Partial audio-only partner entries stay in RAM only and
+                    # must never poison the raw/compact disk caches.
+                    store.put(
+                        cid, entry,
+                        persist=not audio_only,
+                        count_miss=False,
+                    )
+                    encoded_ids.add(cid)
+                else:
+                    failed_ids.add(int(k))
+            del encoded, subs
+
+    if n > 0:
+        model.eval()
+    for mb_start in range(0, n, mini_size):
+        mb_end = min(mb_start + mini_size, n)
+        mb_indices = list(range(mb_start, mb_end))
+        mb_set = set(mb_indices)
+        store.clear_memory()
+
+        pair_needed: List[int] = []
+        if has_pair:
+            for i in mb_indices:
+                if i not in failed_ids:
+                    pair_needed.append(int(partner_indices[i]))
+        needed = sorted(set(mb_indices) | set(pair_needed))
+
+        full_missing: List[int] = []
+        partner_missing: List[int] = []
+        for idx in needed:
+            if idx in failed_ids:
+                continue
+            cid = records[idx]["clip_id"]
+            had_raw = store.cache_raw_features and store.has_raw_disk(cid)
+            if store.has(cid):
+                if had_raw:
+                    cache_hit_ids.add(cid)
+                continue
+            if idx in mb_set:
+                full_missing.append(idx)
+            else:
+                partner_missing.append(idx)
+
+        if full_missing:
+            _encode_missing(full_missing, audio_only=False)
+        if partner_missing:
+            _encode_missing(partner_missing, audio_only=True)
+        peak_entries = max(peak_entries, len(store.memory))
+
+        valid_own: List[int] = []
+        for i in mb_indices:
+            if i in failed_ids:
+                valid_mask[i] = False
+                continue
+            cid = records[i]["clip_id"]
+            if not store.has(cid):
+                failed_ids.add(i)
+                valid_mask[i] = False
+                continue
+            if has_pair:
+                pj = int(partner_indices[i])
+                if pj in failed_ids or not store.has(records[pj]["clip_id"]):
+                    failed_ids.add(i)
+                    valid_mask[i] = False
+                    continue
+            valid_own.append(i)
+
+        if valid_own:
+            if do_probe_features and probe_buf is not None:
+                for cond in conditions:
+                    feats = _extract_pooled_for_indices(
+                        model, records, valid_own, config, cond, partner_indices,
+                        store, device, contiguous=contiguous, eot_id=eot_id,
+                        max_seq_len=int(args.max_seq_len), batch_size=bs_fwd,
+                        pools=pools,
+                    )
+                    for p in pools:
+                        probe_buf[cond][p][valid_own] = feats[p]
+                    del feats
+            if do_zeroshot_scores and zs_buf is not None:
+                for cond in conditions:
+                    margins, eng = _zeroshot_scores_for_indices(
+                        model, tok, records, valid_own, store, config, cond,
+                        partner_indices, contiguous=contiguous, eot_id=eot_id,
+                        max_seq_len=int(args.max_seq_len), device=device,
+                        batch_size=bs_fwd,
+                    )
+                    zs_buf[cond]["margins"][valid_own] = margins
+                    zs_buf[cond]["eng"][valid_own] = eng
+                    del margins, eng
+            if do_raw_baselines and raw_buf is not None:
+                for i in valid_own:
+                    e = store.get(records[i]["clip_id"])
+                    pooled = _raw_pooled_baselines(e, config)
+                    if config == "video":
+                        dm = pooled["dino_mean"]
+                        raw_buf["raw_dino_only"][i] = (
+                            dm if dm is not None else np.zeros(768, dtype=np.float32)
+                        )
+                    wl = pooled["wavlm_last"]
+                    wm = pooled["wavlm_mean"]
+                    raw_buf["raw_wavlm_last"][i] = (
+                        wl if wl is not None else np.zeros(768, dtype=np.float32)
+                    )
+                    raw_buf["raw_wavlm_mean"][i] = (
+                        wm if wm is not None else np.zeros(768, dtype=np.float32)
+                    )
+                del e, pooled
+
+        # Immediately release raw tensors for this mini-batch.
+        store.clear_memory()
+        del valid_own
+        gc.collect()
+        if mb_end >= next_log or mb_end >= n:
+            if device.type == "cuda":
+                torch.cuda.empty_cache()
+            kept_so_far = int(valid_mask[:mb_end].sum())
+            _log(
+                f"[{config}/{split_name}] streamed {mb_end}/{n} clips "
+                f"(kept={kept_so_far}, skipped={mb_end - kept_so_far}, "
+                f"cache_hits={len(cache_hit_ids)}, newly_encoded={len(encoded_ids)}, "
+                f"peak_chunk_entries={peak_entries}, chunk_size={chunk_size})"
+            )
+            next_log += chunk_size
+
+    kept_indices = np.flatnonzero(valid_mask).astype(int).tolist()
+    out: Dict[str, Any] = {
+        "kept_indices": kept_indices,
+        "stats": {
+            "n_requested": int(n),
+            "n_kept": int(len(kept_indices)),
+            "n_skipped_encode": int(n - len(kept_indices)),
+            "cache_hits": int(len(cache_hit_ids)),
+            "cache_misses": int(len(encoded_ids)),
+        },
+    }
+    sel = np.asarray(kept_indices, dtype=int)
+    all_kept = len(kept_indices) == n
+    if do_probe_features and probe_buf is not None:
+        if all_kept:
+            out["probe"] = probe_buf
+        else:
+            out["probe"] = {
+                cond: {
+                    p: (probe_buf[cond][p][sel] if len(sel) else np.zeros((0, D), np.float32))
+                    for p in pools
+                }
+                for cond in conditions
+            }
+    if do_zeroshot_scores and zs_buf is not None:
+        if all_kept:
+            out["zeroshot"] = zs_buf
+        else:
+            out["zeroshot"] = {
+                cond: {
+                    "margins": zs_buf[cond]["margins"][sel] if len(sel) else np.zeros((0, L_sig), np.float64),
+                    "eng": zs_buf[cond]["eng"][sel] if len(sel) else np.zeros((0, len(ENGAGEMENT_CLASSES)), np.float64),
+                }
+                for cond in conditions
+            }
+    if do_raw_baselines and raw_buf is not None:
+        if all_kept:
+            out["raw"] = raw_buf
+        else:
+            out["raw"] = {
+                name: (arr[sel] if len(sel) else np.zeros((0, 768), np.float32))
+                for name, arr in raw_buf.items()
+            }
+    return out
+
+
 def evaluate_config(
     config: str,
     model: MimirV12Live,
@@ -1710,31 +2231,43 @@ def evaluate_config(
         _log(f"[{config}] loaded train records: {len(train_records)}")
 
     tag = _model_feature_tag(model_config, model)
-    store = FeatureStore(args.cache_dir or None, config, tag)
-    enc_stats = {}
-    val_records, st_val = encode_records_to_store(val_records, config, model, store, device, args)
-    enc_stats["val"] = st_val
+    store = FeatureStore(
+        args.cache_dir or None, config, tag,
+        cache_raw_features=bool(getattr(args, "cache_raw_features", False)),
+    )
+    conditions = CONDITIONS_BY_CONFIG[config]
+    chunk_size = _resolve_chunk_size(args)
+    include_raw = bool(do_probe and getattr(args, "include_raw_baselines", False))
+    enc_stats: dict = {}
+
+    val_stream = _stream_split(
+        "val", val_records, config, model, tok, store, device, args,
+        contiguous=contiguous, eot_id=eot_id, conditions=conditions, pools=pools,
+        do_probe_features=do_probe, do_zeroshot_scores=do_zeroshot,
+        do_raw_baselines=include_raw, chunk_size=chunk_size,
+    )
+    enc_stats["val"] = val_stream["stats"]
+    val_kept = [val_records[i] for i in val_stream["kept_indices"]]
+    train_stream = None
+    train_kept: List[dict] = []
     if do_probe:
-        train_records, st_train = encode_records_to_store(train_records, config, model, store, device, args)
-        enc_stats["train"] = st_train
-    if len(val_records) == 0:
+        train_stream = _stream_split(
+            "train", train_records, config, model, tok, store, device, args,
+            contiguous=contiguous, eot_id=eot_id, conditions=conditions, pools=pools,
+            do_probe_features=True, do_zeroshot_scores=False,
+            do_raw_baselines=include_raw, chunk_size=chunk_size,
+        )
+        enc_stats["train"] = train_stream["stats"]
+        train_kept = [train_records[i] for i in train_stream["kept_indices"]]
+    if len(val_kept) == 0:
         raise RuntimeError(f"[{config}] no val records survived loading/encoding")
 
     # Channel-disjoint sanity diagnostic (not an assertion: log overlap clearly).
-    train_channels = set(r["channel_id"] for r in train_records if r["channel_id"])
-    val_channels = set(r["channel_id"] for r in val_records if r["channel_id"])
+    train_channels = set(r["channel_id"] for r in train_kept if r["channel_id"])
+    val_channels = set(r["channel_id"] for r in val_kept if r["channel_id"])
     channel_overlap = len(train_channels & val_channels) if train_channels else 0
     if do_probe and channel_overlap > 0:
         _log(f"[{config}] WARNING: {channel_overlap} channels overlap train/val")
-
-    conditions = CONDITIONS_BY_CONFIG[config]
-    partner_val = build_pair_swap_indices(
-        [r["channel_id"] for r in val_records], seed=int(args.seed)
-    )
-    partner_train = (
-        build_pair_swap_indices([r["channel_id"] for r in train_records], seed=int(args.seed))
-        if do_probe else None
-    )
 
     result: dict = {
         "config": config,
@@ -1750,8 +2283,8 @@ def evaluate_config(
             )
         },
         "splits": {
-            "n_train": len(train_records) if do_probe else None,
-            "n_val": len(val_records),
+            "n_train": len(train_kept) if do_probe else None,
+            "n_val": len(val_kept),
             "load_stats": load_stats,
             "encode_stats": enc_stats,
             "channel_overlap_train_val": channel_overlap,
@@ -1764,30 +2297,21 @@ def evaluate_config(
 
     y_train_sig = None
     y_train_eng = None
-    y_val_sig = np.asarray([r["signals"] for r in val_records], dtype=int)
-    y_val_eng = np.asarray([r["engagement"] for r in val_records], dtype=int)
+    y_val_sig = np.asarray([r["signals"] for r in val_kept], dtype=int)
+    y_val_eng = np.asarray([r["engagement"] for r in val_kept], dtype=int)
 
     if do_probe:
-        if len(train_records) == 0:
+        if len(train_kept) == 0:
             raise RuntimeError(f"[{config}] empty train split for probe mode")
-        y_train_sig = np.asarray([r["signals"] for r in train_records], dtype=int)
-        y_train_eng = np.asarray([r["engagement"] for r in train_records], dtype=int)
+        assert train_stream is not None
+        y_train_sig = np.asarray([r["signals"] for r in train_kept], dtype=int)
+        y_train_eng = np.asarray([r["engagement"] for r in train_kept], dtype=int)
         max_iter = int(args.probe_max_iter)
         probe_conditions: Dict[str, dict] = {}
         for cond in conditions:
-            _log(f"[{config}/{cond}] extracting probe hidden states (train={len(train_records)}, val={len(val_records)})")
-            pool_train = extract_pooled_features(
-                model, train_records, config, cond, partner_train, store, device,
-                contiguous=contiguous, eot_id=eot_id, max_seq_len=int(args.max_seq_len),
-                batch_size=int(args.batch_size), pools=pools,
-            )
-            pool_val = extract_pooled_features(
-                model, val_records, config, cond, partner_val, store, device,
-                contiguous=contiguous, eot_id=eot_id, max_seq_len=int(args.max_seq_len),
-                batch_size=int(args.batch_size), pools=pools,
-            )
+            _log(f"[{config}/{cond}] fitting probe (train={len(train_kept)}, val={len(val_kept)})")
             probe_conditions[cond] = evaluate_probe_condition(
-                pool_train, pool_val,
+                train_stream["probe"][cond], val_stream["probe"][cond],
                 y_train_sig, y_val_sig, y_train_eng, y_val_eng,
                 signal_names, pools, C=float(args.probe_c), max_iter=max_iter,
                 primary_pool=primary_pool,
@@ -1806,21 +2330,27 @@ def evaluate_config(
             c: (v.get("primary") or {}) for c, v in probe_conditions.items()
         }
         result["deltas"]["probe"] = compute_deltas(cond_metrics)
-        if bool(args.include_raw_baselines):
+        if include_raw:
             _log(f"[{config}] fitting raw frozen encoder reference baselines")
-            result["raw_baselines"] = evaluate_raw_baselines(
-                store, train_records, val_records, config,
-                y_train_sig, y_val_sig, y_train_eng, y_val_eng,
+            raw_names = (
+                ["raw_dino_only", "raw_wavlm_last", "raw_wavlm_mean"]
+                if config == "video" else ["raw_wavlm_last", "raw_wavlm_mean"]
+            )
+            feats = {
+                name: (train_stream["raw"][name], val_stream["raw"][name])
+                for name in raw_names
+            }
+            result["raw_baselines"] = evaluate_raw_baselines_from_arrays(
+                feats, y_train_sig, y_val_sig, y_train_eng, y_val_eng,
                 signal_names, C=float(args.probe_c), max_iter=int(args.probe_max_iter),
             )
 
     if do_zeroshot:
         zs_conditions: Dict[str, dict] = {}
         for cond in conditions:
-            zs_conditions[cond] = run_zeroshot_condition(
-                model, tok, val_records, store, config, cond, partner_val,
-                contiguous=contiguous, eot_id=eot_id, max_seq_len=int(args.max_seq_len),
-                device=device, batch_size=int(args.batch_size),
+            sc = val_stream["zeroshot"][cond]
+            zs_conditions[cond] = _zeroshot_metrics_from_scores(
+                sc["margins"], sc["eng"], val_kept, signal_names,
             )
         result["zeroshot"] = {"conditions": zs_conditions}
         raw_by_cond = {c: v["raw"] for c, v in zs_conditions.items()}
