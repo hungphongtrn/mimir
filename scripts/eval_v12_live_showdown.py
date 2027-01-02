@@ -655,11 +655,13 @@ def main():
         vision_pool_mode=mcfg["vision_pool_mode"],
         modality_decoupled_norm=mcfg["modality_decoupled_norm"],
         modality_lora_rank=mcfg["modality_lora_rank"],
+        modality_kv_lora_rank=mcfg.get("modality_kv_lora_rank", 0),
         audio_num_layers=mcfg.get("audio_num_layers", 1),
         audio_ml_target_mode=mcfg.get("audio_ml_target_mode", "l12"),
         audio_ml_sample_layers=mcfg.get("audio_ml_sample_layers", 3),
         audio_ml_recon_weight=mcfg.get("audio_ml_recon_weight", 0.0),
         audio_ml_residual_skip=mcfg.get("audio_ml_residual_skip", False),
+        audio_skip_inject_layer=mcfg.get("audio_skip_inject_layer", -1),
     ).to(device)
     load_info = load_checkpoint_state_safe(model, ck["state"], ckpt_resampler_version=resampler_version)
     print(

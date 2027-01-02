@@ -283,6 +283,18 @@ def resolve_model_config(ckpt: dict) -> dict:
     else:
         modality_lora_rank = 0
 
+    has_kv, raw_kv = pick_has("modality_kv_lora_rank")
+    if has_kv:
+        modality_kv_lora_rank = int(raw_kv or 0)
+    elif any(k.startswith("kv_lora_k_down.") and k.endswith(".weight") for k in state_keys):
+        first_kv = next(
+            (state[k] for k in sorted(state_keys) if k.startswith("kv_lora_k_down.") and k.endswith(".weight")),
+            None,
+        )
+        modality_kv_lora_rank = int(first_kv.shape[0]) if (first_kv is not None and getattr(first_kv, "ndim", 0) == 2) else 0
+    else:
+        modality_kv_lora_rank = 0
+
     has_inf, raw_inf = pick_has("cross_modal_infonce_weight")
     if has_inf:
         infonce_w = float(raw_inf or 0.0)
@@ -351,6 +363,7 @@ def resolve_model_config(ckpt: dict) -> dict:
         "v_flow_huber_beta": float(pick("v_flow_huber_beta", 1.0) if pick("v_flow_huber_beta", 1.0) is not None else 1.0),
         "modality_decoupled_norm": modality_decoupled_norm,
         "modality_lora_rank": modality_lora_rank,
+        "modality_kv_lora_rank": modality_kv_lora_rank,
         "cross_modal_infonce_weight": infonce_w,
         "pair_swap_weight": pair_swap_w,
         "audio_num_layers": audio_num_layers,
@@ -383,10 +396,13 @@ def load_checkpoint_state_safe(
     skipped_resampler = []
     skipped_shape = []
     skipped_unexpected = []
+    skipped_kv_lora = []
     for k, v in state.items():
         if k not in model_sd:
             if k.startswith("vision_resampler.") and (src != target or not has_resampler):
                 skipped_resampler.append(k)
+            elif k.startswith("kv_lora_"):
+                skipped_kv_lora.append(k)
             else:
                 skipped_unexpected.append(k)
             continue
@@ -405,7 +421,10 @@ def load_checkpoint_state_safe(
     frozen_prefixes = ("vision_resampler.", "dino.", "wavlm.")
     missing_resampler = [k for k in missing if k.startswith("vision_resampler.")]
     missing_frozen = [k for k in missing if k.startswith(("dino.", "wavlm."))]
-    missing_required = [k for k in missing if not k.startswith(frozen_prefixes)]
+    # Newly added per-modality K/V LoRA adapters (zero-initialized warm-add) are
+    # expected to be absent when loading a rank=0 checkpoint into a rank>0 model.
+    missing_kv_lora = [k for k in missing if k.startswith("kv_lora_")]
+    missing_required = [k for k in missing if not k.startswith(frozen_prefixes) and not k.startswith("kv_lora_")]
     loaded_non_resampler = sum(1 for k in filtered if not k.startswith("vision_resampler."))
     info = {
         "src_resampler_version": src,
@@ -419,7 +438,11 @@ def load_checkpoint_state_safe(
         "skipped_shape_keys": sorted(skipped_shape),
         "skipped_unexpected_count": len(skipped_unexpected),
         "skipped_unexpected_keys": sorted(skipped_unexpected),
-        "missing_count": len(missing),
+        "skipped_kv_lora_count": len(skipped_kv_lora),
+        "skipped_kv_lora_keys": sorted(skipped_kv_lora),
+        "missing_kv_lora_count": len(missing_kv_lora),
+        "missing_kv_lora_keys": sorted(missing_kv_lora),
+        "missing_count": len(missing) - len(missing_kv_lora),
         "missing_resampler_count": len(missing_resampler),
         "missing_frozen_encoder_count": len(missing_frozen),
         "missing_required_count": len(missing_required),
@@ -516,6 +539,7 @@ class MimirV12Live(nn.Module):
         vision_pool_mode: str = "fovea",
         modality_decoupled_norm: bool = False,
         modality_lora_rank: int = 0,
+        modality_kv_lora_rank: int = 0,
         cross_modal_infonce_weight: float = 0.0,
         pair_swap_weight: float = 0.0,
         delta_flow_target: bool = False,
@@ -585,6 +609,9 @@ class MimirV12Live(nn.Module):
         self.flow_horizons = str(flow_horizons or "1")
         self.modality_decoupled_norm = bool(modality_decoupled_norm)
         self.modality_lora_rank = int(modality_lora_rank or 0)
+        self.modality_kv_lora_rank = int(modality_kv_lora_rank or 0)
+        if self.modality_kv_lora_rank < 0:
+            raise ValueError(f"modality_kv_lora_rank must be >= 0, got {modality_kv_lora_rank}")
         self.cross_modal_infonce_weight = float(cross_modal_infonce_weight or 0.0)
         self.pair_swap_weight = float(pair_swap_weight or 0.0)
 
@@ -683,6 +710,41 @@ class MimirV12Live(nn.Module):
             self.modality_lora_up = nn.ModuleList([nn.Linear(self.modality_lora_rank, self.d_model, bias=False) for _ in range(3)])
             for up in self.modality_lora_up:
                 nn.init.zeros_(up.weight)
+
+        # Optional MaLoRA-style per-modality K/V LoRA adapters on every LLM layer.
+        # Rank 0 (default) creates ZERO parameters -> 100% identical state_dict.
+        # Rank > 0 adds separate V/A experts (up zero-init => exact identity at step 0).
+        if self.modality_kv_lora_rank > 0:
+            layers = getattr(getattr(self.llm, "model", None), "layers", None)
+            if not layers:
+                raise ValueError("modality_kv_lora_rank > 0 requires self.llm.model.layers")
+            r = self.modality_kv_lora_rank
+            attn0 = layers[0].self_attn
+            k_out = int(attn0.k_proj.out_features)
+            v_out = int(attn0.v_proj.out_features)
+            llm_dtype = next(self.llm.parameters()).dtype
+
+            def _kv_down():
+                return nn.Linear(self.d_model, r, bias=False).to(dtype=llm_dtype)
+
+            def _kv_up(out_dim):
+                lin = nn.Linear(r, out_dim, bias=False).to(dtype=llm_dtype)
+                nn.init.zeros_(lin.weight)
+                return lin
+
+            n_layers = len(layers)
+            self.kv_lora_k_down = nn.ModuleList(
+                [nn.ModuleList([_kv_down(), _kv_down()]) for _ in range(n_layers)]
+            )
+            self.kv_lora_k_up = nn.ModuleList(
+                [nn.ModuleList([_kv_up(k_out), _kv_up(k_out)]) for _ in range(n_layers)]
+            )
+            self.kv_lora_v_down = nn.ModuleList(
+                [nn.ModuleList([_kv_down(), _kv_down()]) for _ in range(n_layers)]
+            )
+            self.kv_lora_v_up = nn.ModuleList(
+                [nn.ModuleList([_kv_up(v_out), _kv_up(v_out)]) for _ in range(n_layers)]
+            )
 
         # 5. Parallel per-slot Continuous Flow Heads (predict frozen DINOv2 4x4 delta & frozen 24Hz WavLM!)
         self.vision_flow_head = FlowMatchingHead(self.d_model, 768, 640, 3)
@@ -922,6 +984,37 @@ class MimirV12Live(nn.Module):
             out = out + delta
         return out
 
+    def _install_kv_lora_hooks(self, mod_type: torch.Tensor) -> List[object]:
+        """Install temporary per-modality K/V LoRA hooks on every attention layer.
+
+        Vision (CH_VISION) and Audio (CH_AUDIO) tokens each get their own
+        d_model -> r -> kv_dim adapter; CH_TEXT k_proj/v_proj stay untouched.
+        Caller must remove every returned handle in a finally block.
+        """
+        hooks: List[object] = []
+        if self.modality_kv_lora_rank <= 0:
+            return hooks
+        layers = self.llm.model.layers
+        for li, layer in enumerate(layers):
+            for pname, attr_prefix in (("k_proj", "k"), ("v_proj", "v")):
+                proj = getattr(layer.self_attn, pname)
+                downs = getattr(self, f"kv_lora_{attr_prefix}_down")[li]
+                ups = getattr(self, f"kv_lora_{attr_prefix}_up")[li]
+                for expert, mod_id in enumerate((CH_VISION, CH_AUDIO)):
+                    down_m = downs[expert]
+                    up_m = ups[expert]
+
+                    def _hook(module, inputs, output, down_m=down_m, up_m=up_m, mod_id=mod_id):
+                        x = inputs[0]
+                        mask = (mod_type == mod_id).unsqueeze(-1).to(device=x.device, dtype=x.dtype)
+                        delta = up_m(down_m(x * mask)) * mask
+                        if isinstance(output, tuple):
+                            return (output[0] + delta,) + output[1:]
+                        return output + delta
+
+                    hooks.append(proj.register_forward_hook(_hook))
+        return hooks
+
     def parse_flow_horizons(self) -> List[int]:
         hs = []
         for part in str(self.flow_horizons).split(","):
@@ -1100,6 +1193,7 @@ class MimirV12Live(nn.Module):
         a_ml13_12hz: Optional[torch.Tensor] = None,
         contiguous_text_after_sensory: bool = False,
         contiguous_text_label_ids: Optional[List[Optional[List[int]]]] = None,
+        skip_aux_flow_mask: Optional[List[bool]] = None,
     ) -> Dict[str, torch.Tensor]:
         """Apply Foveal Resampler + Conv1D, pack [S x D], run Transformer & Flow.
 
@@ -1132,6 +1226,9 @@ class MimirV12Live(nn.Module):
         pure_text = [bool(x) for x in pure_text_mask] if pure_text_mask is not None else [False] * B
         if len(pure_text) != B:
             raise ValueError(f"pure_text_mask length {len(pure_text)} != batch size {B}")
+        skip_aux = [bool(x) for x in skip_aux_flow_mask] if skip_aux_flow_mask is not None else [False] * B
+        if len(skip_aux) != B:
+            raise ValueError(f"skip_aux_flow_mask length {len(skip_aux)} != batch size {B}")
         effective_S_ticks = [0 if pure_text[i] else S_ticks[i] for i in range(B)]
         S_max = max(effective_S_ticks) if effective_S_ticks else 0
         want_v_div = (
@@ -1372,6 +1469,7 @@ class MimirV12Live(nn.Module):
         for bi in range(B):
             uT = used_ticks_list[bi]
             is_pure = pure_text[bi]
+            row_skip_aux = skip_aux[bi]
             v_sl = v_slices[bi]
             has_v = (not is_pure) and (v_sl is not None) and (not (drop_v_mask is not None and bool(drop_v_mask[bi].item())))
             has_a = (not is_pure) and (not (drop_a_mask is not None and bool(drop_a_mask[bi].item())))
@@ -1390,26 +1488,27 @@ class MimirV12Live(nn.Module):
                     # Vision slots
                     if has_v and t < n_sens_here and t < v_clip_in.shape[0]:
                         x[bi, pos : pos + self.N_V] = v_clip_in[t]
-                        for hz in horizons:
-                            tt = t + hz
-                            if tt < n_sens_here and tt < v_clip_tgt.shape[0]:
-                                nth = 0 if hz == 1 else n_v_pairs
-                                if hz == 1:
-                                    n_v_pairs += 1
-                                is_cut = bool(
-                                    v_cut_flags is not None
-                                    and t < v_cut_flags.shape[0]
-                                    and bool(v_cut_flags[t : min(tt, v_cut_flags.shape[0])].any().item())
-                                )
-                                if is_cut:
-                                    n_v_cuts += 1
-                                else:
-                                    if self.delta_flow_target:
-                                        tval = self.normalize_delta(v_clip_tgt[tt] - v_clip_tgt[t])
+                        if not row_skip_aux:
+                            for hz in horizons:
+                                tt = t + hz
+                                if tt < n_sens_here and tt < v_clip_tgt.shape[0]:
+                                    nth = 0 if hz == 1 else n_v_pairs
+                                    if hz == 1:
+                                        n_v_pairs += 1
+                                    is_cut = bool(
+                                        v_cut_flags is not None
+                                        and t < v_cut_flags.shape[0]
+                                        and bool(v_cut_flags[t : min(tt, v_cut_flags.shape[0])].any().item())
+                                    )
+                                    if is_cut:
+                                        n_v_cuts += 1
                                     else:
-                                        tval = (v_clip_tgt[tt] - v_clip_tgt[t]) / 0.45
-                                    v_tgts[hz][bi, pos : pos + self.N_V] = tval
-                                    v_masks[hz][bi, pos : pos + self.N_V] = True
+                                        if self.delta_flow_target:
+                                            tval = self.normalize_delta(v_clip_tgt[tt] - v_clip_tgt[t])
+                                        else:
+                                            tval = (v_clip_tgt[tt] - v_clip_tgt[t]) / 0.45
+                                        v_tgts[hz][bi, pos : pos + self.N_V] = tval
+                                        v_masks[hz][bi, pos : pos + self.N_V] = True
                         v_tick_pos.append((bi, t, pos))
                     else:
                         x[bi, pos : pos + self.N_V] = m_vis
@@ -1426,32 +1525,33 @@ class MimirV12Live(nn.Module):
                         if skip_seq is not None:
                             skip_seq[bi, pos : pos + self.N_A] = a_skip_flat[bi, t].to(out_dtype)
                         a_tick_pos.append((bi, t, a_start))
-                        for hz in horizons:
-                            tt = t + hz
-                            if tt < n_sens_here:
-                                if ml_all_mode:
-                                    for l in sel_ml_layers:
-                                        cur = audio_ml_norm_all[bi, t, :, l, :]
-                                        fut = audio_ml_norm_all[bi, tt, :, l, :]
-                                        tval = self.normalize_delta(fut - cur)
-                                        a_tgts_ml[hz][int(l)][bi, pos : pos + self.N_A] = tval
-                                else:
-                                    if self.delta_flow_target:
-                                        tval = self.normalize_delta(a_tgt_all[bi, tt] - a_tgt_all[bi, t])
-                                        base = torch.zeros_like(tval)
+                        if not row_skip_aux:
+                            for hz in horizons:
+                                tt = t + hz
+                                if tt < n_sens_here:
+                                    if ml_all_mode:
+                                        for l in sel_ml_layers:
+                                            cur = audio_ml_norm_all[bi, t, :, l, :]
+                                            fut = audio_ml_norm_all[bi, tt, :, l, :]
+                                            tval = self.normalize_delta(fut - cur)
+                                            a_tgts_ml[hz][int(l)][bi, pos : pos + self.N_A] = tval
                                     else:
-                                        tval = a_tgt_all[bi, tt]
-                                        base = a_tgt_all[bi, t]
-                                    a_tgts[hz][bi, pos : pos + self.N_A] = tval
-                                    a_prev[hz][bi, pos : pos + self.N_A] = base
-                                a_masks[hz][bi, pos : pos + self.N_A] = True
-                        if a_horizon > 0 and t + 1 + a_horizon < n_sens_here:
-                            tt = t + 1 + a_horizon
-                            if self.delta_flow_target or ml_all_mode:
-                                tgt_a_h[bi, pos : pos + self.N_A] = self.normalize_delta(a_tgt_all[bi, tt] - a_tgt_all[bi, t])
-                            else:
-                                tgt_a_h[bi, pos : pos + self.N_A] = a_tgt_all[bi, tt]
-                            has_tgt_a_h[bi, pos : pos + self.N_A] = True
+                                        if self.delta_flow_target:
+                                            tval = self.normalize_delta(a_tgt_all[bi, tt] - a_tgt_all[bi, t])
+                                            base = torch.zeros_like(tval)
+                                        else:
+                                            tval = a_tgt_all[bi, tt]
+                                            base = a_tgt_all[bi, t]
+                                        a_tgts[hz][bi, pos : pos + self.N_A] = tval
+                                        a_prev[hz][bi, pos : pos + self.N_A] = base
+                                    a_masks[hz][bi, pos : pos + self.N_A] = True
+                            if a_horizon > 0 and t + 1 + a_horizon < n_sens_here:
+                                tt = t + 1 + a_horizon
+                                if self.delta_flow_target or ml_all_mode:
+                                    tgt_a_h[bi, pos : pos + self.N_A] = self.normalize_delta(a_tgt_all[bi, tt] - a_tgt_all[bi, t])
+                                else:
+                                    tgt_a_h[bi, pos : pos + self.N_A] = a_tgt_all[bi, tt]
+                                has_tgt_a_h[bi, pos : pos + self.N_A] = True
                     else:
                         x[bi, pos : pos + self.N_A] = m_aud
                     mod_type[bi, pos : pos + self.N_A] = CH_AUDIO
@@ -1558,11 +1658,14 @@ class MimirV12Live(nn.Module):
                     return _add_skip(output)
 
                 inject_hook = layers[inject_layer].register_forward_hook(_inject_audio_skip_hook)
+        kv_hooks = self._install_kv_lora_hooks(mod_type) if self.modality_kv_lora_rank > 0 else []
         try:
             h = self.llm.model(inputs_embeds=x, attention_mask=attn_mask_4d, position_ids=pos_ids, use_cache=False, return_dict=True).last_hidden_state
         finally:
             if inject_hook is not None:
                 inject_hook.remove()
+            for _kv_h in kv_hooks:
+                _kv_h.remove()
         # Legacy/default v14 residual skip wire: post-Layer-31 addition only.
         # When audio_skip_inject_layer >= 0 the temporary hook above already
         # injected skip_seq mid-stack, so do NOT add it again after the last layer.
@@ -1618,12 +1721,14 @@ class MimirV12Live(nn.Module):
         l_a = torch.stack(a_losses).mean() if a_losses else h.sum() * 0.0
         l_v_copy = torch.stack(v_copy_losses).mean() if v_copy_losses else h.sum() * 0.0
         l_a_copy = torch.stack(a_copy_losses).mean() if a_copy_losses else h.sum() * 0.0
-        # Current-tick multi-layer reconstruction (masked out on dropped audio / pure text).
+        # Current-tick multi-layer reconstruction (masked out on dropped audio / pure text
+        # and on non-positive av_necessity rows that requested skip_aux_flow_mask).
         l_a_recon = h.sum() * 0.0
-        if self.audio_ml_recon_head is not None and audio_ml_norm_all is not None and a_tick_pos:
-            recon_cond = torch.cat([h[bi, st : st + self.N_A] for bi, _t, st in a_tick_pos], dim=0)
+        recon_tick_pos = [(bi, t, st) for bi, t, st in a_tick_pos if not skip_aux[bi]]
+        if self.audio_ml_recon_head is not None and audio_ml_norm_all is not None and recon_tick_pos:
+            recon_cond = torch.cat([h[bi, st : st + self.N_A] for bi, _t, st in recon_tick_pos], dim=0)
             recon_tgt = torch.cat(
-                [audio_ml_norm_all[bi, t].reshape(self.N_A, self.audio_num_layers * 768) for bi, t, _st in a_tick_pos],
+                [audio_ml_norm_all[bi, t].reshape(self.N_A, self.audio_num_layers * 768) for bi, t, _st in recon_tick_pos],
                 dim=0,
             ).detach()
             l_a_recon = F.mse_loss(self.audio_ml_recon_head(recon_cond.float()), recon_tgt.float())

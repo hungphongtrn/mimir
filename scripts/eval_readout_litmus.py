@@ -1249,6 +1249,7 @@ def main(argv=None):
             vision_pool_mode=mcfg.get("vision_pool_mode", "fovea"),
             modality_decoupled_norm=mcfg.get("modality_decoupled_norm", False),
             modality_lora_rank=mcfg.get("modality_lora_rank", 0),
+            modality_kv_lora_rank=mcfg.get("modality_kv_lora_rank", 0),
             cross_modal_infonce_weight=mcfg.get("cross_modal_infonce_weight", 0.0),
             pair_swap_weight=mcfg.get("pair_swap_weight", 0.0),
             delta_flow_target=mcfg.get("delta_flow_target", False),

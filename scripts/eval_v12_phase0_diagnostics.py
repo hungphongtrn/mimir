@@ -182,6 +182,7 @@ def load_model_from_ckpt(ckpt_path: str, device: torch.device, precision: str = 
         vision_pool_mode=cfg["vision_pool_mode"],
         modality_decoupled_norm=cfg["modality_decoupled_norm"],
         modality_lora_rank=cfg["modality_lora_rank"],
+        modality_kv_lora_rank=cfg.get("modality_kv_lora_rank", 0),
         delta_flow_target=cfg["delta_flow_target"],
         flow_horizons=cfg["flow_horizons"],
         cross_modal_infonce_weight=cfg["cross_modal_infonce_weight"],
@@ -191,6 +192,7 @@ def load_model_from_ckpt(ckpt_path: str, device: torch.device, precision: str = 
         audio_ml_sample_layers=cfg.get("audio_ml_sample_layers", 3),
         audio_ml_recon_weight=cfg.get("audio_ml_recon_weight", 0.0),
         audio_ml_residual_skip=cfg.get("audio_ml_residual_skip", False),
+        audio_skip_inject_layer=cfg.get("audio_skip_inject_layer", -1),
     ).to(device)
     load_info = load_checkpoint_state_safe(model, ck.get("state", ck), ckpt_resampler_version=cfg["vision_resampler"])
     if precision == "fp32":
@@ -891,11 +893,16 @@ def score_rows_logits(
     rows: List[dict],
     batch_size: int = 8,
     return_logits: bool = False,
+    contiguous_text: bool = False,
 ) -> List[dict]:
     """Score option rows [prompt + candidate chunks] conditioned on per-row media tokens.
 
     Each row: {"prompt_chunks": [...], "cand_chunks": [...], "media_tokens": dict|None, "T_media": int,
                "item_i": int, "oi": int}.
+    When contiguous_text=True, post-sensory prompt+candidate text is packed as ONE
+    clean contiguous stream (no dummy sensory mask tokens / BOTs between the
+    prompt's "Answer:" and the candidate option), matching forward_batch's
+    contiguous_text_after_sensory=True layout exactly.
     Returns list of {"sum_lp", "mean_lp", "count", "logits", "targets"} aligned with rows.
     """
     results: List[dict] = [None] * len(rows)  # type: ignore
@@ -916,7 +923,11 @@ def score_rows_logits(
             cand_chunks = r["cand_chunks"]
             text_chunks = prompt_chunks + cand_chunks
             T_media = int(r.get("T_media", 0))
-            S_i = (T_media + len(text_chunks)) * (N_SENSORY + 1) + sum(len(c) for c in text_chunks)
+            if contiguous_text:
+                flat_len = sum(len(c) for c in text_chunks)
+                S_i = T_media * (N_SENSORY + 1) + flat_len
+            else:
+                S_i = (T_media + len(text_chunks)) * (N_SENSORY + 1) + sum(len(c) for c in text_chunks)
             seq_lens.append(S_i)
         S = max(seq_lens)
         x = torch.zeros(B, S, D, device=device, dtype=out_dtype)
@@ -924,6 +935,7 @@ def score_rows_logits(
         slot_ids = torch.zeros(B, S, device=device, dtype=torch.long)
         tick_ids = torch.zeros(B, S, device=device, dtype=torch.long)
         valid_tok = torch.zeros(B, S, device=device, dtype=torch.bool)
+        contig_mask = torch.zeros(B, S, device=device, dtype=torch.bool)
         tgt_w_ids = torch.full((B, S), -100, device=device, dtype=torch.long)
         score_mask = torch.zeros(B, S, device=device, dtype=torch.bool)
         has_skip = any(
@@ -941,8 +953,66 @@ def score_rows_logits(
             v_tokens = media.get("v_tokens") if T_media > 0 else None
             a_tokens = media.get("a_tokens") if T_media > 0 else None
             a_skip = media.get("a_skip") if T_media > 0 else None
-            T_total = T_media + len(text_chunks)
             pos = 0
+            if contiguous_text:
+                # Media ticks: [V][A][BOT] with no LM loss.
+                for t in range(T_media):
+                    if v_tokens is not None:
+                        x[bi, pos:pos + N_V] = v_tokens[t].to(device=device, dtype=out_dtype)
+                    else:
+                        x[bi, pos:pos + N_V] = m_vis
+                    mod_type[bi, pos:pos + N_V] = CH_VISION
+                    slot_ids[bi, pos:pos + N_V] = torch.arange(0, N_V, device=device)
+                    tick_ids[bi, pos:pos + N_V] = t
+                    valid_tok[bi, pos:pos + N_V] = True
+                    pos += N_V
+                    if a_tokens is not None:
+                        x[bi, pos:pos + N_A] = a_tokens[t].to(device=device, dtype=out_dtype)
+                        if skip_seq is not None and a_skip is not None and t < a_skip.shape[0]:
+                            skip_seq[bi, pos:pos + N_A] = a_skip[t].to(device=device, dtype=out_dtype)
+                    else:
+                        x[bi, pos:pos + N_A] = m_aud
+                    mod_type[bi, pos:pos + N_A] = CH_AUDIO
+                    slot_ids[bi, pos:pos + N_A] = torch.arange(N_V, N_SENSORY, device=device)
+                    tick_ids[bi, pos:pos + N_A] = t
+                    valid_tok[bi, pos:pos + N_A] = True
+                    pos += N_A
+                    x[bi, pos] = bot_e
+                    mod_type[bi, pos] = CH_TEXT
+                    slot_ids[bi, pos] = 0
+                    tick_ids[bi, pos] = t
+                    valid_tok[bi, pos] = True
+                    pos += 1
+                # One clean contiguous post-sensory text stream (no dummy masks/BOTs).
+                prompt_flat = [int(t) for c in prompt_chunks for t in c]
+                cand_flat = [int(t) for c in cand_chunks for t in c]
+                flat = prompt_flat + cand_flat
+                M = len(flat)
+                P = len(prompt_flat)
+                L_cand = len(cand_flat)
+                if M > 0:
+                    pos_base = pos
+                    x[bi, pos_base:pos_base + M] = emb_layer(
+                        torch.tensor(flat, device=device, dtype=torch.long)
+                    )
+                    mod_type[bi, pos_base:pos_base + M] = CH_TEXT
+                    slot_ids[bi, pos_base:pos_base + M] = torch.arange(M, device=device)
+                    tick_ids[bi, pos_base:pos_base + M] = T_media
+                    valid_tok[bi, pos_base:pos_base + M] = True
+                    contig_mask[bi, pos_base:pos_base + M] = True
+                    if P > 0 and L_cand > 0:
+                        # Position P-1 predicts cand[0], candidate positions predict
+                        # the next candidate token, final position predicts <eos>.
+                        for j in range(P - 1, M - 1):
+                            tgt_w_ids[bi, pos_base + j] = int(flat[j + 1])
+                            score_mask[bi, pos_base + j] = True
+                        tgt_w_ids[bi, pos_base + M - 1] = int(eot_id)
+                        score_mask[bi, pos_base + M - 1] = True
+                    pos += M
+                assert pos == seq_lens[bi], (pos, seq_lens[bi])
+                continue
+
+            T_total = T_media + len(text_chunks)
             for t in range(T_total):
                 if t < T_media and v_tokens is not None:
                     x[bi, pos:pos + N_V] = v_tokens[t].to(device=device, dtype=out_dtype)
@@ -989,7 +1059,10 @@ def score_rows_logits(
         is_w = mod_type == CH_TEXT
         sens_emb = model.sensory_slot_emb[slot_ids.clamp(0, N_SENSORY - 1)].to(out_dtype)
         w_emb = model.w_subpos_emb[slot_ids.clamp(0, model.max_w_per_tick + 1)].to(out_dtype)
-        x = x + torch.where(is_w.unsqueeze(-1), w_emb, sens_emb)
+        slot_emb = torch.where(is_w.unsqueeze(-1), w_emb, sens_emb)
+        if contiguous_text:
+            slot_emb = torch.where(contig_mask.unsqueeze(-1), torch.zeros_like(slot_emb), slot_emb)
+        x = x + slot_emb
         x = model.apply_input_adapters(x, mod_type)
         allowed = build_overclock_attn_mask(tick_ids, is_w, slot_ids, valid_tok)
         neg_inf = torch.finfo(out_dtype).min
@@ -1085,6 +1158,7 @@ def evaluate_mcq(
     max_seconds: int = 30,
     run_hints: bool = True,
     benchmark_name: str = "Daily-Omni",
+    contiguous_text: bool = False,
 ) -> dict:
     t0 = time.time()
     N = len(items)
@@ -1139,6 +1213,7 @@ def evaluate_mcq(
                 res = score_rows_logits(
                     model, tok, eot_id, device, precision, rows,
                     batch_size=batch_size, return_logits=(cond in ("full", "text_only")),
+                    contiguous_text=contiguous_text,
                 )
                 cond_results[cond] = (res, row_meta)
                 for k, rr in enumerate(res):
@@ -1236,7 +1311,10 @@ def evaluate_mcq(
                             "T_media": Tm,
                         })
                         meta.append((gi, oi))
-                res = score_rows_logits(model, tok, eot_id, device, precision, rows, batch_size=batch_size)
+                res = score_rows_logits(
+                    model, tok, eot_id, device, precision, rows,
+                    batch_size=batch_size, contiguous_text=contiguous_text,
+                )
                 lps = [[0.0] * len(hint_items[gi]["choices"]) for gi in range(len(hint_items))]
                 for k, rr in enumerate(res):
                     gi, oi = meta[k]
@@ -1281,7 +1359,11 @@ def evaluate_mcq(
         "cyclic_permutations": 4,
         "media_mode": media_mode,
         "media_mode_counts": dict(modes_count),
-        "scoring": "length-normalized conditional option log-likelihood (mean token log P) averaged over 4 cyclic option permutations",
+        "scoring": (
+            "length-normalized conditional option log-likelihood (mean token log P) averaged over 4 cyclic option permutations"
+            + (" [clean contiguous post-sensory text]" if contiguous_text else " [legacy tick-masked text]")
+        ),
+        "contiguous_text": bool(contiguous_text),
         "conditions": conditions_out,
         "pmi_calibrated": pmi_out,
         "deltas_pp": deltas_pp,
@@ -1311,6 +1393,8 @@ def main() -> None:
     ap.add_argument("--skip-persistence", action="store_true")
     ap.add_argument("--skip-mcq", action="store_true")
     ap.add_argument("--skip-hints", action="store_true")
+    ap.add_argument("--contiguous-text", action="store_true", default=False,
+                    help="Force clean contiguous post-sensory text scoring for Daily-Omni/StressTest MCQ (auto-enabled when checkpoint config has contiguous_text=True)")
     args = ap.parse_args()
 
     if args.device.startswith("cuda") and not torch.cuda.is_available():
@@ -1324,6 +1408,8 @@ def main() -> None:
     t_all = time.time()
     model, ck, cfg, tok, load_info = load_model_from_ckpt(args.ckpt, device, precision=args.precision)
     eot_id = int(tok.eos_token_id)
+    use_contiguous = bool(args.contiguous_text or cfg.get("contiguous_text", False))
+    _log(f"[mcq] contiguous_text_scoring={use_contiguous} (flag={args.contiguous_text} ckpt={cfg.get('contiguous_text', False)})")
     res = {
         "ckpt": str(args.ckpt),
         "step": ck.get("step", -1) if isinstance(ck, dict) else -1,
@@ -1338,6 +1424,7 @@ def main() -> None:
         },
         "device": str(device),
         "precision": args.precision,
+        "contiguous_text_scoring": bool(use_contiguous),
     }
 
     if not args.skip_persistence:
@@ -1359,6 +1446,7 @@ def main() -> None:
             model, tok, eot_id, device, args.precision, items,
             batch_size=args.batch_size, max_seconds=args.max_media_seconds,
             run_hints=not args.skip_hints, benchmark_name="Daily-Omni",
+            contiguous_text=use_contiguous,
         )
         # Optional StressTest MCQ subset if present locally
         stress_candidates = []
@@ -1381,6 +1469,7 @@ def main() -> None:
                         model, tok, eot_id, device, args.precision, s_items,
                         batch_size=args.batch_size, max_seconds=args.max_media_seconds,
                         run_hints=False, benchmark_name="StressTest",
+                        contiguous_text=use_contiguous,
                     )
                 else:
                     res["stress_test"] = {"present": False, "reason": f"no valid MCQ items in {stress_path}"}

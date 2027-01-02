@@ -1094,6 +1094,19 @@ class _WdsBaseDataset(Dataset):
                 filter_fn=self._filter_fn_for_split,
             )
 
+    def reset_streams(self) -> None:
+        """Reset all streaming state to the deterministic beginning of an epoch.
+
+        Used by WDS validation loaders between eval milestones so every dataset
+        stream is rewound consistently (no dataset silently vanishes after its
+        first-pass shards are exhausted).
+        """
+        self._state_key = None
+        self._rng = None
+        self._streams = {}
+        self._buffer = []
+        self._ensure_state()
+
     def _build_sample(self, raw: dict) -> Optional[dict]:
         raise NotImplementedError
 

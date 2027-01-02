@@ -196,6 +196,7 @@ def model_config_from_checkpoint(ckpt: dict) -> dict:
         "v_flow_huber_beta": cfg.get("v_flow_huber_beta", 1.0),
         "modality_decoupled_norm": cfg.get("modality_decoupled_norm", False),
         "modality_lora_rank": cfg.get("modality_lora_rank", 0),
+        "modality_kv_lora_rank": cfg.get("modality_kv_lora_rank", 0),
         "cross_modal_infonce_weight": cfg.get("cross_modal_infonce_weight", 0.0),
         "pair_swap_weight": cfg.get("pair_swap_weight", 0.0),
         "audio_num_layers": cfg.get("audio_num_layers", 1),
@@ -216,6 +217,7 @@ def load_v12_model_from_checkpoint(
     device: Optional[torch.device] = None,
     encoder_dtype: Optional[torch.dtype] = None,
     audio_skip_inject_layer: Optional[int] = None,
+    modality_kv_lora_rank: Optional[int] = None,
 ) -> Tuple[MimirV12Live, dict, dict]:
     """Load MimirV12Live from --init-ckpt, auto-detecting v12/v13/v14 metadata."""
     ckpt = torch.load(init_ckpt, map_location="cpu", weights_only=False)
@@ -232,6 +234,11 @@ def load_v12_model_from_checkpoint(
         vision_pool_mode=mcfg["vision_pool_mode"],
         modality_decoupled_norm=mcfg["modality_decoupled_norm"],
         modality_lora_rank=mcfg["modality_lora_rank"],
+        modality_kv_lora_rank=(
+            int(modality_kv_lora_rank)
+            if modality_kv_lora_rank is not None
+            else int(mcfg.get("modality_kv_lora_rank", 0))
+        ),
         cross_modal_infonce_weight=mcfg["cross_modal_infonce_weight"],
         pair_swap_weight=mcfg["pair_swap_weight"],
         delta_flow_target=mcfg["delta_flow_target"],
@@ -1760,6 +1767,7 @@ def _collate_common(batch: List[dict]) -> dict:
         "contiguous_text_label_ids": [b.get("contiguous_text_label_ids") for b in batch],
         "drop_v_mask": torch.tensor([bool(b["drop_v"]) for b in batch], dtype=torch.bool),
         "drop_a_mask": torch.tensor([bool(b["drop_a"]) for b in batch], dtype=torch.bool),
+        "skip_aux_flow": torch.tensor([bool(b.get("skip_aux_flow", False)) for b in batch], dtype=torch.bool),
         "datasets": [b.get("dataset", "") for b in batch],
         "text_only": torch.tensor([bool(b.get("text_only", False)) for b in batch], dtype=torch.bool),
         "n_answer_tokens": int(sum(int(b.get("n_answer_tokens", 0)) for b in batch)),
@@ -1870,8 +1878,11 @@ def eval_sft_loss(
     cache_mode: bool,
     max_batches: int = 0,
     contiguous_text: bool = False,
+    reset_val_streams: bool = False,
 ) -> dict:
     model.eval()
+    if reset_val_streams and hasattr(loader, "dataset") and hasattr(loader.dataset, "reset_streams"):
+        loader.dataset.reset_streams()
     total_ce = 0.0
     total_tok = 0
     total_v = 0.0
@@ -1909,6 +1920,7 @@ def eval_sft_loss(
                     sensory_ticks=b["sensory_ticks"],
                     tick_text_label_ids=b["tick_text_label_ids"],
                     **contig_kwargs,
+                    skip_aux_flow_mask=b.get("skip_aux_flow"),
                 )
             else:
                 out = model.forward_batch(
@@ -1917,6 +1929,7 @@ def eval_sft_loss(
                     sensory_ticks=b["sensory_ticks"],
                     tick_text_label_ids=b["tick_text_label_ids"],
                     **contig_kwargs,
+                    skip_aux_flow_mask=b.get("skip_aux_flow"),
                 )
         n_tok = int(out["lm_tokens"].item()) if "lm_tokens" in out else b["n_answer_tokens"]
         l_lm = float(out["l_lm"].item())
@@ -1951,6 +1964,48 @@ def eval_sft_loss(
     res["per_dataset"] = per_ds
     model.train()
     return res
+
+
+# ---------------------------------------------------------------------------
+# WDS SFT + av_necessity deterministic weighted mix
+# ---------------------------------------------------------------------------
+class _AvNecessityMixDataset(Dataset):
+    """Mix MimirWdsSftDataset with MimirWdsAvNecessityDataset at exact weight.
+
+    Uses a deterministic Bresenham schedule over item indices so any full pass
+    over `0..len-1` contains exactly floor(len * av_weight) necessity samples
+    (and the remaining `1 - av_weight` from the renormalized SFT WDS mix).
+    `weights` reflects the effective per-dataset weights including `av_necessity`.
+    """
+
+    def __init__(self, base_ds, av_ds, av_weight: float, length: Optional[int] = None):
+        w = float(av_weight)
+        if not (0.0 <= w < 1.0):
+            raise ValueError(f"av_necessity_weight must be in [0, 1), got {av_weight}")
+        self.base_ds = base_ds
+        self.av_ds = av_ds
+        self.av_weight = w
+        self.length = max(1, int(length if length is not None else len(base_ds)))
+        self.weights: "OrderedDict[str, float]" = OrderedDict()
+        base_weights = getattr(base_ds, "weights", None)
+        if isinstance(base_weights, dict) and base_weights:
+            total = sum(float(v) for v in base_weights.values()) or 1.0
+            for k, v in base_weights.items():
+                self.weights[str(k)] = float(v) / total * (1.0 - w)
+        else:
+            self.weights["sft_wds"] = 1.0 - w
+        if w > 0.0:
+            self.weights["av_necessity"] = w
+
+    def __len__(self) -> int:
+        return self.length
+
+    def __getitem__(self, idx: int):
+        idx = int(idx)
+        take_av = (math.floor((idx + 1) * self.av_weight) > math.floor(idx * self.av_weight))
+        if take_av:
+            return self.av_ds[idx]
+        return self.base_ds[idx]
 
 
 # ---------------------------------------------------------------------------
@@ -2010,6 +2065,12 @@ def parse_args(argv=None):
     ap.add_argument("--sft-wds-mix", default=None,
                     help="WDS SFT dataset mix name:weight,... (default: omnivideo:0.60,meld:0.20,smol_smoltalk:0.20)")
     ap.add_argument("--sft-wds-shuffle-buf", type=int, default=256, help="Per-worker raw clip shuffle buffer size for WDS SFT")
+    ap.add_argument("--av-necessity-weight", type=float, default=0.0,
+                    help="Mix weight for MimirWdsAvNecessityDataset in WDS SFT train loader (e.g. 0.35); remaining 1-w renormalizes --sft-wds-mix")
+    ap.add_argument("--av-necessity-wds-dir", default=None,
+                    help="Local mimir_wds root containing pretrain/{realtalk,seamless_interaction,finevideo,realtalk_val} (defaults to --sft-wds-dir)")
+    ap.add_argument("--modality-kv-lora-rank", type=int, default=0,
+                    help="Per-modality K/V LoRA rank (MaLoRA-style; 0=off, >0 warm-adds zero-init adapters onto init ckpt)")
     return ap.parse_args(argv)
 
 
@@ -2110,6 +2171,7 @@ def make_sft_checkpoint(model: MimirV12Live, args, step: int, val: dict,
         "v_flow_huber_beta": float((init_mcfg or {}).get("v_flow_huber_beta", 1.0)),
         "modality_decoupled_norm": bool(model.modality_decoupled_norm),
         "modality_lora_rank": int(model.modality_lora_rank),
+        "modality_kv_lora_rank": int(getattr(model, "modality_kv_lora_rank", 0)),
         "cross_modal_infonce_weight": float(model.cross_modal_infonce_weight),
         "pair_swap_weight": float(model.pair_swap_weight),
         "audio_num_layers": int(model.audio_num_layers),
@@ -2182,6 +2244,11 @@ def main():
     load_kwargs = {}
     if int(getattr(args, "audio_skip_inject_layer", -1)) != -1:
         load_kwargs["audio_skip_inject_layer"] = int(args.audio_skip_inject_layer)
+    kv_lora_rank = int(getattr(args, "modality_kv_lora_rank", 0) or 0)
+    if kv_lora_rank < 0:
+        raise ValueError(f"--modality-kv-lora-rank must be >= 0, got {kv_lora_rank}")
+    if kv_lora_rank > 0:
+        load_kwargs["modality_kv_lora_rank"] = kv_lora_rank
     model, load_info, init_ckpt = load_v12_model_from_checkpoint(
         args.init_ckpt,
         llm_name=args.llm,
@@ -2219,8 +2286,21 @@ def main():
     if wds_mode:
         from mimir.wds_dataset import MimirWdsSftDataset
 
-        wds_mix = args.sft_wds_mix or "omnivideo:0.60,meld:0.20,smol_smoltalk:0.20"
-        train_ds = MimirWdsSftDataset(
+        wds_mix_str = args.sft_wds_mix or "omnivideo:0.60,meld:0.20,smol_smoltalk:0.20"
+        av_w = float(getattr(args, "av_necessity_weight", 0.0) or 0.0)
+        if av_w < 0.0 or av_w >= 1.0:
+            raise ValueError(f"--av-necessity-weight must be in [0, 1), got {av_w}")
+        train_len = args.steps * args.micro_bs * args.grad_accum + 1024
+        wds_mix = wds_mix_str
+        if av_w > 0.0:
+            base_mix = parse_mix(wds_mix_str)
+            pos_mix = OrderedDict((k, float(v)) for k, v in base_mix.items() if float(v) > 0.0)
+            total_w = sum(pos_mix.values())
+            if total_w <= 0.0:
+                raise ValueError(f"--sft-wds-mix has no positive weights: {wds_mix_str!r}")
+            remaining = 1.0 - av_w
+            wds_mix = OrderedDict((k, (v / total_w) * remaining) for k, v in pos_mix.items())
+        base_train_ds = MimirWdsSftDataset(
             wds_dir=args.sft_wds_dir,
             hf_repo=args.sft_wds_hf_repo,
             mix=wds_mix,
@@ -2238,8 +2318,37 @@ def main():
             rank=rank,
             world_size=world_size,
             seed=args.seed,
-            length=args.steps * args.micro_bs * args.grad_accum + 1024,
+            length=train_len,
         )
+        if av_w > 0.0:
+            from mimir.wds_av_necessity import (
+                DEFAULT_AV_DATASETS,
+                MimirWdsAvNecessityDataset,
+            )
+
+            av_wds_dir = args.av_necessity_wds_dir or args.sft_wds_dir
+            if not av_wds_dir:
+                raise ValueError("--av-necessity-weight > 0 requires --av-necessity-wds-dir (or --sft-wds-dir)")
+            av_train_ds = MimirWdsAvNecessityDataset(
+                av_wds_dir,
+                datasets=DEFAULT_AV_DATASETS,
+                split="train",
+                tokenizer=tok,
+                num_ticks=args.num_ticks,
+                max_seq_len=args.max_seq_len,
+                n_sensory=n_sensory,
+                audio_num_layers=audio_num_layers,
+                audio_tokens_per_tick=audio_tokens_per_tick,
+                shuffle_buf=args.sft_wds_shuffle_buf,
+                rank=rank,
+                world_size=world_size,
+                seed=args.seed,
+                length=train_len,
+                contiguous_text=args.contiguous_text,
+            )
+            train_ds = _AvNecessityMixDataset(base_train_ds, av_train_ds, av_w, length=train_len)
+        else:
+            train_ds = base_train_ds
         val_ds = MimirWdsSftDataset(
             wds_dir=args.sft_wds_dir,
             hf_repo=args.sft_wds_hf_repo,
@@ -2406,6 +2515,7 @@ def main():
                         sensory_ticks=b["sensory_ticks"],
                         tick_text_label_ids=b["tick_text_label_ids"],
                         **contig_kwargs,
+                        skip_aux_flow_mask=b.get("skip_aux_flow"),
                     )
                 else:
                     out = model.forward_batch(
@@ -2416,6 +2526,7 @@ def main():
                         sensory_ticks=b["sensory_ticks"],
                         tick_text_label_ids=b["tick_text_label_ids"],
                         **contig_kwargs,
+                        skip_aux_flow_mask=b.get("skip_aux_flow"),
                     )
                 loss, l_aux = compute_sft_loss(
                     out, args.aux_flow_weight,
@@ -2484,6 +2595,7 @@ def main():
                     model, val_loader, eot_id, device, args.max_seq_len,
                     cache_mode=cache_mode, max_batches=args.val_max_batches,
                     contiguous_text=args.contiguous_text,
+                    reset_val_streams=wds_mode,
                 )
                 print(
                     f"\n[v12-sft VAL step={step}] lm={ev['lm_loss']:.4f} ppl={ev['ppl']:.3f} "
@@ -2514,6 +2626,7 @@ def main():
                 model, val_loader, eot_id, device, args.max_seq_len,
                 cache_mode=cache_mode, max_batches=args.val_max_batches,
                 contiguous_text=args.contiguous_text,
+                reset_val_streams=wds_mode,
             )
         except Exception as e:
             print(f"[v12-sft] WARN final eval skipped ({e}); saving final.pt with last val", flush=True)
