@@ -6,8 +6,19 @@ uncheatable audio-visual match/sync SFT examples:
 
   * Task A (`av_match`): 50% matched (frames_i, wav_i) -> " yes",
     50% swapped (frames_i, wav_j from a different clip_id AND group_id) -> " no".
-  * Task B (`av_sync`): 50% synchronized (frames_i, wav_i) -> " synchronized",
-    50% shifted (frames_i, roll_wav(wav_i, shift_s)) -> " shifted".
+  * Task B (`av_sync`): 50% synchronized -> " synchronized", 50% shifted -> " shifted".
+
+av_sync modes (mimir-27):
+  * "crop" (NEW DEFAULT, mathematically leak-free): no circular roll / splice.
+    Given clip length T ticks, crop T_crop = min(14, max(6, T - 6)) ticks
+    (clamped to T for tiny synthetic clips; falls back to legacy roll only
+    when T - T_crop < 4 ticks).  With magnitude d = min(5, T - T_crop):
+      Yes: 50% (t_v=0, t_a=0), 50% (t_v=d, t_a=d)
+      No : 50% (t_v=0, t_a=d), 50% (t_v=d, t_a=0)
+    Windows are exact sub-slices V=frames[t_v:t_v+T_crop] and
+    A=wav[t_a*8000:(t_a+T_crop)*8000], so P(t_v=0|Yes)==P(t_v=0|No)==0.5
+    and P(t_a=0|Yes)==P(t_a=0|No)==0.5 (exact marginal symmetry).
+  * "roll" (legacy reproducibility only): circular roll_wav(wav_i, shift_s).
 
 Held-out validation (`split="val"`) streams ONLY `realtalk_val` (96 unseen
 clips -> zero train leakage) and deterministically yields 384 balanced items:
@@ -52,6 +63,13 @@ AV_MATCH_TARGETS: Tuple[str, ...] = (" no", " yes")
 AV_SYNC_TARGETS: Tuple[str, ...] = (" shifted", " synchronized")
 AV_SYNC_TRAIN_SHIFTS: Tuple[float, ...] = (-3.5, -2.5, -1.5, 1.5, 2.5, 3.5)
 AV_SYNC_VAL_SHIFT_S = 2.5
+AV_SYNC_MODES: Tuple[str, ...] = ("crop", "roll")
+AV_SYNC_DEFAULT_MODE = "crop"
+AV_SYNC_CROP_MAX_TICKS = 14
+AV_SYNC_CROP_MIN_TICKS = 6
+AV_SYNC_CROP_MARGIN_TICKS = 6
+AV_SYNC_CROP_MIN_SHIFT_TICKS = 4
+AV_SYNC_CROP_PREFERRED_SHIFT_TICKS = 5
 
 DEFAULT_AV_DATASETS: Tuple[str, ...] = ("seamless_interaction", "realtalk", "finevideo")
 VAL_DATASET_NAME = "realtalk_val"
@@ -63,6 +81,53 @@ def roll_wav(wav: torch.Tensor, shift_s: float, sample_rate: int = wf.WDS_AUDIO_
     if shift == 0:
         return wav.clone()
     return torch.roll(wav, shifts=shift, dims=-1)
+
+
+def crop_length_ticks(num_ticks: int) -> int:
+    """Leak-free crop length T_crop = min(14, max(6, T - 6)) clamped to T."""
+    T = int(num_ticks)
+    if T <= 0:
+        return 0
+    tc = min(AV_SYNC_CROP_MAX_TICKS, max(AV_SYNC_CROP_MIN_TICKS, T - AV_SYNC_CROP_MARGIN_TICKS))
+    return max(1, min(T, tc))
+
+
+def crop_shift_ticks(num_ticks: int, preferred: Optional[int] = None) -> int:
+    """Choose magnitude d in [4, T - T_crop] (0 if clip too short for crop mode)."""
+    T = int(num_ticks)
+    tc = crop_length_ticks(T)
+    max_off = T - tc
+    if max_off < AV_SYNC_CROP_MIN_SHIFT_TICKS:
+        return 0
+    pref = AV_SYNC_CROP_PREFERRED_SHIFT_TICKS if preferred is None else int(preferred)
+    d = min(int(pref), max_off)
+    return max(AV_SYNC_CROP_MIN_SHIFT_TICKS, min(d, max_off))
+
+
+def crop_offsets_for_variant(
+    *,
+    positive: bool,
+    variant: int,
+    num_ticks: int,
+    shift_ticks: Optional[int] = None,
+) -> Optional[Tuple[int, int, int, int]]:
+    """Return (t_v_ticks, t_a_ticks, crop_ticks, d) or None if T too short.
+
+    Exact marginal symmetry:
+      Yes: variant 0 -> (0, 0); variant 1 -> (d, d)
+      No : variant 0 -> (0, d); variant 1 -> (d, 0)
+    """
+    T = int(num_ticks)
+    tc = crop_length_ticks(T)
+    d = crop_shift_ticks(T, shift_ticks)
+    if d <= 0:
+        return None
+    v = int(variant) % 2
+    if positive:
+        t_v, t_a = (0, 0) if v == 0 else (d, d)
+    else:
+        t_v, t_a = (0, d) if v == 0 else (d, 0)
+    return int(t_v), int(t_a), int(tc), int(d)
 
 
 def _encode_ids(tok, text: str) -> List[int]:
@@ -278,10 +343,18 @@ def build_necessity_sample(
     mp4_size: int = 224,
     contiguous_text: bool = True,
     eos_id: Optional[int] = None,
+    av_sync_mode: str = AV_SYNC_DEFAULT_MODE,
+    crop_variant: Optional[int] = None,
+    shift_ticks: Optional[int] = None,
+    t_v_ticks: Optional[int] = None,
+    t_a_ticks: Optional[int] = None,
 ) -> Optional[dict]:
     """Decode one primary/partner clip pair into a collate_sft_live-ready dict."""
     if task not in ("av_match", "av_sync"):
         raise ValueError(f"unknown task {task!r}")
+    sync_mode = str(av_sync_mode or AV_SYNC_DEFAULT_MODE).lower()
+    if sync_mode not in AV_SYNC_MODES:
+        raise ValueError(f"av_sync_mode must be one of {AV_SYNC_MODES}, got {av_sync_mode!r}")
     meta_i = _raw_meta(primary)
     T_i = int(meta_i.get("num_ticks", 0) or num_ticks)
     T_i = max(1, T_i)
@@ -295,7 +368,35 @@ def build_necessity_sample(
         T_a = max(1, int(meta_j.get("num_ticks", 0) or num_ticks))
         audio_raw = partner
 
+    crop_info = None
+    effective_sync_mode = sync_mode
+    if task == "av_sync" and sync_mode == "crop":
+        T_min = min(T_i, T_a)
+        co = crop_offsets_for_variant(
+            positive=bool(positive),
+            variant=0 if crop_variant is None else int(crop_variant),
+            num_ticks=T_min,
+            shift_ticks=shift_ticks,
+        )
+        if co is not None:
+            tv, ta, tc, d = co
+            if t_v_ticks is not None:
+                tv = int(t_v_ticks)
+            if t_a_ticks is not None:
+                ta = int(t_a_ticks)
+            if not (0 <= tv and tv + tc <= T_i and 0 <= ta and ta + tc <= T_a):
+                raise ValueError(
+                    f"crop window out of bounds: t_v={tv}, t_a={ta}, T_crop={tc}, T_i={T_i}, T_a={T_a}"
+                )
+            crop_info = (tv, ta, tc, d)
+        else:
+            # Tiny synthetic clip cannot fit a >=4-tick crop offset; fall back
+            # to the legacy circular roll only in this degenerate case.
+            effective_sync_mode = "roll"
+
     desired_S = max(1, min(int(num_ticks), T_i, T_a))
+    if crop_info is not None:
+        desired_S = max(1, min(int(crop_info[2]), desired_S))
     eos = int(eos_id if eos_id is not None else getattr(tokenizer, "eos_token_id", 0) or 0)
     pids = _encode_ids(tokenizer, prompt)
     aids = _encode_ids(tokenizer, answer)
@@ -319,20 +420,45 @@ def build_necessity_sample(
 
     try:
         frames_all = _decode_frames(primary, T_i, mp4_size=mp4_size)
-        frames_sel, _ = _select_media_ticks(frames_all, None, S, T_i)
         wav_all = _decode_wav(audio_raw, T_a)
-        _, wav_sel = _select_media_ticks(None, wav_all, S, T_a)
+        if crop_info is not None:
+            tv, ta, tc, _d = crop_info
+            frames_crop = frames_all[tv : tv + tc].contiguous()
+            wav_crop = wav_all[ta * wf.WDS_SAMPLES_PER_TICK : (ta + tc) * wf.WDS_SAMPLES_PER_TICK].contiguous()
+            if frames_crop.shape[0] != tc or wav_crop.shape[0] != tc * wf.WDS_SAMPLES_PER_TICK:
+                raise ValueError("crop slice produced unexpected length")
+            frames_sel, _ = _select_media_ticks(frames_crop, None, S, tc)
+            _, wav_sel = _select_media_ticks(None, wav_crop, S, tc)
+        else:
+            frames_sel, _ = _select_media_ticks(frames_all, None, S, T_i)
+            _, wav_sel = _select_media_ticks(None, wav_all, S, T_a)
     except Exception:
         return None
     if frames_sel is None or wav_sel is None:
         return None
-    if task == "av_sync" and not positive:
+
+    used_circular_roll = False
+    if task == "av_sync" and not positive and effective_sync_mode == "roll":
         wav_sel = roll_wav(wav_sel, float(shift_s), sample_rate=wf.WDS_AUDIO_SR)
+        used_circular_roll = True
 
     v_clip_id = _clip_id(primary)
     a_clip_id = _clip_id(audio_raw)
     group_id = _group_id(primary)
     is_negative = not bool(positive)
+    if crop_info is not None:
+        tv, ta, tc, d = crop_info
+        relative_shift_ticks = int(ta - tv)
+        recorded_shift_ticks = int(d)
+        recorded_shift_s = float(relative_shift_ticks) * (wf.WDS_SAMPLES_PER_TICK / float(wf.WDS_AUDIO_SR))
+        rec_t_v, rec_t_a, rec_crop = int(tv), int(ta), int(tc)
+    else:
+        relative_shift_ticks = None
+        recorded_shift_ticks = None
+        recorded_shift_s = float(shift_s) if (task == "av_sync" and not positive) else 0.0
+        rec_t_v = 0 if task == "av_sync" and effective_sync_mode == "roll" else None
+        rec_t_a = 0 if task == "av_sync" and effective_sync_mode == "roll" else None
+        rec_crop = None
     return {
         "dataset": task,
         "task": task,
@@ -347,7 +473,15 @@ def build_necessity_sample(
         "is_negative": bool(is_negative),
         "is_swapped": bool(is_swap),
         "is_shifted": bool(task == "av_sync" and not positive),
-        "shift_s": float(shift_s) if (task == "av_sync" and not positive) else 0.0,
+        "shift_s": recorded_shift_s if task == "av_sync" else 0.0,
+        "shift_ticks": recorded_shift_ticks,
+        "relative_shift_ticks": relative_shift_ticks,
+        "av_sync_mode": sync_mode if task == "av_sync" else None,
+        "av_sync_effective_mode": effective_sync_mode if task == "av_sync" else None,
+        "used_circular_roll": bool(used_circular_roll),
+        "t_v_ticks": rec_t_v,
+        "t_a_ticks": rec_t_a,
+        "crop_ticks": rec_crop,
         "skip_aux_flow": bool(is_negative),
         "prompt": str(prompt),
         "answer": str(answer),
@@ -401,12 +535,16 @@ class MimirWdsAvNecessityDataset(Dataset):
         refresh_interval_s: float = 60.0,
         max_val_clips: int = 96,
         max_w_per_tick: int = 16,
+        av_sync_mode: str = AV_SYNC_DEFAULT_MODE,
     ):
         if tokenizer is None:
             raise ValueError("MimirWdsAvNecessityDataset requires a tokenizer")
         self.split = str(split)
         if self.split not in ("train", "val"):
             raise ValueError(f"split must be 'train' or 'val', got {split!r}")
+        self.av_sync_mode = str(av_sync_mode or AV_SYNC_DEFAULT_MODE).lower()
+        if self.av_sync_mode not in AV_SYNC_MODES:
+            raise ValueError(f"av_sync_mode must be one of {AV_SYNC_MODES}, got {av_sync_mode!r}")
         self.tokenizer = tokenizer
         self.tok = tokenizer
         self.num_ticks = int(num_ticks)
@@ -443,6 +581,8 @@ class MimirWdsAvNecessityDataset(Dataset):
         self._indexes: Dict[str, List[dict]] = {}
         self._ds_ptr = 0
         self._counter = 0
+        self._sync_yes_counter = 0
+        self._sync_no_counter = 0
         self._val_clips: List[dict] = []
 
         if self.split == "val":
@@ -524,6 +664,8 @@ class MimirWdsAvNecessityDataset(Dataset):
         self._pool = []
         self._counter = 0
         self._ds_ptr = 0
+        self._sync_yes_counter = 0
+        self._sync_no_counter = 0
         self._ds_epochs = {ds: 0 for ds in self.datasets}
         self._streams = {ds: self._make_stream(ds, wg, tw, 0) for ds in self.datasets}
 
@@ -631,6 +773,8 @@ class MimirWdsAvNecessityDataset(Dataset):
             mp4_size=self.mp4_size,
             contiguous_text=self.contiguous_text,
             eos_id=int(getattr(self.tokenizer, "eos_token_id", 0) or 0),
+            av_sync_mode=self.av_sync_mode,
+            crop_variant=(i % 2),
         )
         if sample is None:
             raise RuntimeError(f"failed to build av_necessity val item {idx}")
@@ -653,6 +797,7 @@ class MimirWdsAvNecessityDataset(Dataset):
             primary = self._pool[p_idx]
             partner = primary
             shift_s = 0.0
+            crop_variant = None
             if task == "av_match":
                 prompt = rng.choice(AV_MATCH_PROMPTS)
                 if positive:
@@ -681,9 +826,12 @@ class MimirWdsAvNecessityDataset(Dataset):
                 prompt = rng.choice(AV_SYNC_PROMPTS)
                 if positive:
                     answer = AV_SYNC_TARGETS[1]
+                    shift_s = 0.0
+                    crop_variant = int(self._sync_yes_counter % 2)
                 else:
                     answer = AV_SYNC_TARGETS[0]
                     shift_s = float(rng.choice(AV_SYNC_TRAIN_SHIFTS))
+                    crop_variant = int(self._sync_no_counter % 2)
 
             sample = build_necessity_sample(
                 task=task,
@@ -702,12 +850,19 @@ class MimirWdsAvNecessityDataset(Dataset):
                 mp4_size=self.mp4_size,
                 contiguous_text=self.contiguous_text,
                 eos_id=int(getattr(self.tokenizer, "eos_token_id", 0) or 0),
+                av_sync_mode=self.av_sync_mode,
+                crop_variant=crop_variant,
             )
             if sample is None:
                 self._refresh_slot(p_idx)
                 continue
             self._refresh_slot(p_idx)
             self._counter += 1
+            if task == "av_sync":
+                if positive:
+                    self._sync_yes_counter += 1
+                else:
+                    self._sync_no_counter += 1
             return sample
         raise RuntimeError("MimirWdsAvNecessityDataset failed to build a valid sample after 64 attempts")
 

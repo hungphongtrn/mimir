@@ -85,6 +85,8 @@ def parse_args(argv=None):
     ap.add_argument("--gen-max-new-tokens", type=int, default=6)
     ap.add_argument("--max-items", type=int, default=0, help="Optional cap on val items (0=all 384)")
     ap.add_argument("--seed", type=int, default=42)
+    ap.add_argument("--av-sync-mode", choices=["crop", "roll"], default="crop",
+                    help="av_sync shift construction: crop (leak-free crop-offset default) or roll (legacy circular)")
     ap.add_argument("--smoke-test", action="store_true", default=False)
     return ap.parse_args(argv)
 
@@ -253,19 +255,22 @@ def _build_val_records(model: MimirV12Live, tok, mcfg: dict, args, device: torch
         shuffle_buf=0,
         contiguous_text=contiguous,
         mp4_size=224,
+        av_sync_mode=str(getattr(args, "av_sync_mode", "crop") or "crop"),
     )
     n_total = len(ds)
     n_items = n_total if not args.max_items or args.max_items <= 0 else min(n_total, int(args.max_items))
-    v_cache: Dict[Tuple[str, int], torch.Tensor] = {}
-    a_cache: Dict[Tuple[str, float, int], torch.Tensor] = {}
+    v_cache: Dict[Tuple[str, Optional[int], int], torch.Tensor] = {}
+    a_cache: Dict[Tuple[str, Optional[int], Optional[int], int], torch.Tensor] = {}
     records: List[dict] = []
     model.eval()
     for idx in range(n_items):
         item = ds[idx]
         S = int(item["sensory_ticks"])
-        v_key = (str(item.get("v_clip_id", "")), S)
+        t_v = item.get("t_v_ticks")
+        t_a = item.get("t_a_ticks")
+        v_key = (str(item.get("v_clip_id", "")), int(t_v) if t_v is not None else None, S)
         shift_s = round(float(item.get("shift_s", 0.0)), 3)
-        a_key = (str(item.get("a_clip_id", "")), shift_s, S)
+        a_key = (str(item.get("a_clip_id", "")), int(t_a) if t_a is not None else None, int(item.get("crop_ticks") or 0) or None, S)
         if v_key not in v_cache:
             frames = item["frames"].to(device)
             with torch.no_grad():
@@ -295,6 +300,11 @@ def _build_val_records(model: MimirV12Live, tok, mcfg: dict, args, device: torch
             "v_clip_id": item.get("v_clip_id"),
             "a_clip_id": item.get("a_clip_id"),
             "shift_s": item.get("shift_s", 0.0),
+            "shift_ticks": item.get("shift_ticks"),
+            "t_v_ticks": item.get("t_v_ticks"),
+            "t_a_ticks": item.get("t_a_ticks"),
+            "crop_ticks": item.get("crop_ticks"),
+            "av_sync_mode": item.get("av_sync_mode"),
             "skip_aux_flow": item.get("skip_aux_flow", False),
         }
         records.append(rec)
@@ -581,6 +591,7 @@ def evaluate_records(
                 "contiguous_text": contiguous,
                 "audio_skip_inject_layer": int(mcfg.get("audio_skip_inject_layer", -1)),
                 "modality_kv_lora_rank": int(mcfg.get("modality_kv_lora_rank", 0)),
+                "av_sync_mode": str(getattr(args, "av_sync_mode", "crop") or "crop"),
             },
         }
     tasks_present = sorted(set(str(r["task"]) for r in records))
@@ -718,8 +729,10 @@ def evaluate_records(
             "audio_num_layers": int(model.audio_num_layers),
             "audio_target_hz": float(model.audio_target_hz),
             "vision_num_queries": int(model.N_V),
+            "av_sync_mode": str(getattr(args, "av_sync_mode", "crop") or "crop"),
         },
         "n_items": len(records),
+        "av_sync_mode": str(getattr(args, "av_sync_mode", "crop") or "crop"),
         "n_clips_used": len(set(
             (str(r.get("v_clip_id", "")), str(r.get("a_clip_id", ""))) for r in records
         )) if any("v_clip_id" in r for r in records) else None,

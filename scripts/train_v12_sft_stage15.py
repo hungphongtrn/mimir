@@ -206,6 +206,14 @@ def model_config_from_checkpoint(ckpt: dict) -> dict:
         "audio_ml_residual_skip": cfg.get("audio_ml_residual_skip", False),
         "audio_skip_inject_layer": cfg.get("audio_skip_inject_layer", -1),
         "contiguous_text": cfg.get("contiguous_text", False),
+        "vision_state_recon": cfg.get("vision_state_recon", False),
+        "xmodal_v2a_separate_head": cfg.get("xmodal_v2a_separate_head", False),
+        "cross_modal_masked_state": cfg.get("cross_modal_masked_state", False),
+        "xmodal_state_weight": cfg.get("xmodal_state_weight", 0.0),
+        "xmodal_state_nce_weight": cfg.get("xmodal_state_nce_weight", 0.0),
+        "xmodal_state_nce_temp": cfg.get("xmodal_state_nce_temp", 0.07),
+        "xmodal_a2v_centered": cfg.get("xmodal_a2v_centered", False),
+        "leading_space_text": cfg.get("leading_space_text", False),
     }
 
 
@@ -253,6 +261,8 @@ def load_v12_model_from_checkpoint(
             if audio_skip_inject_layer is not None
             else int(mcfg.get("audio_skip_inject_layer", -1))
         ),
+        vision_state_recon=bool(mcfg.get("vision_state_recon", False)),
+        xmodal_v2a_separate_head=bool(mcfg.get("xmodal_v2a_separate_head", False)),
         encoder_dtype=(
             encoder_dtype
             if encoder_dtype is not None
@@ -2008,6 +2018,323 @@ class _AvNecessityMixDataset(Dataset):
         return self.base_ds[idx]
 
 
+class _ExtraSourceMixDataset(Dataset):
+    """Mix a base SFT dataset with weighted extra live datasets deterministically.
+
+    Extra weights together must be < 1.0; the base source receives the remaining
+    probability.  A Smooth Weighted Round-Robin schedule is precomputed for the
+    full pass so counts match weights closely and per-index access is stateless.
+    """
+
+    def __init__(self, base_ds, extras, length: Optional[int] = None):
+        self.base_ds = base_ds
+        self.extras = [(str(name), ds, float(w)) for name, ds, w in extras if float(w) > 0.0]
+        if not self.extras:
+            raise ValueError("_ExtraSourceMixDataset requires at least one positive extra weight")
+        total_extra = sum(w for _n, _ds, w in self.extras)
+        if total_extra <= 0.0 or total_extra >= 1.0:
+            raise ValueError(f"sum of extra SFT weights must be in (0, 1), got {total_extra}")
+        self.length = max(1, int(length if length is not None else len(base_ds)))
+        base_remaining = 1.0 - total_extra
+        self.weights: "OrderedDict[str, float]" = OrderedDict()
+        base_weights = getattr(base_ds, "weights", None)
+        if isinstance(base_weights, dict) and base_weights:
+            total = sum(float(v) for v in base_weights.values()) or 1.0
+            for k, v in base_weights.items():
+                self.weights[str(k)] = float(v) / total * base_remaining
+        else:
+            self.weights["base_sft"] = base_remaining
+        for name, _ds, w in self.extras:
+            self.weights[name] = float(w)
+        # Smooth weighted round robin schedule over [extra_0, ..., extra_k-1, base].
+        probs = [w for _n, _ds, w in self.extras] + [base_remaining]
+        current = [0.0] * len(probs)
+        sched: List[int] = []
+        for _ in range(self.length):
+            for k in range(len(probs)):
+                current[k] += probs[k]
+            pick = max(range(len(probs)), key=lambda k: current[k])
+            current[pick] -= 1.0
+            sched.append(int(pick))
+        self._schedule = sched
+
+    def __len__(self) -> int:
+        return self.length
+
+    def __getitem__(self, idx: int):
+        i = int(idx) % self.length
+        pick = self._schedule[i]
+        if pick < len(self.extras):
+            _name, ds, _w = self.extras[pick]
+            return ds[idx]
+        return self.base_ds[idx]
+
+
+class _ConcatValDataset(Dataset):
+    """Deterministic concatenation of validation datasets (index modulo per-set)."""
+
+    def __init__(self, datasets_list):
+        self.datasets = [d for d in datasets_list if d is not None and len(d) > 0]
+        if not self.datasets:
+            raise ValueError("_ConcatValDataset requires at least one non-empty dataset")
+        self._offsets = []
+        total = 0
+        for d in self.datasets:
+            self._offsets.append((total, len(d)))
+            total += len(d)
+        self.length = total
+        self.weights = {}
+
+    def __len__(self) -> int:
+        return self.length
+
+    def reset_streams(self):
+        for d in self.datasets:
+            if hasattr(d, "reset_streams"):
+                d.reset_streams()
+
+    def __getitem__(self, idx: int):
+        i = int(idx) % self.length
+        for d, (off, L) in zip(self.datasets, self._offsets):
+            if off <= i < off + L:
+                return d[i - off]
+        return self.datasets[-1][0]
+
+
+def _build_extra_train_val_sources(
+    args, tok, name: str, weight: float, train_len: int,
+    n_sensory: int, audio_num_layers: int, audio_tokens_per_tick: int,
+):
+    if weight <= 0.0:
+        return None, None
+    if name == "ssb":
+        if not getattr(args, "ssb_dir", None):
+            raise ValueError("--ssb-weight > 0 requires --ssb-dir")
+        from mimir.ssb_sft_dataset import SSBSftDataset
+        tr = SSBSftDataset(
+            args.ssb_dir, tok,
+            config=str(getattr(args, "ssb_config", "both") or "both"),
+            human_only=bool(getattr(args, "ssb_human_only", False)),
+            split="train",
+            num_ticks=args.num_ticks, max_seq_len=args.max_seq_len,
+            n_sensory=n_sensory, audio_num_layers=audio_num_layers,
+            audio_tokens_per_tick=audio_tokens_per_tick,
+            seed=args.seed, length=train_len,
+        )
+        val = None
+        try:
+            val = SSBSftDataset(
+                args.ssb_dir, tok,
+                config=str(getattr(args, "ssb_config", "both") or "both"),
+                human_only=bool(getattr(args, "ssb_human_only", False)),
+                split="val",
+                num_ticks=args.num_ticks, max_seq_len=args.max_seq_len,
+                n_sensory=n_sensory, audio_num_layers=audio_num_layers,
+                audio_tokens_per_tick=audio_tokens_per_tick,
+                seed=args.seed,
+            )
+        except Exception:
+            val = None
+        return tr, val
+    if name == "expresso":
+        if not getattr(args, "expresso_dir", None):
+            raise ValueError("--expresso-weight > 0 requires --expresso-dir")
+        from mimir.expresso_sft_dataset import ExpressoSftDataset
+        tr = ExpressoSftDataset(
+            args.expresso_dir, tok, split="train",
+            num_ticks=args.num_ticks, max_seq_len=args.max_seq_len,
+            n_sensory=n_sensory, audio_num_layers=audio_num_layers,
+            audio_tokens_per_tick=audio_tokens_per_tick,
+            length=train_len,
+        )
+        val = None
+        try:
+            val = ExpressoSftDataset(
+                args.expresso_dir, tok, split="val",
+                num_ticks=args.num_ticks, max_seq_len=args.max_seq_len,
+                n_sensory=n_sensory, audio_num_layers=audio_num_layers,
+                audio_tokens_per_tick=audio_tokens_per_tick,
+            )
+        except Exception:
+            val = None
+        return tr, val
+    return None, None
+
+
+def _slice_collated_batch(b: dict, indices: List[int]) -> dict:
+    """Slice a collated SFT batch to selected row indices for lightweight aux pass."""
+    B = int(b.get("B", len(indices)))
+    out = dict(b)
+    list_per_row = {
+        "frames_list", "v_patches_list", "tick_text_ids", "tick_text_label_ids",
+        "contiguous_text_label_ids", "datasets", "ticks_per_clip", "sensory_ticks",
+    }
+    for k, v in b.items():
+        if k in list_per_row:
+            if isinstance(v, list) and len(v) == B:
+                out[k] = [v[i] for i in indices]
+        elif torch.is_tensor(v):
+            if v.ndim >= 1 and int(v.shape[0]) == B:
+                out[k] = v[indices].clone()
+        elif isinstance(v, list) and len(v) == B:
+            out[k] = [v[i] for i in indices]
+    out["B"] = len(indices)
+    st = out.get("sensory_ticks")
+    if isinstance(st, list) and st:
+        out["max_sens"] = max(int(x) for x in st)
+    return out
+
+
+def _model_supports_xmodal_state_anchor(model: MimirV12Live) -> bool:
+    v2a_ok = (
+        getattr(model, "xmodal_v2a_state_head", None) is not None
+        or getattr(model, "audio_ml_recon_head", None) is not None
+    )
+    a2v_ok = getattr(model, "vision_state_recon_head", None) is not None
+    return bool(v2a_ok or a2v_ok)
+
+
+def _run_xmodal_aux_anchor(
+    model: MimirV12Live,
+    b: dict,
+    device: torch.device,
+    args,
+    eot_id: int,
+    cache_mode: bool,
+    contig_kwargs: dict,
+    v_div_w: float,
+    step: int,
+):
+    """Lightweight v15 cross-modal masked state + tick InfoNCE anchor.
+
+    Uses at most 2 sensory A+V clips from the SFT batch.  When >=2 clips are
+    available both directions run in one forward (V->A_t with audio masked and
+    A->V_t with vision masked); with 1 clip the direction alternates by step.
+    Returns (loss_tensor_or_None, stats_dict).
+    """
+    state_w = float(getattr(args, "aux_xmodal_state_weight", 0.0) or 0.0)
+    nce_w = float(getattr(args, "aux_xmodal_nce_weight", 0.0) or 0.0)
+    if state_w <= 0.0 and nce_w <= 0.0:
+        return None, {}
+    if not _model_supports_xmodal_state_anchor(model):
+        return None, {"supported": 0}
+    B = int(b.get("B", 0))
+    tv = b.get("text_only")
+    dv = b["drop_v_mask"]
+    da = b["drop_a_mask"]
+    st = b.get("sensory_ticks") or []
+    eligible = []
+    for i in range(B):
+        is_text = bool(tv[i].item()) if torch.is_tensor(tv) and i < len(tv) else False
+        if is_text:
+            continue
+        if bool(dv[i].item()) or bool(da[i].item()):
+            continue
+        if i >= len(st) or int(st[i]) <= 0:
+            continue
+        eligible.append(i)
+    if not eligible:
+        return None, {"eligible": 0}
+    chosen = eligible[:2]
+    sub = _slice_collated_batch(b, chosen)
+    n = len(chosen)
+    v2a_ok = (
+        getattr(model, "xmodal_v2a_state_head", None) is not None
+        or getattr(model, "audio_ml_recon_head", None) is not None
+    )
+    a2v_ok = getattr(model, "vision_state_recon_head", None) is not None
+    drop_v_local = [False] * n
+    drop_a_local = [False] * n
+    if n >= 2 and v2a_ok and a2v_ok:
+        # half V->A_t (keep V, mask A), half A->V_t (keep A, mask V)
+        half = max(1, n // 2)
+        for j in range(n):
+            if j < half:
+                drop_a_local[j] = True
+            else:
+                drop_v_local[j] = True
+    else:
+        want_v2a = bool((step % 2) == 1)
+        if want_v2a and not v2a_ok:
+            want_v2a = False
+        if (not want_v2a) and not a2v_ok:
+            want_v2a = True
+        if not (v2a_ok or a2v_ok):
+            return None, {"supported": 0}
+        for j in range(n):
+            if want_v2a:
+                drop_a_local[j] = True
+            else:
+                drop_v_local[j] = True
+    sub["drop_v_mask"] = torch.tensor(drop_v_local, dtype=torch.bool)
+    sub["drop_a_mask"] = torch.tensor(drop_a_local, dtype=torch.bool)
+    sub["skip_aux_flow"] = torch.zeros(n, dtype=torch.bool)
+    sub["text_only"] = torch.zeros(n, dtype=torch.bool)
+    dv_sub = sub["drop_v_mask"].to(device)
+    da_sub = sub["drop_a_mask"].to(device)
+    avail_v = torch.ones(n, dtype=torch.bool, device=device)
+    avail_a = torch.ones(n, dtype=torch.bool, device=device)
+    aux_contig_kwargs = dict(contig_kwargs)
+    if "contiguous_text_label_ids" in aux_contig_kwargs:
+        aux_contig_kwargs["contiguous_text_label_ids"] = sub.get("contiguous_text_label_ids")
+    aux_kwargs = dict(
+        cross_modal_masked_state=True,
+        cross_modal_state_nce_weight=float(nce_w),
+        cross_modal_state_nce_temp=float((getattr(model, "model_config", {}) or {}).get("xmodal_state_nce_temp", 0.07)) if isinstance(getattr(model, "model_config", None), dict) else 0.07,
+        avail_v_mask=avail_v,
+        avail_a_mask=avail_a,
+    )
+    if cache_mode:
+        audio_kw = (
+            {"a_ml13": sub["a_ml13"].to(device, non_blocking=True)}
+            if sub.get("a_ml13") is not None
+            else {"a_feats": sub["a_feats"].to(device, non_blocking=True) if sub.get("a_feats") is not None else None}
+        )
+        out_aux = model.forward_batch(
+            None, None, sub["ticks_per_clip"], sub["tick_text_ids"], eot_id,
+            drop_v_mask=dv_sub, drop_a_mask=da_sub, max_seq_len=args.max_seq_len,
+            v_patches_list=sub["v_patches_list"], **audio_kw,
+            sensory_ticks=sub["sensory_ticks"],
+            tick_text_label_ids=sub["tick_text_label_ids"],
+            **aux_contig_kwargs,
+            skip_aux_flow_mask=sub.get("skip_aux_flow"),
+            **aux_kwargs,
+        )
+    else:
+        out_aux = model.forward_batch(
+            sub["frames_list"], sub["wavs"].to(device, non_blocking=True),
+            sub["ticks_per_clip"], sub["tick_text_ids"], eot_id,
+            drop_v_mask=dv_sub, drop_a_mask=da_sub, max_seq_len=args.max_seq_len,
+            v_query_div_weight=v_div_w,
+            sensory_ticks=sub["sensory_ticks"],
+            tick_text_label_ids=sub["tick_text_label_ids"],
+            **aux_contig_kwargs,
+            skip_aux_flow_mask=sub.get("skip_aux_flow"),
+            **aux_kwargs,
+        )
+    state_terms = []
+    if "has_v2a_state" in out_aux and bool(out_aux["has_v2a_state"].item()):
+        state_terms.append(out_aux["l_v2a_state"])
+    if "has_a2v_state" in out_aux and bool(out_aux["has_a2v_state"].item()):
+        state_terms.append(out_aux["l_a2v_state"])
+    nce_terms = []
+    if "has_v2a_nce" in out_aux and bool(out_aux["has_v2a_nce"].item()):
+        nce_terms.append(out_aux["l_v2a_nce"])
+    if "has_a2v_nce" in out_aux and bool(out_aux["has_a2v_nce"].item()):
+        nce_terms.append(out_aux["l_a2v_nce"])
+    loss_aux = None
+    stats = {"eligible": len(eligible), "used": n, "state_terms": len(state_terms), "nce_terms": len(nce_terms)}
+    if state_w > 0.0 and state_terms:
+        st_loss = sum(state_terms) / float(len(state_terms))
+        stats["state"] = float(st_loss.detach().item())
+        loss_aux = state_w * st_loss if loss_aux is None else loss_aux + state_w * st_loss
+    if nce_w > 0.0 and nce_terms:
+        nc_loss = sum(nce_terms) / float(len(nce_terms))
+        stats["nce"] = float(nc_loss.detach().item())
+        loss_aux = nce_w * nc_loss if loss_aux is None else loss_aux + nce_w * nc_loss
+    return loss_aux, stats
+
+
 # ---------------------------------------------------------------------------
 # Main
 # ---------------------------------------------------------------------------
@@ -2071,6 +2398,25 @@ def parse_args(argv=None):
                     help="Local mimir_wds root containing pretrain/{realtalk,seamless_interaction,finevideo,realtalk_val} (defaults to --sft-wds-dir)")
     ap.add_argument("--modality-kv-lora-rank", type=int, default=0,
                     help="Per-modality K/V LoRA rank (MaLoRA-style; 0=off, >0 warm-adds zero-init adapters onto init ckpt)")
+    # ---- mimir-27 Stage-2 zero-text-cheat additions (all default OFF) ----
+    ap.add_argument("--av-sync-mode", choices=["crop", "roll"], default="crop",
+                    help="av_necessity av_sync shift mode: crop (leak-free crop-offset, default) or roll (legacy circular)")
+    ap.add_argument("--ssb-dir", default=None,
+                    help="Local Social Signal Bench root (parquet/{video,audio}, splits/{video,audio}); enables zero-transcript SSB SFT")
+    ap.add_argument("--ssb-weight", type=float, default=0.0,
+                    help="Mix weight for zero-transcript SSB train SFT dataset (0.0=off)")
+    ap.add_argument("--ssb-config", choices=["video", "audio", "both"], default="both",
+                    help="SSB config to train on (video|audio|both)")
+    ap.add_argument("--ssb-human-only", action="store_true", default=False,
+                    help="Keep only label_source == 'human' rows in SSB SFT dataset")
+    ap.add_argument("--expresso-dir", default=None,
+                    help="Local ylacombe/expresso parquet shard directory; enables audio-only style SFT")
+    ap.add_argument("--expresso-weight", type=float, default=0.0,
+                    help="Mix weight for speaker-disjoint Expresso style SFT dataset (0.0=off)")
+    ap.add_argument("--aux-xmodal-state-weight", type=float, default=0.0,
+                    help="Optional v15 cross-modal masked state anchor weight during SFT (0.0=off)")
+    ap.add_argument("--aux-xmodal-nce-weight", type=float, default=0.0,
+                    help="Optional v15 cross-modal tick InfoNCE anchor weight during SFT (0.0=off)")
     return ap.parse_args(argv)
 
 
@@ -2181,6 +2527,21 @@ def make_sft_checkpoint(model: MimirV12Live, args, step: int, val: dict,
         "audio_ml_residual_skip": bool(model.audio_ml_residual_skip),
         "audio_skip_inject_layer": int(getattr(model, "audio_skip_inject_layer", getattr(args, "audio_skip_inject_layer", -1))),
         "contiguous_text": bool(getattr(args, "contiguous_text", (init_mcfg or {}).get("contiguous_text", False))),
+        "vision_state_recon": bool(getattr(model, "vision_state_recon", (init_mcfg or {}).get("vision_state_recon", False))),
+        "xmodal_v2a_separate_head": bool(getattr(model, "xmodal_v2a_separate_head", (init_mcfg or {}).get("xmodal_v2a_separate_head", False))),
+        "cross_modal_masked_state": bool((init_mcfg or {}).get("cross_modal_masked_state", False)),
+        "xmodal_state_weight": float((init_mcfg or {}).get("xmodal_state_weight", 0.0)),
+        "xmodal_state_nce_weight": float((init_mcfg or {}).get("xmodal_state_nce_weight", 0.0)),
+        "xmodal_state_nce_temp": float((init_mcfg or {}).get("xmodal_state_nce_temp", 0.07)),
+        "xmodal_a2v_centered": bool((init_mcfg or {}).get("xmodal_a2v_centered", False)),
+        "leading_space_text": bool((init_mcfg or {}).get("leading_space_text", getattr(args, "leading_space_text", False))),
+        "av_sync_mode": str(getattr(args, "av_sync_mode", "crop")),
+        "ssb_config": str(getattr(args, "ssb_config", "both")),
+        "ssb_human_only": bool(getattr(args, "ssb_human_only", False)),
+        "ssb_weight": float(getattr(args, "ssb_weight", 0.0) or 0.0),
+        "expresso_weight": float(getattr(args, "expresso_weight", 0.0) or 0.0),
+        "aux_xmodal_state_weight": float(getattr(args, "aux_xmodal_state_weight", 0.0) or 0.0),
+        "aux_xmodal_nce_weight": float(getattr(args, "aux_xmodal_nce_weight", 0.0) or 0.0),
         "n_sensory": int(model.N_SENSORY),
     }
     args_meta = dict(vars(args))
@@ -2283,16 +2644,31 @@ def main():
         f"audio_num_layers={audio_num_layers} audio_tokens_per_tick={audio_tokens_per_tick}",
     )
 
+    extra_weights = {
+        "av_necessity": float(getattr(args, "av_necessity_weight", 0.0) or 0.0),
+        "ssb": float(getattr(args, "ssb_weight", 0.0) or 0.0),
+        "expresso": float(getattr(args, "expresso_weight", 0.0) or 0.0),
+    }
+    for _name, _w in extra_weights.items():
+        if _w < 0.0:
+            raise ValueError(f"--{_name.replace('_', '-')}-weight must be >= 0, got {_w}")
+    if cache_mode and (extra_weights["ssb"] > 0.0 or extra_weights["expresso"] > 0.0):
+        raise ValueError("--ssb-weight/--expresso-weight require live SFT mode (not --sft-cache-dir)")
+
     if wds_mode:
         from mimir.wds_dataset import MimirWdsSftDataset
 
         wds_mix_str = args.sft_wds_mix or "omnivideo:0.60,meld:0.20,smol_smoltalk:0.20"
-        av_w = float(getattr(args, "av_necessity_weight", 0.0) or 0.0)
-        if av_w < 0.0 or av_w >= 1.0:
-            raise ValueError(f"--av-necessity-weight must be in [0, 1), got {av_w}")
+        av_w = extra_weights["av_necessity"]
+        ssb_w = extra_weights["ssb"]
+        exp_w = extra_weights["expresso"]
+        total_extra = av_w + ssb_w + exp_w
+        if total_extra >= 1.0:
+            raise ValueError(f"sum of SFT extra mix weights (av/ssb/expresso) must be < 1, got {total_extra}")
         train_len = args.steps * args.micro_bs * args.grad_accum + 1024
+        legacy_av_only = (av_w > 0.0 and ssb_w == 0.0 and exp_w == 0.0)
         wds_mix = wds_mix_str
-        if av_w > 0.0:
+        if legacy_av_only:
             base_mix = parse_mix(wds_mix_str)
             pos_mix = OrderedDict((k, float(v)) for k, v in base_mix.items() if float(v) > 0.0)
             total_w = sum(pos_mix.values())
@@ -2320,6 +2696,8 @@ def main():
             seed=args.seed,
             length=train_len,
         )
+        extra_specs = []
+        extra_val_ds = []
         if av_w > 0.0:
             from mimir.wds_av_necessity import (
                 DEFAULT_AV_DATASETS,
@@ -2345,8 +2723,24 @@ def main():
                 seed=args.seed,
                 length=train_len,
                 contiguous_text=args.contiguous_text,
+                av_sync_mode=str(getattr(args, "av_sync_mode", "crop") or "crop"),
             )
-            train_ds = _AvNecessityMixDataset(base_train_ds, av_train_ds, av_w, length=train_len)
+            extra_specs.append(("av_necessity", av_train_ds, av_w))
+        for extra_name, extra_w in (("ssb", ssb_w), ("expresso", exp_w)):
+            if extra_w > 0.0:
+                tr, va = _build_extra_train_val_sources(
+                    args, tok, extra_name, extra_w, train_len,
+                    n_sensory, audio_num_layers, audio_tokens_per_tick,
+                )
+                if tr is not None:
+                    extra_specs.append((extra_name, tr, extra_w))
+                    if va is not None:
+                        extra_val_ds.append(va)
+        if legacy_av_only:
+            _n, _ds, _w = extra_specs[0]
+            train_ds = _AvNecessityMixDataset(base_train_ds, _ds, _w, length=train_len)
+        elif extra_specs:
+            train_ds = _ExtraSourceMixDataset(base_train_ds, extra_specs, length=train_len)
         else:
             train_ds = base_train_ds
         val_ds = MimirWdsSftDataset(
@@ -2370,6 +2764,8 @@ def main():
         )
         if args.val_max_examples and args.val_max_examples > 0:
             val_ds._explicit_length = max(1, min(int(args.val_max_examples), len(val_ds)))
+        if extra_val_ds:
+            val_ds = _ConcatValDataset([val_ds] + extra_val_ds)
         log_main(rank, f"[SFT] WDS active mix={dict(train_ds.weights)} train~{len(train_ds)} val~{len(val_ds)}")
     else:
         train_ds = SftMixedDataset(
@@ -2396,6 +2792,24 @@ def main():
         val_ds._val_flat = val_flat
         val_ds.length = max(1, min(args.val_max_examples, len(val_flat) or 1))
         log_main(rank, f"[SFT] validation held-out (zero-overlap hash of train groups): {len(val_ds._val_flat)} examples")
+        extra_specs = []
+        extra_val_ds = []
+        train_len_nw = args.steps * args.micro_bs * args.grad_accum + 1024
+        for extra_name, extra_w in (("ssb", extra_weights["ssb"]), ("expresso", extra_weights["expresso"])):
+            if extra_w > 0.0:
+                tr, va = _build_extra_train_val_sources(
+                    args, tok, extra_name, extra_w, train_len_nw,
+                    n_sensory, audio_num_layers, audio_tokens_per_tick,
+                )
+                if tr is not None:
+                    extra_specs.append((extra_name, tr, extra_w))
+                    if va is not None:
+                        extra_val_ds.append(va)
+        if extra_specs:
+            train_ds = _ExtraSourceMixDataset(train_ds, extra_specs, length=train_len_nw)
+            if extra_val_ds:
+                val_ds = _ConcatValDataset([val_ds] + extra_val_ds)
+            log_main(rank, f"[SFT] live extra mix weights={dict(train_ds.weights)}")
 
     collate_fn = collate_sft_cache if cache_mode else collate_sft_live
     train_loader = DataLoader(
@@ -2459,6 +2873,7 @@ def main():
     win_v = deque(maxlen=25)
     win_a = deque(maxlen=25)
     win_aux = deque(maxlen=25)
+    win_xmodal = deque(maxlen=25)
     win_loss = deque(maxlen=25)
     model.train()
     if model.dino is not None:
@@ -2482,7 +2897,7 @@ def main():
             pg["lr"] = args.lr * lr_scale
 
         opt.zero_grad(set_to_none=True)
-        acc = {"lm": 0.0, "v": 0.0, "a": 0.0, "aux": 0.0, "loss": 0.0}
+        acc = {"lm": 0.0, "v": 0.0, "a": 0.0, "aux": 0.0, "xmodal": 0.0, "loss": 0.0}
         n_lm = n_v = n_a = 0
         for _ in range(args.grad_accum):
             try:
@@ -2534,6 +2949,18 @@ def main():
                 )
                 if v_div_w > 0.0 and "l_v_div" in out:
                     loss = loss + v_div_w * out["l_v_div"]
+                xmodal_loss = None
+                xmodal_stats = {}
+                if (
+                    float(getattr(args, "aux_xmodal_state_weight", 0.0) or 0.0) > 0.0
+                    or float(getattr(args, "aux_xmodal_nce_weight", 0.0) or 0.0) > 0.0
+                ):
+                    xmodal_loss, xmodal_stats = _run_xmodal_aux_anchor(
+                        model, b, device, args, eot_id, cache_mode,
+                        contig_kwargs, v_div_w, step,
+                    )
+                    if xmodal_loss is not None:
+                        loss = loss + xmodal_loss
                 if not torch.isfinite(loss):
                     log_main(rank, f"[SFT] WARNING non-finite loss at step {step}; skipping micro-batch")
                     continue
@@ -2548,6 +2975,8 @@ def main():
             if bool(out["has_a"].item()):
                 acc["a"] += float(out["l_a"].item()); n_a += 1
             acc["aux"] += float(l_aux.item())
+            if xmodal_loss is not None and torch.is_tensor(xmodal_loss):
+                acc["xmodal"] += float(xmodal_loss.detach().item())
 
         if world_size > 1:
             for p in trainable:
@@ -2563,6 +2992,7 @@ def main():
         win_lm.append(avg_lm)
         win_loss.append(avg_loss)
         win_aux.append(acc["aux"] / denom)
+        win_xmodal.append(acc["xmodal"] / denom if acc["xmodal"] else 0.0)
         if n_v:
             win_v.append(acc["v"] / n_v)
         if n_a:
@@ -2576,6 +3006,7 @@ def main():
                 "train/aux_flow_loss": sum(win_aux) / len(win_aux),
                 "train/v_flow": sum(win_v) / max(1, len(win_v)),
                 "train/a_flow": sum(win_a) / max(1, len(win_a)),
+                "train/xmodal_aux": sum(win_xmodal) / max(1, len(win_xmodal)),
                 "train/lr": args.lr * lr_scale,
             }
             print(

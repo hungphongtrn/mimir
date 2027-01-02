@@ -363,6 +363,20 @@ def resolve_model_config(ckpt: dict) -> dict:
     else:
         xmodal_v2a_separate_head = any(k.startswith("xmodal_v2a_state_head.") for k in state_keys)
 
+    has_ls, raw_ls = pick_has("leading_space_text")
+    if not has_ls:
+        has_ls, raw_ls = pick_has("preserve_leading_space")
+    leading_space_text = bool(raw_ls) if has_ls else False
+
+    has_cms, raw_cms = pick_has("cross_modal_masked_state")
+    cross_modal_masked_state = bool(raw_cms) if has_cms else (
+        vision_state_recon or any(k.startswith("vision_state_recon_head.") for k in state_keys)
+    )
+    xmodal_state_weight = float(pick("xmodal_state_weight", 0.0) or 0.0)
+    xmodal_state_nce_weight = float(pick("xmodal_state_nce_weight", 0.0) or 0.0)
+    xmodal_state_nce_temp = float(pick("xmodal_state_nce_temp", 0.07) or 0.07)
+    xmodal_a2v_centered = bool(pick("xmodal_a2v_centered", False))
+
     return {
         "llm": str(llm),
         "vision_resampler": resolve_resampler_version(ck),
@@ -387,6 +401,19 @@ def resolve_model_config(ckpt: dict) -> dict:
         "contiguous_text": contiguous_text,
         "vision_state_recon": vision_state_recon,
         "xmodal_v2a_separate_head": xmodal_v2a_separate_head,
+        "cross_modal_masked_state": cross_modal_masked_state,
+        "xmodal_state_weight": xmodal_state_weight,
+        "xmodal_state_nce_weight": xmodal_state_nce_weight,
+        "xmodal_state_nce_temp": xmodal_state_nce_temp,
+        "xmodal_a2v_centered": xmodal_a2v_centered,
+        "leading_space_text": leading_space_text,
+        "av_sync_mode": str(pick("av_sync_mode", "crop") or "crop"),
+        "ssb_config": str(pick("ssb_config", "both") or "both"),
+        "ssb_human_only": bool(pick("ssb_human_only", False)),
+        "ssb_weight": float(pick("ssb_weight", 0.0) or 0.0),
+        "expresso_weight": float(pick("expresso_weight", 0.0) or 0.0),
+        "aux_xmodal_state_weight": float(pick("aux_xmodal_state_weight", 0.0) or 0.0),
+        "aux_xmodal_nce_weight": float(pick("aux_xmodal_nce_weight", 0.0) or 0.0),
     }
 
 
