@@ -1,0 +1,2196 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="plannotator-theme" content="host">
+<title>Project Mimir — Research Map &amp; Hypothesis Presentation</title>
+<script>
+(function(){
+  try {
+    var saved = localStorage.getItem('mimir-map-theme');
+    if (saved === 'dark' || saved === 'light') document.documentElement.dataset.theme = saved;
+  } catch (e) {}
+})();
+</script>
+<style>
+/* ============================================================
+   Plannotator editorial tokens (standalone defaults + dark)
+   ============================================================ */
+:root, html[data-theme="light"] {
+  color-scheme: light;
+  --background: oklch(0.97 0.005 260);
+  --foreground: oklch(0.18 0.02 260);
+  --card: oklch(1 0 0);
+  --card-foreground: oklch(0.18 0.02 260);
+  --primary: oklch(0.50 0.25 280);
+  --primary-foreground: oklch(1 0 0);
+  --secondary: oklch(0.50 0.18 180);
+  --secondary-foreground: oklch(1 0 0);
+  --accent: oklch(0.60 0.22 50);
+  --accent-foreground: oklch(0.18 0.02 260);
+  --muted: oklch(0.92 0.01 260);
+  --muted-foreground: oklch(0.40 0.02 260);
+  --destructive: oklch(0.50 0.25 25);
+  --success: oklch(0.45 0.20 150);
+  --warning: oklch(0.55 0.18 85);
+  --border: oklch(0.88 0.01 260);
+  --code-bg: oklch(0.92 0.01 260);
+  --ring: oklch(0.50 0.25 280);
+  --radius: 0.625rem;
+  --font-sans: 'Inter', system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif;
+  --font-display: 'Iowan Old Style', 'Palatino Linotype', 'Book Antiqua', ui-serif, Georgia, 'Times New Roman', serif;
+  --font-mono: 'JetBrains Mono', 'SFMono-Regular', 'Fira Code', ui-monospace, Menlo, Consolas, monospace;
+  --topbar-h: 58px;
+  --shadow: 0 1px 2px color-mix(in oklab, var(--foreground) 6%, transparent), 0 10px 30px color-mix(in oklab, var(--foreground) 5%, transparent);
+}
+html[data-theme="dark"] {
+  color-scheme: dark;
+  --background: oklch(0.15 0.02 260);
+  --foreground: oklch(0.90 0.01 260);
+  --card: oklch(0.22 0.02 260);
+  --card-foreground: oklch(0.90 0.01 260);
+  --primary: oklch(0.75 0.18 280);
+  --primary-foreground: oklch(0.15 0.02 260);
+  --secondary: oklch(0.72 0.14 180);
+  --secondary-foreground: oklch(0.15 0.02 260);
+  --accent: oklch(0.70 0.20 60);
+  --accent-foreground: oklch(0.15 0.02 260);
+  --muted: oklch(0.26 0.02 260);
+  --muted-foreground: oklch(0.72 0.02 260);
+  --destructive: oklch(0.65 0.20 25);
+  --success: oklch(0.72 0.17 150);
+  --warning: oklch(0.75 0.15 85);
+  --border: oklch(0.35 0.02 260);
+  --code-bg: oklch(0.26 0.02 260);
+  --ring: oklch(0.75 0.18 280);
+  --shadow: 0 1px 2px color-mix(in oklab, black 30%, transparent), 0 14px 34px color-mix(in oklab, black 28%, transparent);
+}
+
+*, *::before, *::after { box-sizing: border-box; }
+html { scroll-behavior: smooth; }
+body {
+  margin: 0;
+  font-family: var(--font-sans);
+  background: var(--background);
+  color: var(--foreground);
+  line-height: 1.62;
+  font-size: 15px;
+  -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
+}
+button, select { font: inherit; color: inherit; }
+button { cursor: pointer; }
+a { color: var(--primary); text-decoration: none; }
+a:hover { text-decoration: underline; }
+::selection { background: color-mix(in oklab, var(--primary) 25%, transparent); }
+
+/* ============================================================
+   App chrome: top bar, map nav, presentation controls
+   ============================================================ */
+.app { min-height: 100vh; }
+.topbar {
+  position: sticky; top: 0; z-index: 60;
+  height: var(--topbar-h);
+  display: flex; align-items: center; justify-content: space-between; gap: 16px;
+  padding: 0 22px;
+  background: color-mix(in oklab, var(--background) 88%, transparent);
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
+  border-bottom: 1px solid var(--border);
+}
+.brand { display: flex; align-items: center; gap: 10px; min-width: 0; }
+.brand-mark {
+  width: 28px; height: 28px; flex: 0 0 28px;
+  border-radius: 8px;
+  background: color-mix(in oklab, var(--primary) 14%, var(--card));
+  border: 1.5px solid var(--primary);
+  display: grid; place-items: center;
+  color: var(--primary);
+}
+.brand-name {
+  font-family: var(--font-display);
+  font-size: 16px; font-weight: 600; letter-spacing: 0.01em;
+  white-space: nowrap;
+}
+.brand-sub {
+  font-family: var(--font-mono);
+  font-size: 10px; text-transform: uppercase; letter-spacing: 0.08em;
+  color: var(--muted-foreground);
+  padding-left: 10px; margin-left: 2px;
+  border-left: 1px solid var(--border);
+  white-space: nowrap;
+}
+.top-actions { display: flex; align-items: center; gap: 10px; flex-shrink: 0; }
+.segmented {
+  display: inline-flex; padding: 3px;
+  background: var(--muted);
+  border: 1px solid var(--border);
+  border-radius: 999px;
+}
+.seg {
+  border: 0; background: transparent;
+  padding: 5px 13px; border-radius: 999px;
+  font-family: var(--font-mono); font-size: 10.5px; font-weight: 600;
+  text-transform: uppercase; letter-spacing: 0.05em;
+  color: var(--muted-foreground);
+  transition: background .16s ease, color .16s ease;
+}
+.seg:hover { color: var(--foreground); }
+.seg.active { background: var(--card); color: var(--foreground); box-shadow: 0 1px 4px color-mix(in oklab, var(--foreground) 14%, transparent); }
+.theme-btn {
+  display: inline-flex; align-items: center; gap: 6px;
+  border: 1.5px solid var(--border);
+  background: var(--card);
+  color: var(--foreground);
+  border-radius: 999px;
+  padding: 5px 12px;
+  font-family: var(--font-mono); font-size: 10.5px; font-weight: 600;
+  text-transform: uppercase; letter-spacing: 0.05em;
+}
+.theme-btn:hover { border-color: var(--primary); }
+
+.map-nav {
+  display: none;
+  position: sticky; top: var(--topbar-h); z-index: 55;
+  gap: 4px; padding: 8px 20px;
+  background: color-mix(in oklab, var(--background) 92%, transparent);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  border-bottom: 1px solid var(--border);
+  overflow-x: auto; scrollbar-width: thin;
+}
+.app.map .map-nav { display: flex; }
+.map-nav a {
+  flex: 0 0 auto;
+  font-family: var(--font-mono); font-size: 10px; font-weight: 600;
+  text-transform: uppercase; letter-spacing: 0.05em;
+  color: var(--muted-foreground);
+  text-decoration: none;
+  padding: 5px 9px; border-radius: 7px;
+  border: 1px solid transparent;
+}
+.map-nav a:hover { color: var(--foreground); background: var(--muted); }
+.map-nav a.active { color: var(--primary); border-color: color-mix(in oklab, var(--primary) 35%, transparent); background: color-mix(in oklab, var(--primary) 8%, transparent); }
+
+.deck { position: relative; }
+.app.presentation .deck { height: calc(100vh - var(--topbar-h)); overflow: hidden; }
+.app.presentation .slide { display: none; height: 100%; overflow-y: auto; padding: 24px 44px 104px; scrollbar-gutter: stable; }
+.app.presentation .slide.active { display: block; animation: slideIn .22s ease both; }
+.app.presentation .slide-inner { max-width: 1180px; margin: 0 auto; }
+.app.map .slide { display: block; padding: 54px 32px 64px; border-bottom: 1px solid var(--border); scroll-margin-top: calc(var(--topbar-h) + 46px); }
+.app.map .slide-inner { max-width: 1120px; margin: 0 auto; }
+.app.map .slide:last-child { border-bottom: 0; }
+@keyframes slideIn {
+  from { opacity: 0; transform: translateY(8px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+@media (prefers-reduced-motion: reduce) {
+  html { scroll-behavior: auto; }
+  .app.presentation .slide.active { animation: none; }
+}
+
+.present-controls {
+  position: fixed; left: 50%; bottom: 16px; transform: translateX(-50%);
+  z-index: 70;
+  display: none; align-items: center; gap: 10px;
+  padding: 8px 12px;
+  background: color-mix(in oklab, var(--card) 92%, transparent);
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
+  border: 1.5px solid var(--border);
+  border-radius: 999px;
+  box-shadow: var(--shadow);
+}
+.app.presentation .present-controls { display: flex; }
+.nav-btn {
+  width: 32px; height: 32px; border-radius: 50%;
+  border: 1.5px solid var(--border);
+  background: var(--card); color: var(--foreground);
+  display: grid; place-items: center;
+  font-size: 15px; line-height: 1;
+}
+.nav-btn:hover:not(:disabled) { border-color: var(--primary); color: var(--primary); }
+.nav-btn:disabled { opacity: .35; cursor: default; }
+.dots { display: flex; align-items: center; gap: 6px; padding: 0 4px; }
+.dot {
+  width: 8px; height: 8px; border-radius: 50%;
+  border: 0; padding: 0; background: var(--border);
+  transition: background .16s ease, width .16s ease;
+}
+.dot:hover { background: var(--muted-foreground); }
+.dot.active { background: var(--primary); width: 22px; border-radius: 999px; }
+#slideJump {
+  border: 1.5px solid var(--border); background: var(--card);
+  border-radius: 999px; padding: 5px 10px;
+  font-family: var(--font-mono); font-size: 10.5px;
+  max-width: 230px;
+}
+#slideCounter {
+  font-family: var(--font-mono); font-size: 10.5px; font-weight: 600;
+  color: var(--muted-foreground); letter-spacing: 0.04em;
+  min-width: 48px; text-align: center;
+}
+
+/* ============================================================
+   Editorial content primitives
+   ============================================================ */
+.slide-kicker {
+  display: inline-block;
+  font-family: var(--font-mono); font-size: 10.5px; font-weight: 600;
+  text-transform: uppercase; letter-spacing: 0.09em;
+  color: var(--primary);
+  margin-bottom: 10px;
+}
+.slide-title {
+  font-family: var(--font-display);
+  font-size: clamp(28px, 3.4vw, 40px);
+  font-weight: 500; line-height: 1.12;
+  letter-spacing: -0.01em;
+  margin: 0 0 12px;
+}
+.slide-lede {
+  font-size: 16px; line-height: 1.55;
+  color: var(--muted-foreground);
+  max-width: 78ch; margin: 0 0 24px;
+}
+h3 { font-family: var(--font-display); font-weight: 500; line-height: 1.2; }
+p { margin: 0 0 10px; }
+p:last-child { margin-bottom: 0; }
+.mono { font-family: var(--font-mono); }
+.small { font-size: 12px; }
+.muted { color: var(--muted-foreground); }
+.card {
+  background: var(--card);
+  border: 1.5px solid var(--border);
+  border-radius: var(--radius);
+  padding: 18px 20px;
+  box-shadow: var(--shadow);
+}
+.card h3 { font-size: 17px; margin: 0 0 8px; }
+.card p { font-size: 13.5px; color: var(--muted-foreground); }
+.card p strong, .card li strong { color: var(--foreground); }
+.card ul { margin: 8px 0 0; padding-left: 18px; }
+.card li { font-size: 13px; color: var(--muted-foreground); margin-bottom: 5px; }
+.card li:last-child { margin-bottom: 0; }
+.grid-2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; }
+.grid-3 { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 16px; }
+.grid-4 { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 14px; }
+.stack { display: flex; flex-direction: column; gap: 16px; }
+@media (max-width: 920px) {
+  .grid-2, .grid-3, .grid-4 { grid-template-columns: 1fr; }
+  .app.presentation .slide { padding: 24px 20px 104px; }
+  .app.map .slide { padding: 38px 18px 48px; }
+  .brand-sub { display: none; }
+}
+
+/* Cover */
+.cover-top { max-width: 960px; margin-bottom: 16px; }
+.hero-title {
+  font-family: var(--font-display);
+  font-size: clamp(34px, 4.9vw, 56px);
+  font-weight: 500; line-height: 1.04; letter-spacing: -0.02em;
+  margin: 0 0 12px;
+}
+.hero-title em { color: var(--primary); font-style: italic; }
+.spine-card { position: relative; overflow: hidden; }
+.spine-card .spine-num {
+  font-family: var(--font-mono); font-size: 11px; font-weight: 600;
+  color: var(--primary); letter-spacing: 0.08em; display: block; margin-bottom: 6px;
+}
+.spine-card h3 { font-size: 18px; }
+.why-card {
+  margin-top: 12px;
+  border-left: 4px solid var(--accent);
+  background: color-mix(in oklab, var(--accent) 5%, var(--card));
+}
+.why-card h3 { font-size: 17px; margin-bottom: 6px; }
+.why-card p { font-size: 14px; color: var(--foreground); max-width: 96ch; }
+.stat-strip {
+  display: grid; grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: 12px; margin-top: 14px;
+}
+.stat {
+  background: var(--card); border: 1.5px solid var(--border);
+  border-radius: var(--radius); padding: 12px 14px;
+}
+.stat b {
+  display: block; font-family: var(--font-display);
+  font-size: 25px; font-weight: 500; line-height: 1.05;
+  color: var(--foreground); margin-bottom: 4px;
+}
+.stat span {
+  display: block; font-family: var(--font-mono);
+  font-size: 9.5px; text-transform: uppercase; letter-spacing: 0.06em;
+  color: var(--muted-foreground); line-height: 1.35;
+}
+.cover-foot {
+  margin-top: 6px; font-family: var(--font-mono); font-size: 10.5px;
+  color: var(--muted-foreground); letter-spacing: 0.03em;
+}
+@media (max-width: 920px) { .stat-strip { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+
+/* Pills, tags, badges */
+.pill {
+  display: inline-flex; align-items: center; gap: 5px;
+  font-family: var(--font-mono); font-size: 9.5px; font-weight: 700;
+  text-transform: uppercase; letter-spacing: 0.06em;
+  padding: 3px 8px; border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--muted); color: var(--muted-foreground);
+}
+.pill.green { color: var(--success); background: color-mix(in oklab, var(--success) 13%, transparent); border-color: color-mix(in oklab, var(--success) 35%, transparent); }
+.pill.red { color: var(--destructive); background: color-mix(in oklab, var(--destructive) 12%, transparent); border-color: color-mix(in oklab, var(--destructive) 35%, transparent); }
+.pill.amber { color: var(--warning); background: color-mix(in oklab, var(--warning) 15%, transparent); border-color: color-mix(in oklab, var(--warning) 40%, transparent); }
+.pill.blue { color: var(--primary); background: color-mix(in oklab, var(--primary) 11%, transparent); border-color: color-mix(in oklab, var(--primary) 35%, transparent); }
+.tag {
+  display: inline-block;
+  font-family: var(--font-mono); font-size: 9.5px;
+  padding: 2px 7px; border-radius: 6px;
+  background: var(--muted); color: var(--muted-foreground);
+}
+.tag.hot { background: color-mix(in oklab, var(--primary) 12%, transparent); color: var(--primary); }
+
+/* Tables */
+.table-wrap {
+  border: 1.5px solid var(--border); border-radius: var(--radius);
+  background: var(--card); overflow-x: auto; box-shadow: var(--shadow);
+}
+table { width: 100%; border-collapse: collapse; font-size: 12px; }
+th, td {
+  padding: 8px 10px; border-bottom: 1px solid var(--border);
+  text-align: left; vertical-align: top;
+}
+th {
+  font-family: var(--font-mono); font-size: 9.5px; font-weight: 600;
+  text-transform: uppercase; letter-spacing: 0.05em;
+  color: var(--muted-foreground); background: var(--muted);
+  white-space: nowrap;
+}
+td.num, th.num { font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
+td strong { color: var(--foreground); }
+tr:last-child td { border-bottom: 0; }
+.mini-table { font-size: 11.5px; }
+.mini-table th, .mini-table td { padding: 5px 7px; }
+.mini-table td:first-child { font-family: var(--font-mono); font-size: 10.5px; }
+.table-note { font-size: 11px; color: var(--muted-foreground); margin-top: 8px; line-height: 1.5; }
+
+/* Hypothesis cards + filter */
+.filter-row {
+  display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+  margin: 0 0 16px;
+}
+.filter-label {
+  font-family: var(--font-mono); font-size: 9.5px; font-weight: 600;
+  text-transform: uppercase; letter-spacing: 0.07em;
+  color: var(--muted-foreground); margin-right: 2px;
+}
+.filter-tab {
+  border: 1.5px solid var(--border);
+  background: var(--card);
+  color: var(--muted-foreground);
+  padding: 6px 12px; border-radius: 999px;
+  font-family: var(--font-mono); font-size: 10px; font-weight: 600;
+  text-transform: uppercase; letter-spacing: 0.05em;
+}
+.filter-tab:hover { color: var(--foreground); border-color: var(--muted-foreground); }
+.filter-tab.active { background: var(--foreground); color: var(--background); border-color: var(--foreground); }
+.filter-tab[data-filter="verified"].active { background: var(--success); border-color: var(--success); color: var(--card); }
+.filter-tab[data-filter="falsified"].active { background: var(--destructive); border-color: var(--destructive); color: var(--card); }
+.filter-tab[data-filter="active"].active { background: var(--warning); border-color: var(--warning); color: oklch(0.18 0.02 260); }
+.hypo-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; }
+@media (max-width: 920px) { .hypo-grid { grid-template-columns: 1fr; } }
+.hypo-card {
+  background: var(--card); border: 1.5px solid var(--border);
+  border-left: 4px solid var(--border);
+  border-radius: var(--radius); padding: 16px 18px;
+  box-shadow: var(--shadow);
+}
+.hypo-card[data-status="verified"] { border-left-color: var(--success); }
+.hypo-card[data-status="falsified"] { border-left-color: var(--destructive); }
+.hypo-card[data-status="active"] { border-left-color: var(--warning); }
+.hypo-card.filtered-out, .slide.filtered-out { display: none !important; }
+.hypo-top { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; margin-bottom: 7px; }
+.hypo-id { font-family: var(--font-mono); font-size: 10.5px; font-weight: 700; letter-spacing: 0.04em; color: var(--muted-foreground); }
+.hypo-card h3 { font-size: 16.5px; margin: 0 0 6px; }
+.hypo-card > p { font-size: 13.5px; color: var(--muted-foreground); }
+.hypo-card > p strong { color: var(--foreground); }
+details.evidence {
+  margin-top: 11px; padding-top: 9px;
+  border-top: 1px dashed var(--border);
+}
+details.evidence summary {
+  list-style: none; cursor: pointer;
+  font-family: var(--font-mono); font-size: 10px; font-weight: 600;
+  text-transform: uppercase; letter-spacing: 0.06em;
+  color: var(--primary);
+  display: flex; align-items: center; gap: 6px;
+}
+details.evidence summary::-webkit-details-marker { display: none; }
+details.evidence summary::before {
+  content: "+"; display: inline-grid; place-items: center;
+  width: 15px; height: 15px; border-radius: 5px;
+  border: 1.5px solid color-mix(in oklab, var(--primary) 45%, transparent);
+  font-size: 12px; line-height: 1;
+}
+details.evidence[open] summary::before { content: "−"; }
+.evidence-body {
+  margin-top: 9px; padding: 10px 12px;
+  background: var(--muted);
+  border-radius: 8px;
+  font-size: 12.5px; line-height: 1.58;
+  color: var(--muted-foreground);
+}
+.evidence-body strong { color: var(--foreground); }
+.evidence-body ul { margin: 6px 0 0; padding-left: 17px; }
+.evidence-body li { margin-bottom: 5px; }
+.evidence-body li:last-child { margin-bottom: 0; }
+.evidence-body code {
+  font-family: var(--font-mono); font-size: 11px;
+  background: var(--card); border: 1px solid var(--border);
+  border-radius: 5px; padding: 1px 4px; color: var(--foreground);
+}
+
+/* SVG diagram wrappers + shared diagram classes */
+.svg-wrap {
+  border: 1.5px solid var(--border); border-radius: var(--radius);
+  background: var(--card); padding: 14px;
+  margin: 14px 0; overflow-x: auto; box-shadow: var(--shadow);
+}
+.svg-wrap svg { display: block; width: 100%; height: auto; min-width: 760px; }
+.svg-caption {
+  display: block; margin-top: 8px;
+  font-family: var(--font-mono); font-size: 10px;
+  color: var(--muted-foreground); text-align: center;
+}
+.d-box { fill: var(--card); stroke: var(--border); stroke-width: 1.5; }
+.d-box-muted { fill: var(--muted); stroke: var(--border); stroke-width: 1.5; }
+.d-box-primary { fill: color-mix(in oklab, var(--primary) 10%, var(--card)); stroke: var(--primary); stroke-width: 1.8; }
+.d-box-success { fill: color-mix(in oklab, var(--success) 10%, var(--card)); stroke: var(--success); stroke-width: 1.8; }
+.d-box-danger { fill: color-mix(in oklab, var(--destructive) 9%, var(--card)); stroke: var(--destructive); stroke-width: 1.8; }
+.d-box-warning { fill: color-mix(in oklab, var(--warning) 12%, var(--card)); stroke: var(--warning); stroke-width: 1.8; }
+.d-box-dashed { fill: var(--card); stroke: var(--muted-foreground); stroke-width: 1.5; stroke-dasharray: 6 4; }
+.d-title { font-family: var(--font-sans); font-size: 13px; font-weight: 650; fill: var(--foreground); }
+.d-title-sm { font-family: var(--font-sans); font-size: 11.5px; font-weight: 650; fill: var(--foreground); }
+.d-sub { font-family: var(--font-mono); font-size: 8.8px; fill: var(--muted-foreground); }
+.d-label { font-family: var(--font-mono); font-size: 8.4px; font-weight: 600; letter-spacing: 0.06em; fill: var(--muted-foreground); text-transform: uppercase; }
+.d-edge { stroke: var(--muted-foreground); stroke-width: 1.6; fill: none; }
+.d-edge-primary { stroke: var(--primary); stroke-width: 1.8; fill: none; }
+.d-edge-dashed { stroke: var(--primary); stroke-width: 1.6; stroke-dasharray: 5 4; fill: none; }
+.d-edge-danger { stroke: var(--destructive); stroke-width: 1.6; fill: none; }
+.d-edge-success { stroke: var(--success); stroke-width: 1.6; fill: none; }
+.d-arrow-label { font-family: var(--font-mono); font-size: 9px; font-weight: 600; fill: var(--muted-foreground); }
+.d-grid { stroke: var(--border); stroke-width: 1; }
+.d-axis { stroke: var(--border); stroke-width: 1.5; }
+.d-tick { font-family: var(--font-mono); font-size: 9px; fill: var(--muted-foreground); }
+.d-value { font-family: var(--font-mono); font-size: 9.5px; font-weight: 700; fill: var(--foreground); }
+.d-chart-title { font-family: var(--font-sans); font-size: 14px; font-weight: 650; fill: var(--foreground); }
+.d-bar-primary { fill: var(--primary); }
+.d-bar-secondary { fill: var(--secondary); }
+.d-bar-accent { fill: var(--accent); }
+.d-bar-danger { fill: var(--destructive); }
+.d-bar-success { fill: var(--success); }
+.d-bar-muted { fill: var(--muted); stroke: var(--border); stroke-width: 1; }
+.d-chip { fill: color-mix(in oklab, var(--primary) 12%, var(--card)); stroke: var(--primary); stroke-width: 1.2; }
+.d-chip-text { font-family: var(--font-mono); font-size: 9.5px; font-weight: 650; fill: var(--primary); }
+.d-note { font-family: var(--font-sans); font-size: 11.5px; fill: var(--muted-foreground); }
+
+/* Asset cards */
+.asset-card h3 { display: flex; align-items: center; gap: 8px; }
+.asset-list { margin: 0; padding: 0; list-style: none; }
+.asset-list li { padding: 6px 0; border-bottom: 1px solid var(--border); font-size: 12.5px; color: var(--muted-foreground); }
+.asset-list li:last-child { border-bottom: 0; padding-bottom: 0; }
+.asset-list strong { color: var(--foreground); }
+.asset-list .kv { display: flex; justify-content: space-between; gap: 12px; }
+.kv .mono { white-space: nowrap; }
+
+/* Chart tabs */
+.chart-tabs { display: flex; flex-wrap: wrap; gap: 7px; margin: 14px 0 10px; }
+.chart-tab {
+  border: 1.5px solid var(--border); background: var(--card);
+  color: var(--muted-foreground);
+  border-radius: 999px; padding: 6px 12px;
+  font-family: var(--font-mono); font-size: 10px; font-weight: 600;
+  text-transform: uppercase; letter-spacing: 0.05em;
+}
+.chart-tab:hover { color: var(--foreground); border-color: var(--muted-foreground); }
+.chart-tab.active { background: var(--primary); border-color: var(--primary); color: var(--primary-foreground); }
+.chart-panel { display: none; }
+.chart-panel.active { display: block; }
+
+/* Callouts */
+.callout {
+  border-left: 3px solid var(--primary);
+  background: color-mix(in oklab, var(--primary) 5%, var(--card));
+  border-radius: 0 var(--radius) var(--radius) 0;
+  padding: 14px 16px; margin: 14px 0;
+}
+.callout.warn { border-left-color: var(--warning); background: color-mix(in oklab, var(--warning) 8%, var(--card)); }
+.callout.danger { border-left-color: var(--destructive); background: color-mix(in oklab, var(--destructive) 6%, var(--card)); }
+.callout.success { border-left-color: var(--success); background: color-mix(in oklab, var(--success) 7%, var(--card)); }
+.callout h3 { font-size: 15px; margin: 0 0 4px; }
+.callout p { font-size: 13px; color: var(--muted-foreground); }
+.foot-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; margin-top: 14px; }
+@media (max-width: 920px) { .foot-grid { grid-template-columns: 1fr; } }
+.key-list { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; margin-top: 14px; }
+@media (max-width: 920px) { .key-list { grid-template-columns: 1fr; } }
+.key-item { display: flex; gap: 10px; align-items: flex-start; }
+.key-item .k {
+  flex: 0 0 auto; font-family: var(--font-mono); font-size: 10px; font-weight: 700;
+  min-width: 28px; height: 24px; display: grid; place-items: center;
+  border-radius: 7px; border: 1px solid var(--border); background: var(--muted);
+  color: var(--muted-foreground);
+}
+.key-item .t { font-size: 12.5px; color: var(--muted-foreground); line-height: 1.5; }
+.key-item .t strong { color: var(--foreground); }
+</style>
+</head>
+<body>
+<div class="app presentation" id="app">
+  <header class="topbar">
+    <div class="brand">
+      <span class="brand-mark" aria-hidden="true">
+        <svg width="16" height="16" viewBox="0 0 16 16" xmlns="http://www.w3.org/2000/svg">
+          <circle cx="5.5" cy="8" r="3.5" fill="none" stroke="currentColor" stroke-width="1.5"/>
+          <circle cx="10.5" cy="8" r="3.5" fill="none" stroke="currentColor" stroke-width="1.5"/>
+          <circle cx="8" cy="8" r="1.2" fill="currentColor"/>
+        </svg>
+      </span>
+      <span class="brand-name">Project Mimir</span>
+      <span class="brand-sub">Research Map</span>
+    </div>
+    <div class="top-actions">
+      <div class="segmented" role="group" aria-label="View mode">
+        <button type="button" class="seg active" id="modePresent" aria-pressed="true">Presentation</button>
+        <button type="button" class="seg" id="modeMap" aria-pressed="false">Full Map</button>
+      </div>
+      <button type="button" class="theme-btn" id="themeToggle" aria-pressed="false">
+        <span id="themeIcon" aria-hidden="true">◐</span><span id="themeLabel">Dark</span>
+      </button>
+    </div>
+  </header>
+
+  <nav class="map-nav" id="mapNav" aria-label="Research map sections">
+    <a href="#s1">01 Cover &amp; North Star</a>
+    <a href="#s2">02 Live Assets</a>
+    <a href="#s3">03 Architecture</a>
+    <a href="#s4">04 v1 → v15 Map</a>
+    <a href="#s5">05 Verified</a>
+    <a href="#s6">06 Falsified &amp; Traps</a>
+    <a href="#s7">07 Active Now</a>
+    <a href="#s8">08 Scoreboard</a>
+    <a href="#s9">09 Zero-Cheat Eval</a>
+    <a href="#s10">10 Decision Tree</a>
+  </nav>
+
+  <main class="deck" id="deck">
+
+    <!-- ================= SLIDE 1 ================= -->
+    <section class="slide active" id="s1" data-title="01 · Cover &amp; North Star">
+      <div class="slide-inner">
+        <span class="slide-kicker">Project Mimir · Interactive Research Map · 2 January 2027</span>
+        <div class="cover-top">
+          <h1 class="hero-title">Multimodality shouldn't be<br><em>a caption taped to pixels.</em></h1>
+          <p class="slide-lede">A crystal-clear map of everything we have built, tested, proven, falsified, and are testing right now — from v1 on a single RTX 3060 to live Mimir v15 360M on 4× RTX 3090.</p>
+        </div>
+
+        <div class="grid-3">
+          <div class="card spine-card">
+            <span class="spine-num">PILLAR 01</span>
+            <h3>Unified Pure-SSL Representation</h3>
+            <p>Frozen <strong>DINOv2</strong> + all-13-layer <strong>WavLM</strong>. No CLIP. No SigLIP. No Whisper. Every sensory detail comes from pure self-supervision, not from text alignment.</p>
+          </div>
+          <div class="card spine-card">
+            <span class="spine-num">PILLAR 02</span>
+            <h3>True Cross-Modal Binding</h3>
+            <p>Vision and audio must predict each other — not live on separate “parallel islands”. We cut off one sense and require the model to reconstruct the missing current state and match ticks across modalities.</p>
+          </div>
+          <div class="card spine-card">
+            <span class="spine-num">PILLAR 03</span>
+            <h3>Zero-Text-Cheat Native Evaluation</h3>
+            <p>If the words alone can answer the question, the benchmark is measuring nothing. Every claim must pass four ablations: <strong>Full &gt; Blind, Deaf, Text-Only, Pair-Swapped</strong>.</p>
+          </div>
+        </div>
+
+        <div class="card why-card">
+          <h3>Why current multimodality is “fake”</h3>
+          <p>CLIP, SigLIP and Whisper are trained to make the world speak English. They throw away fine prosody, facial creases and motion that do not help predict a caption. Our thesis: put <strong>pure-SSL frozen encoders</strong> (DINOv2 + WavLM) in front of <strong>SmolLM2-360M</strong> (~624M total, 443M trainable), train on <strong>100% real-world video + audio</strong>, keep cloud spend near zero on lab GPUs, and force the language model to actually use both senses.</p>
+        </div>
+
+        <div class="stat-strip" aria-label="Project headline numbers">
+          <div class="stat"><b>71.2 GB</b><span>Standardized private HF WDS · 8 datasets</span></div>
+          <div class="stat"><b>733,993</b><span>Real-world clips · 570,312 QAs · 1,190 shards</span></div>
+          <div class="stat"><b>624M</b><span>Total params · 443M trainable (360M LLM)</span></div>
+          <div class="stat"><b>176</b><span>Unit tests passing · 0 failed (1 skipped)</span></div>
+          <div class="stat"><b>11.743</b><span>Live v15 360M Full PPL @ step 500 (before unfreeze)</span></div>
+        </div>
+
+        <div class="cover-foot">Use ← → or Space in Presentation mode · toggle Full Map to scan or annotate everything · open “Exact Evidence” drawers for deep numbers.</div>
+      </div>
+    </section>
+
+    <!-- ================= SLIDE 2 ================= -->
+    <section class="slide" id="s2" data-title="02 · Everything We Have">
+      <div class="slide-inner">
+        <span class="slide-kicker">Live Asset Map · 2 January 2027</span>
+        <h2 class="slide-title">Everything we have, on one page</h2>
+        <p class="slide-lede">The complete operational inventory: hardware, standardized real-world data, benchmark staging, checkpoint lineage, tested codebase and jobs running right now.</p>
+
+        <div class="grid-2">
+          <div class="card asset-card">
+            <h3><span class="pill blue">Hardware</span> Two boxes, zero rental habit</h3>
+            <ul class="asset-list">
+              <li><strong>aiv-dopik-lab (primary GPU box)</strong> — 4× NVIDIA RTX 3090 24 GB on PCI indices 0,1,2,4 + 1× NVIDIA RTX A4000 16 GB on GPU 3 · 24 CPU cores · 247 GiB RAM · ~14 TB free on /data.</li>
+              <li><strong>hanoi / local RTX 3060</strong> — 12 GB card used for the rapid science loop (mimir-21/23/24) and fast evals; never blocks the 3090 box.</li>
+              <li><strong>Local dev box</strong> — /home/hungphongtrn/workspace/mimir · code, unit tests, docs, git push only.</li>
+              <li><strong>Vast.ai</strong> — idle; $9.79 credit untouched. Production training runs at $0/hr on lab GPUs.</li>
+            </ul>
+          </div>
+
+          <div class="card asset-card">
+            <h3><span class="pill green">Standardized WDS</span> 71.2 GB, 733,993 clips</h3>
+            <p>Private HF repo <strong>hungphongtrn/mimir-av-webdataset</strong> · 1,200/1,200 files verified · 256×256 MP4 @ 2 fps + 16 kHz lossless FLAC + tokenizer-agnostic raw <span class="mono">tick_text</span>.</p>
+            <div class="table-wrap" style="margin-top:8px;box-shadow:none;">
+              <table class="mini-table">
+                <thead><tr><th>Dataset</th><th class="num">Clips</th><th class="num">Shards</th><th class="num">GB</th></tr></thead>
+                <tbody>
+                  <tr><td>pretrain/realtalk</td><td class="num">30,085</td><td class="num">31</td><td class="num">8.712</td></tr>
+                  <tr><td>pretrain/realtalk_val</td><td class="num">96</td><td class="num">1</td><td class="num">0.029</td></tr>
+                  <tr><td>pretrain/multidialog</td><td class="num">70,026</td><td class="num">71</td><td class="num">11.681</td></tr>
+                  <tr><td>pretrain/seamless_interaction</td><td class="num">71,943</td><td class="num">402</td><td class="num">11.165</td></tr>
+                  <tr><td>pretrain/finevideo</td><td class="num">86,300</td><td class="num">664</td><td class="num">27.534</td></tr>
+                  <tr><td>sft/omnivideo</td><td class="num">5,214</td><td class="num">6</td><td class="num">2.215</td></tr>
+                  <tr><td>sft/meld</td><td class="num">9,988</td><td class="num">10</td><td class="num">3.507</td></tr>
+                  <tr><td>sft/smol_smoltalk</td><td class="num">460,341</td><td class="num">5</td><td class="num">1.394</td></tr>
+                </tbody>
+              </table>
+            </div>
+            <p class="small muted" style="margin-top:8px;">Totals: <strong>733,993 clips · 570,312 QAs · 1,190 shards · 71,122,114,560 bytes (66.24 GiB)</strong>.</p>
+          </div>
+
+          <div class="card asset-card">
+            <h3><span class="pill amber">Social Signal Bench</span> 6.14 GB staged</h3>
+            <ul class="asset-list">
+              <li><strong>Staged on aiv-dopik-lab</strong> — <span class="mono">data/benchmarks/social_signal_bench/</span> · 6,144,142,837 bytes (9 video parquet 3.95 GB + 5 audio parquet 2.19 GB).</li>
+              <li><strong>Scale</strong> — 7,801 public video clips (4,321 human + 3,480 model) and 7,298 audio clips (3,974 human + 3,324 model).</li>
+              <li><strong>Channel-disjoint splits</strong> — video train 6,650 / human val 614; audio train 6,134 / human val 632.</li>
+              <li><strong>Official metrics</strong> — Macro-F1, Micro-F1, per-signal F1/AUROC, engagement 3-class macro-F1/accuracy, empty-clip accuracy.</li>
+              <li><strong>Transcript cheat found</strong> — raw TF-IDF on bundled transcripts reaches audio <strong>41.7 macro / 54.6 micro F1</strong> and video 21.9 / 37.6 without watching or listening. Eval harness strips transcripts and all text metadata.</li>
+            </ul>
+          </div>
+
+          <div class="card asset-card">
+            <h3><span class="pill blue">HF Lineage</span> Checkpoints &amp; backups verified</h3>
+            <ul class="asset-list">
+              <li><strong>v14 step_05000</strong> → hungphongtrn/mimir-v12-checkpoints · commit <span class="mono">bb2a9ad</span> · SHA-256 <span class="mono">0f6a33c9…</span>.</li>
+              <li><strong>v14.5 best.pt + 7 eval JSONs</strong> → same repo · commit <span class="mono">8d727dc</span> · SHA-256 <span class="mono">c4b344a6…</span>.</li>
+              <li><strong>Private WDS backup</strong> → hungphongtrn/mimir-av-webdataset · private=True · 71.2 GB / 1,200 files.</li>
+              <li><strong>Prior full-res cache backup</strong> → hungphongtrn/mimir-v12-fullres-2hz · 378.11 GB · 385 files (public).</li>
+              <li><strong>W&amp;B project</strong> mimir · live v15 run <span class="mono">agaimxtu</span> · earlier runs cbu1qkls, q9sgynll, yzfrq39q, 53kye7or, ajrobly8, na50llld, zgwn9eqc.</li>
+            </ul>
+          </div>
+
+          <div class="card asset-card">
+            <h3><span class="pill green">Codebase</span> 176 tests passing</h3>
+            <ul class="asset-list">
+              <li><strong>Full CPU pytest</strong> — <strong>176 passed, 1 skipped, 0 failed</strong> at commit <span class="mono">f91fc26</span>.</li>
+              <li><strong>Model</strong> — <span class="mono">src/mimir/model_v12_live.py</span> (~2,188 lines) · live frozen DINOv2 + 13L WavLM · decoupled norms · flow/recon/skip · masked state + tick InfoNCE.</li>
+              <li><strong>Data</strong> — <span class="mono">wds_format.py</span> + <span class="mono">wds_dataset.py</span> + <span class="mono">pack_mimir_wds.py</span> · local + private HF streaming.</li>
+              <li><strong>Evaluation</strong> — <span class="mono">eval_social_signal_bench.py</span> (~2,069 lines) · <span class="mono">eval_av_necessity.py</span> · <span class="mono">eval_readout_litmus.py</span> · <span class="mono">proto_3060_xmodal_state.py</span>.</li>
+              <li><strong>Reproducible artifacts</strong> — <span class="mono">docs/results/mimir21_*.json</span>, <span class="mono">mimir23_*.json</span>, <span class="mono">mimir24_*.json</span>.</li>
+            </ul>
+          </div>
+
+          <div class="card asset-card">
+            <h3><span class="pill red">Live Now</span> Running services</h3>
+            <ul class="asset-list">
+              <li><strong>GPUs 0,1,2,4</strong> — <span class="mono">mimir-v15-pretrain-trainer.service</span> + <span class="mono">mimir-v15-pretrain-watcher.service</span>: Mimir v15 360M, 5,000-step Pure-SSL pretrain. Step 500 VAL posted; continuing through unfreeze and step 5,000.</li>
+              <li><strong>GPU 3 (A4000)</strong> — <span class="mono">mimir-ssb-baseline.service</span> + watcher: zero-transcript Social Signal Bench baselines for Raw / v14 / v14-SFT / v14.5, strict zero contention with the 3090s.</li>
+              <li><strong>Completed &amp; idle</strong> — v14.5 trainer/watcher finished cleanly; checkpoints and JSONs backed up; GPU 3 smoke test completed with 0 skipped clips.</li>
+              <li><strong>Human-free, W&amp;B mandatory</strong> — every training run logs train curves + final eval metrics to W&amp;B project mimir.</li>
+            </ul>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ================= SLIDE 3 ================= -->
+    <section class="slide" id="s3" data-title="03 · Architecture Under the Hood">
+      <div class="slide-inner">
+        <span class="slide-kicker">Architecture · Mimir v14 / v15</span>
+        <h2 class="slide-title">What is actually inside the 624M model</h2>
+        <p class="slide-lede">Frozen pure-SSL encoders feed a 0.5-second interleaved tick stream into SmolLM2-360M. Every head has one job; the v15 cross-modal head is deliberately isolated from the Full-mode reconstruction head.</p>
+
+        <div class="svg-wrap">
+          <svg viewBox="0 0 1180 560" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Mimir v15 architecture: frozen DINOv2 with Fovea v2 and frozen 13-layer WavLM with SALMONN-2 MLF feed an interleaved 0.5-second tick stream into SmolLM2-360M with midskip at layer 16, and parallel heads for language, unimodal delta flow, isolated audio reconstruction, and decoupled masked cross-modal state with tick InfoNCE.">
+            <defs>
+              <marker id="archArrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+                <path d="M0,0 L10,5 L0,10 z" fill="var(--muted-foreground)"/>
+              </marker>
+              <marker id="archArrowP" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+                <path d="M0,0 L10,5 L0,10 z" fill="var(--primary)"/>
+              </marker>
+            </defs>
+
+            <!-- Column labels -->
+            <text x="20" y="26" class="d-label">Real-world inputs</text>
+            <text x="210" y="26" class="d-label">Frozen SSL encoders + projectors</text>
+            <text x="470" y="26" class="d-label">0.5s tick stream</text>
+            <text x="700" y="26" class="d-label">Language backbone</text>
+            <text x="940" y="26" class="d-label">Parallel heads / losses</text>
+
+            <!-- Inputs -->
+            <rect x="20" y="48" width="150" height="74" rx="10" class="d-box"/>
+            <text x="95" y="74" text-anchor="middle" class="d-title-sm">Real-world video</text>
+            <text x="95" y="93" text-anchor="middle" class="d-sub">256×256 MP4 @ 2 fps</text>
+            <text x="95" y="108" text-anchor="middle" class="d-sub">2 Hz foveal ticks</text>
+
+            <rect x="20" y="218" width="150" height="74" rx="10" class="d-box"/>
+            <text x="95" y="244" text-anchor="middle" class="d-title-sm">Real-world audio</text>
+            <text x="95" y="263" text-anchor="middle" class="d-sub">16 kHz lossless FLAC</text>
+            <text x="95" y="278" text-anchor="middle" class="d-sub">12 Hz WavLM path</text>
+
+            <rect x="20" y="388" width="150" height="74" rx="10" class="d-box"/>
+            <text x="95" y="414" text-anchor="middle" class="d-title-sm">Transcript / text</text>
+            <text x="95" y="433" text-anchor="middle" class="d-sub">word-level tick text</text>
+            <text x="95" y="448" text-anchor="middle" class="d-sub">10% pure smol-smoltalk</text>
+
+            <!-- Encoders -->
+            <rect x="210" y="40" width="205" height="62" rx="10" class="d-box"/>
+            <text x="312" y="63" text-anchor="middle" class="d-title-sm">Frozen DINOv2-wReg-base</text>
+            <text x="312" y="81" text-anchor="middle" class="d-sub">L12 · zero CLIP / SigLIP</text>
+
+            <rect x="210" y="116" width="205" height="66" rx="10" class="d-box-primary"/>
+            <text x="312" y="139" text-anchor="middle" class="d-title-sm">Fovea v2 resampler</text>
+            <text x="312" y="157" text-anchor="middle" class="d-sub">4 learned queries → 4 V tokens / tick</text>
+            <text x="312" y="171" text-anchor="middle" class="d-sub">scans all 256 patches</text>
+
+            <rect x="210" y="204" width="205" height="62" rx="10" class="d-box"/>
+            <text x="312" y="227" text-anchor="middle" class="d-title-sm">Frozen WavLM-base-plus</text>
+            <text x="312" y="245" text-anchor="middle" class="d-sub">all 13 layers L0..L12 @ 12 Hz</text>
+
+            <rect x="210" y="280" width="205" height="70" rx="10" class="d-box-primary"/>
+            <text x="312" y="303" text-anchor="middle" class="d-title-sm">SALMONN-2 MLF</text>
+            <text x="312" y="321" text-anchor="middle" class="d-sub">13× LayerNorm → concat (13×768)</text>
+            <text x="312" y="336" text-anchor="middle" class="d-sub">bottleneck MLP → 6 A tokens / tick</text>
+
+            <rect x="210" y="370" width="205" height="78" rx="10" class="d-box-muted"/>
+            <text x="312" y="392" text-anchor="middle" class="d-title-sm">Decoupled modality norms</text>
+            <text x="312" y="410" text-anchor="middle" class="d-sub">per-modality LN / adapters</text>
+            <text x="312" y="425" text-anchor="middle" class="d-sub">[M_V] / [M_A] masks</text>
+            <text x="312" y="439" text-anchor="middle" class="d-sub">10% random Blind / Deaf dropout</text>
+
+            <!-- input arrows -->
+            <path d="M170,82 L210,68" class="d-edge" marker-end="url(#archArrow)"/>
+            <path d="M170,252 L210,232" class="d-edge" marker-end="url(#archArrow)"/>
+            <path d="M170,422 L210,412" class="d-edge" marker-end="url(#archArrow)"/>
+            <path d="M312,102 L312,116" class="d-edge" marker-end="url(#archArrow)"/>
+            <path d="M312,266 L312,280" class="d-edge" marker-end="url(#archArrow)"/>
+
+            <!-- Tick stream -->
+            <rect x="470" y="86" width="190" height="320" rx="12" class="d-box-primary"/>
+            <text x="565" y="110" text-anchor="middle" class="d-title-sm">Interleaved 0.5s tick</text>
+            <text x="565" y="128" text-anchor="middle" class="d-sub">20 ticks = 10.0 s clip</text>
+
+            <!-- V chips -->
+            <text x="486" y="150" class="d-label" style="fill:var(--primary)">4 vision tokens</text>
+            <rect x="486" y="158" width="28" height="17" rx="4" class="d-chip"/>
+            <rect x="519" y="158" width="28" height="17" rx="4" class="d-chip"/>
+            <rect x="552" y="158" width="28" height="17" rx="4" class="d-chip"/>
+            <rect x="585" y="158" width="28" height="17" rx="4" class="d-chip"/>
+
+            <!-- A chips -->
+            <text x="486" y="196" class="d-label" style="fill:var(--secondary)">6 audio tokens</text>
+            <rect x="486" y="204" width="20" height="17" rx="4" fill="color-mix(in oklab, var(--secondary) 22%, var(--card))" stroke="var(--secondary)" stroke-width="1"/>
+            <rect x="510" y="204" width="20" height="17" rx="4" fill="color-mix(in oklab, var(--secondary) 22%, var(--card))" stroke="var(--secondary)" stroke-width="1"/>
+            <rect x="534" y="204" width="20" height="17" rx="4" fill="color-mix(in oklab, var(--secondary) 22%, var(--card))" stroke="var(--secondary)" stroke-width="1"/>
+            <rect x="558" y="204" width="20" height="17" rx="4" fill="color-mix(in oklab, var(--secondary) 22%, var(--card))" stroke="var(--secondary)" stroke-width="1"/>
+            <rect x="582" y="204" width="20" height="17" rx="4" fill="color-mix(in oklab, var(--secondary) 22%, var(--card))" stroke="var(--secondary)" stroke-width="1"/>
+            <rect x="606" y="204" width="20" height="17" rx="4" fill="color-mix(in oklab, var(--secondary) 22%, var(--card))" stroke="var(--secondary)" stroke-width="1"/>
+
+            <!-- text chip -->
+            <text x="486" y="242" class="d-label" style="fill:var(--accent)">text window</text>
+            <rect x="486" y="250" width="158" height="18" rx="4" fill="color-mix(in oklab, var(--accent) 16%, var(--card))" stroke="var(--accent)" stroke-width="1"/>
+            <text x="565" y="263" text-anchor="middle" class="d-sub">[BOT word ... EOT]</text>
+
+            <line x1="486" y1="284" x2="644" y2="284" class="d-grid"/>
+            <text x="565" y="303" text-anchor="middle" class="d-sub">10 sensory tokens + text / tick</text>
+            <text x="565" y="319" text-anchor="middle" class="d-sub">v14/v15: 4 V + 6 A = 10</text>
+            <text x="565" y="338" text-anchor="middle" class="d-sub">pure-text rows: 0 sensory</text>
+            <text x="565" y="353" text-anchor="middle" class="d-sub">tokens, 0 flow loss</text>
+            <text x="565" y="376" text-anchor="middle" class="d-sub">clean contiguous text</text>
+            <text x="565" y="391" text-anchor="middle" class="d-sub">after sensory ticks</text>
+
+            <!-- arrows encoders -> stream -->
+            <path d="M415,149 C445,149 445,165 470,165" class="d-edge" marker-end="url(#archArrow)"/>
+            <path d="M415,310 C445,310 445,290 470,290" class="d-edge" marker-end="url(#archArrow)"/>
+            <path d="M415,409 C440,409 445,360 470,360" class="d-edge" marker-end="url(#archArrow)"/>
+
+            <!-- SmolLM2 -->
+            <rect x="700" y="110" width="190" height="270" rx="12" class="d-box"/>
+            <text x="795" y="137" text-anchor="middle" class="d-title">SmolLM2-360M</text>
+            <text x="795" y="157" text-anchor="middle" class="d-sub">32 layers · d=960 · 15 heads</text>
+            <text x="795" y="173" text-anchor="middle" class="d-sub">49k vocab · LlamaModel</text>
+            <line x1="716" y1="187" x2="874" y2="187" class="d-grid"/>
+            <text x="795" y="206" text-anchor="middle" class="d-sub">~624M total params</text>
+            <text x="795" y="222" text-anchor="middle" class="d-sub">443M trainable</text>
+            <text x="795" y="238" text-anchor="middle" class="d-sub">500-step frozen bridge warmup</text>
+            <rect x="712" y="252" width="166" height="56" rx="9" class="d-box-primary"/>
+            <text x="795" y="272" text-anchor="middle" class="d-title-sm" style="fill:var(--primary)">midskip@16</text>
+            <text x="795" y="288" text-anchor="middle" class="d-sub">13L skip wire injected at L16</text>
+            <text x="795" y="301" text-anchor="middle" class="d-sub">answers attend directly</text>
+            <text x="795" y="331" text-anchor="middle" class="d-sub">shared global self-attention</text>
+            <text x="795" y="347" text-anchor="middle" class="d-sub">+ decoupled modality norms</text>
+            <text x="795" y="363" text-anchor="middle" class="d-sub">(K/V LoRA optional in v14.5)</text>
+
+            <path d="M660,246 C680,246 685,245 700,245" class="d-edge-primary" marker-end="url(#archArrowP)"/>
+
+            <!-- Heads -->
+            <rect x="930" y="32" width="232" height="78" rx="10" class="d-box"/>
+            <text x="942" y="54" class="d-title-sm">lm_head · next-word text</text>
+            <text x="942" y="72" class="d-sub">clean contiguous readout</text>
+            <text x="942" y="86" class="d-sub">answer-token loss in SFT</text>
+            <text x="942" y="100" class="d-sub">next-word loss in pretrain</text>
+
+            <rect x="930" y="122" width="232" height="86" rx="10" class="d-box"/>
+            <text x="942" y="144" class="d-title-sm">Unimodal delta flow</text>
+            <text x="942" y="162" class="d-sub">vision Δ +0.5s/+1.0s · cut-masked</text>
+            <text x="942" y="176" class="d-sub">audio Δ all-13L · +0.5s/+1.0s</text>
+            <text x="942" y="190" class="d-sub">Huber loss · audio weight 2.0×</text>
+
+            <rect x="930" y="220" width="232" height="78" rx="10" class="d-box"/>
+            <text x="942" y="242" class="d-title-sm">Isolated Full a_recon</text>
+            <text x="942" y="260" class="d-sub">private audio_ml_recon_head · 0.25×</text>
+            <text x="942" y="274" class="d-sub">all-13L current-tick reconstruction</text>
+            <text x="942" y="288" class="d-sub">never shared with V→A_t head</text>
+
+            <rect x="930" y="310" width="232" height="170" rx="10" class="d-box-primary"/>
+            <text x="942" y="333" class="d-title-sm" style="fill:var(--primary)">v15 masked state + InfoNCE</text>
+            <text x="942" y="352" class="d-sub">V→A_t: xmodal_v2a_state_head</text>
+            <text x="942" y="367" class="d-sub">(separate MLP · masked audio in)</text>
+            <text x="942" y="385" class="d-sub">A→V_t: clip-centered dynamics</text>
+            <text x="942" y="400" class="d-sub">V_t − mean(V_clip) · masked vision</text>
+            <text x="942" y="418" class="d-sub">Within/cross-clip Tick InfoNCE 0.25</text>
+            <text x="942" y="433" class="d-sub">temp 0.07 · drop_text_input 0.5</text>
+            <text x="942" y="451" class="d-sub">only when one sense is cut off on</text>
+            <text x="942" y="466" class="d-sub">a real A+V clip (zero leakage)</text>
+
+            <!-- fan arrows from LLM to heads -->
+            <path d="M890,150 C908,150 912,72 930,72" class="d-edge" marker-end="url(#archArrow)"/>
+            <path d="M890,210 C908,210 912,165 930,165" class="d-edge" marker-end="url(#archArrow)"/>
+            <path d="M890,285 C908,285 912,260 930,260" class="d-edge" marker-end="url(#archArrow)"/>
+            <path d="M890,360 C908,360 912,395 930,395" class="d-edge-primary" marker-end="url(#archArrowP)"/>
+
+            <!-- Bottom note -->
+            <text x="20" y="520" class="d-note">All sensory encoders remain frozen. Zero CLIP / SigLIP / Whisper. v15 objective = lm + v_flow + a_flow + a_recon + masked-state V→A_t + masked-state A→V_t + tick InfoNCE.</text>
+            <text x="20" y="540" class="d-note">Sensory inputs are always the full real current tick; change vectors Δ exist only as loss targets, never as drifting inputs.</text>
+          </svg>
+          <span class="svg-caption">Figure 1 · Mimir v14/v15 architecture. Decoupled head + centered dynamics + tick InfoNCE are the v15 changes proven on RTX 3060 in mimir-23/24.</span>
+        </div>
+
+        <div class="grid-3">
+          <div class="card">
+            <h3>Why 12 Hz audio + 4 visual queries?</h3>
+            <p>Old v12 used <strong>24 Hz audio + 16 vision queries</strong> = 56 sensory tokens/sec (16:1 sensory-to-text flood). <strong>12 Hz + 4 queries</strong> cuts sequence length ~2.8× and keeps the 360M brain focused on meaning, not token spam.</p>
+          </div>
+          <div class="card">
+            <h3>Why all 13 WavLM layers?</h3>
+            <p>Layer 12 is a phoneme funnel that throws away pitch and emotion. <strong>SALMONN-2 MLF</strong> gives every layer its own LayerNorm and concatenates them side-by-side <em>before</em> the LLM — 0 extra context tokens, pitch/emotion/words on separate channels.</p>
+          </div>
+          <div class="card">
+            <h3>Why midskip@16?</h3>
+            <p>Injecting the 13-layer audio skip after Layer 31 meant answer tokens could never attend to it. <strong>Injecting at Layer 16</strong> lets the final 16 layers route prosody into <span class="mono">lm_head</span> — the exact readout litmus breakthrough.</p>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ================= SLIDE 4 ================= -->
+    <section class="slide" id="s4" data-title="04 · v1 → v15 Lineage">
+      <div class="slide-inner">
+        <span class="slide-kicker">Master Map · Every version we tried</span>
+        <h2 class="slide-title">From v1 on one 3060 to live v15 360M</h2>
+        <p class="slide-lede">A complete chronological map of every architecture, dataset and pivot — including the failures that pointed us to v15.</p>
+
+        <div class="svg-wrap">
+          <svg viewBox="0 0 1160 680" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Chronological lineage of Project Mimir from v1 through v15: early single-3060 dense world model, v8-v9 overclock memmap, v10 SmolLM2 135M and 360M, v11-v12 12Hz 4-vis delta flow, v13 base clean delta, v14 all-13-layer WavLM MLF on live WDS, v14 Stage 1.5 SFT, mimir-19 readout litmus, v14.5 AV-necessity SFT with K/V LoRA, 3060 rapid science loop mimir-21/23/24, live Mimir v15 360M on 4x3090, and next gates.">
+            <defs>
+              <marker id="linArrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+                <path d="M0,0 L10,5 L0,10 z" fill="var(--muted-foreground)"/>
+              </marker>
+              <marker id="linArrowP" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+                <path d="M0,0 L10,5 L0,10 z" fill="var(--primary)"/>
+              </marker>
+            </defs>
+
+            <!-- Row labels -->
+            <text x="38" y="24" class="d-label">Row 1 · Early world model → 12 Hz reset</text>
+            <text x="38" y="244" class="d-label">Row 2 · 360M clean baseline → readout litmus (right to left)</text>
+            <text x="38" y="464" class="d-label">Row 3 · Necessity SFT → rapid 3060 loop → live v15</text>
+
+            <!-- Row 1 -->
+            <g>
+              <rect x="38" y="40" width="250" height="120" rx="11" class="d-box"/>
+              <text x="52" y="61" class="d-label" style="fill:var(--primary)">v1–v7 · single RTX 3060</text>
+              <text x="52" y="80" class="d-title-sm">Pure-SSL dense world model</text>
+              <text x="52" y="97" class="d-sub">58.5M dense · 2 Hz clock</text>
+              <text x="52" y="112" class="d-sub">Flow vs DetMSE vs RVQ-CE</text>
+              <text x="52" y="127" class="d-sub">CREMA-D: Flow 65.0% vs RVQ 43.7%</text>
+              <text x="52" y="142" class="d-sub">132h val PPL: 17,359 → 33</text>
+            </g>
+            <path d="M288,100 L316,100" class="d-edge" marker-end="url(#linArrow)"/>
+            <g>
+              <rect x="316" y="40" width="250" height="120" rx="11" class="d-box"/>
+              <text x="330" y="61" class="d-label" style="fill:var(--primary)">v8–v9 · overclock</text>
+              <text x="330" y="80" class="d-title-sm">1200h + zero-copy memmap</text>
+              <text x="330" y="97" class="d-sub">60–120M · 15k steps on 4×3090</text>
+              <text x="330" y="112" class="d-sub">full split-PPL / CREMA-D audit</text>
+              <text x="330" y="127" class="d-sub">AV-Sync + Audio-Flip checks</text>
+              <text x="330" y="142" class="d-sub">frozen unimodal encoders only</text>
+            </g>
+            <path d="M566,100 L594,100" class="d-edge" marker-end="url(#linArrow)"/>
+            <g>
+              <rect x="594" y="40" width="250" height="120" rx="11" class="d-box"/>
+              <text x="608" y="61" class="d-label" style="fill:var(--primary)">v10 · SmolLM2</text>
+              <text x="608" y="80" class="d-title-sm">135M / 360M on 2,200h</text>
+              <text x="608" y="97" class="d-sub">Wave-2b 15k · Wave-3b 17.5k</text>
+              <text x="608" y="112" class="d-sub">24 Hz + 16 vision queries</text>
+              <text x="608" y="127" class="d-sub">token flood + 41 ms copy cheat</text>
+              <text x="608" y="142" class="d-sub">MUStARD vision-only &gt; full</text>
+            </g>
+            <path d="M844,100 L872,100" class="d-edge" marker-end="url(#linArrow)"/>
+            <g>
+              <rect x="872" y="40" width="250" height="120" rx="11" class="d-box"/>
+              <text x="886" y="61" class="d-label" style="fill:var(--primary)">v11–v12 · reset to 12 Hz</text>
+              <text x="886" y="80" class="d-title-sm">12 Hz / 4-Vis + delta flow</text>
+              <text x="886" y="97" class="d-sub">Step 0 diagnostics + Step 1</text>
+              <text x="886" y="112" class="d-sub">257k clips · 3060 4-way bakeoff</text>
+              <text x="886" y="127" class="d-sub">delta_flow wins CREMA-D 67.7</text>
+              <text x="886" y="142" class="d-sub">VoxParadox 64.7 · beats raw</text>
+            </g>
+
+            <!-- Vertical connector row1 -> row2 (rightmost) -->
+            <path d="M997,160 L997,260" class="d-edge" marker-end="url(#linArrow)"/>
+            <text x="1008" y="213" class="d-arrow-label">fresh base + live WDS</text>
+
+            <!-- Row 2 (right to left) -->
+            <g>
+              <rect x="872" y="260" width="250" height="120" rx="11" class="d-box"/>
+              <text x="886" y="281" class="d-label" style="fill:var(--primary)">v13 · clean baseline</text>
+              <text x="886" y="300" class="d-title-sm">Base Clean Delta 5k</text>
+              <text x="886" y="317" class="d-sub">fresh 360M · InfoNCE=0 · PairSwap=0</text>
+              <text x="886" y="332" class="d-sub">decoupled norm · L12 WavLM</text>
+              <text x="886" y="347" class="d-sub">Full PPL 5.348 · MUStARD 67.38</text>
+              <text x="886" y="362" class="d-sub">retrieval dropped (expected)</text>
+            </g>
+            <path d="M872,320 L844,320" class="d-edge" marker-end="url(#linArrow)"/>
+            <g>
+              <rect x="594" y="260" width="250" height="120" rx="11" class="d-box"/>
+              <text x="608" y="281" class="d-label" style="fill:var(--primary)">v14 · multi-layer</text>
+              <text x="608" y="300" class="d-title-sm">All-13-Layer WavLM MLF</text>
+              <text x="608" y="317" class="d-sub">SALMONN-2 MLF · all-13 delta + recon</text>
+              <text x="608" y="332" class="d-sub">residual skip wire · live WDS 5k</text>
+              <text x="608" y="347" class="d-sub">ESD AUD 75.38 · IEMOCAP AUD 63.43</text>
+              <text x="608" y="362" class="d-sub" style="fill:var(--destructive)">MUStARD Full 64.31 &lt; Blind 65.82</text>
+            </g>
+            <path d="M594,320 L566,320" class="d-edge" marker-end="url(#linArrow)"/>
+            <g>
+              <rect x="316" y="260" width="250" height="120" rx="11" class="d-box"/>
+              <text x="330" y="281" class="d-label" style="fill:var(--primary)">v14 Stage-1.5 SFT</text>
+              <text x="330" y="300" class="d-title-sm">3k instruction + affect SFT</text>
+              <text x="330" y="317" class="d-sub">live WDS · OmniVideo + MELD + SSB + text</text>
+              <text x="330" y="332" class="d-sub">ESD AUD 75.62 · IEMOCAP AUD 64.29</text>
+              <text x="330" y="347" class="d-sub">Daily-Omni 30.5 &lt; Swapped 37.0</text>
+              <text x="330" y="362" class="d-sub" style="fill:var(--destructive)">Full still loses to Blind on MUStARD</text>
+            </g>
+            <path d="M316,320 L288,320" class="d-edge" marker-end="url(#linArrow)"/>
+            <g>
+              <rect x="38" y="260" width="250" height="120" rx="11" class="d-box-danger"/>
+              <text x="52" y="281" class="d-label" style="fill:var(--destructive)">mimir-19 · litmus</text>
+              <text x="52" y="300" class="d-title-sm">Multimodal → lm_head litmus</text>
+              <text x="52" y="317" class="d-sub">midskip@16 + clean contiguous text</text>
+              <text x="52" y="332" class="d-sub">ESD lm_head 67.5% vs 20% text-only</text>
+              <text x="52" y="347" class="d-sub">proved audio prosody reaches text</text>
+              <text x="52" y="362" class="d-sub" style="fill:var(--destructive)">MUStARD Swapped ≥ Full → islands</text>
+            </g>
+
+            <!-- Vertical connector row2 -> row3 (leftmost) -->
+            <path d="M163,380 L163,480" class="d-edge" marker-end="url(#linArrow)"/>
+            <text x="174" y="434" class="d-arrow-label">pivot: force V↔A necessity</text>
+
+            <!-- Row 3 -->
+            <g>
+              <rect x="38" y="480" width="250" height="130" rx="11" class="d-box-danger"/>
+              <text x="52" y="501" class="d-label" style="fill:var(--destructive)">v14.5 · necessity SFT</text>
+              <text x="52" y="520" class="d-title-sm">Post-hoc SFT + K/V LoRA</text>
+              <text x="52" y="537" class="d-sub">35% av_match / av_sync · midskip@16</text>
+              <text x="52" y="552" class="d-sub">K/V LoRA rank 16 · clean contiguous text</text>
+              <text x="52" y="567" class="d-sub">av_match 54.17% · Blind &gt; Full MUStARD</text>
+              <text x="52" y="582" class="d-sub">ESD 73.87 · IEMOCAP 66.57 (still islands)</text>
+              <text x="52" y="597" class="d-sub" style="fill:var(--destructive)">SFT alone cannot cure Parallel Islands</text>
+            </g>
+            <path d="M288,540 L316,540" class="d-edge" marker-end="url(#linArrow)"/>
+            <g>
+              <rect x="316" y="480" width="250" height="130" rx="11" class="d-box-warning"/>
+              <text x="330" y="501" class="d-label" style="fill:var(--warning)">mimir-21 / 23 / 24 · 3060 loop</text>
+              <text x="330" y="520" class="d-title-sm">Rapid science loop (135M)</text>
+              <text x="330" y="537" class="d-sub">21: masked delta flow → ~50% surprise</text>
+              <text x="330" y="552" class="d-sub">23: masked STATE + Tick InfoNCE</text>
+              <text x="330" y="567" class="d-sub">V→A_t sync 71.9% · tick R@1 12.14%</text>
+              <text x="330" y="582" class="d-sub">24: decoupled head + centered A→V</text>
+              <text x="330" y="597" class="d-sub">a_recon 0.660 · A→V sync 78.1%</text>
+            </g>
+            <path d="M566,540 L594,540" class="d-edge-primary" marker-end="url(#linArrowP)"/>
+            <g>
+              <rect x="594" y="480" width="250" height="130" rx="11" class="d-box-primary"/>
+              <text x="608" y="501" class="d-label" style="fill:var(--primary)">Mimir v15 · LIVE NOW</text>
+              <text x="608" y="520" class="d-title-sm">v15 360M on 4× RTX 3090</text>
+              <text x="608" y="537" class="d-sub">bidirectional masked state + tick InfoNCE</text>
+              <text x="608" y="552" class="d-sub">all-13 MLF · midskip@16 · leading-space</text>
+              <text x="608" y="567" class="d-sub">Step 500: Full PPL 11.743 &lt; Blind 13.295</text>
+              <text x="608" y="582" class="d-sub">V→A sync 73.44% · tick R@1 14.69%</text>
+              <text x="608" y="597" class="d-sub">A→V sync 85.94% · tick R@1 8.75%</text>
+            </g>
+            <path d="M844,540 L872,540" class="d-edge" marker-end="url(#linArrow)"/>
+            <g>
+              <rect x="872" y="480" width="250" height="130" rx="11" class="d-box-dashed"/>
+              <text x="886" y="501" class="d-label">NEXT GATES</text>
+              <text x="886" y="520" class="d-title-sm">After v15 step 5,000</text>
+              <text x="886" y="537" class="d-sub">zero-text-cheat Stage-2 SFT</text>
+              <text x="886" y="552" class="d-sub">zero-transcript SSB full gate</text>
+              <text x="886" y="567" class="d-sub">prosody minimal-pair crack</text>
+              <text x="886" y="582" class="d-sub">scale only after all 4 rules pass</text>
+              <text x="886" y="597" class="d-sub">see Decision Tree →</text>
+            </g>
+
+            <text x="38" y="654" class="d-note">Every pivot was forced by an evaluation failure: token flood → 12 Hz reset; prosody loss → 13-layer MLF + recon + skip; text-readout bug → contiguous text + midskip@16; Parallel Islands → cut-off masked state + tick InfoNCE + decoupled head + centered A→V.</text>
+          </svg>
+          <span class="svg-caption">Figure 2 · Full chronological lineage v1 → v15. Snake order: Row 1 left→right, Row 2 right→left, Row 3 left→right.</span>
+        </div>
+      </div>
+    </section>
+
+    <!-- ================= SLIDE 5 ================= -->
+    <section class="slide hypo-slide" id="s5" data-title="05 · Verified Hypotheses (GREEN)" data-hypo-status="verified">
+      <div class="slide-inner">
+        <span class="slide-kicker">Hypothesis Map · GREEN</span>
+        <h2 class="slide-title">Verified hypotheses — proven with hard numbers</h2>
+        <p class="slide-lede">Four claims survived repeated tests. Open “Exact Evidence” for the measurements behind each one.</p>
+
+        <div class="filter-row" role="tablist" aria-label="Hypothesis filter">
+          <span class="filter-label">Hypothesis Map</span>
+          <button type="button" class="filter-tab" data-filter="all" role="tab">All</button>
+          <button type="button" class="filter-tab active" data-filter="verified" role="tab">Verified</button>
+          <button type="button" class="filter-tab" data-filter="falsified" role="tab">Falsified &amp; Traps</button>
+          <button type="button" class="filter-tab" data-filter="active" role="tab">Active Now</button>
+        </div>
+
+        <div class="hypo-grid">
+          <article class="hypo-card" data-status="verified">
+            <div class="hypo-top"><span class="hypo-id">H1</span><span class="pill green">Green · proven</span><span class="tag">audio representation</span></div>
+            <h3>13-layer WavLM beats raw WavLM on all 5 prosody axes and lifts ESD / IEMOCAP</h3>
+            <p>Layer 12 throws away pitch and vocal tone. Giving each WavLM layer its own LayerNorm and concatenating them side-by-side preserves fine prosody — and it reaches downstream probes <strong>without adding sequence tokens</strong>.</p>
+            <details class="evidence">
+              <summary>Exact Evidence</summary>
+              <div class="evidence-body">
+                <ul>
+                  <li><strong>All 5 prosody axes (v14.5 Layer-31 AUD OOF R² vs raw WavLM L12):</strong> rms_mean_db <strong>0.6560</strong> vs 0.3339 · rms_std_db <strong>0.4392</strong> vs 0.0553 · f0_median_hz <strong>0.7784</strong> vs 0.6859 · voiced_fraction <strong>0.5681</strong> vs 0.4828 · speaking_rate_syl_per_s <strong>0.2940</strong> vs 0.2758.</li>
+                  <li><strong>ESD unseen-speaker AUD probe:</strong> 75.62% (v14 Stage-1.5 SFT) and 73.87% (v14.5) vs raw WavLM-L12 mean-pool 68.50% acc / 67.72 F1.</li>
+                  <li><strong>IEMOCAP LOSO AUD probe:</strong> 54.57% (v13) → 63.43% (v14) → 64.29% (v14 SFT) → <strong>66.57%</strong> (v14.5); BOT rises 49.57% → 59.00%.</li>
+                  <li><strong>Cost:</strong> SALMONN-2 MLF keeps the exact same <code>N_A = 6</code> audio tokens per 0.5s tick; 0 extra context tokens.</li>
+                </ul>
+              </div>
+            </details>
+          </article>
+
+          <article class="hypo-card" data-status="verified">
+            <div class="hypo-top"><span class="hypo-id">H2</span><span class="pill green">Green · proven</span><span class="tag">readout interface</span></div>
+            <h3>midskip@16 + clean contiguous text unlocks lm_head readout of prosody</h3>
+            <p>Two self-inflicted bugs blocked multimodal information from reaching the text head: audio skip was injected after the last layer, and dummy masks polluted Q&amp;A text. Fixing both makes audio prosody drive greedy text answers while text-only stays at chance.</p>
+            <details class="evidence">
+              <summary>Exact Evidence</summary>
+              <div class="evidence-body">
+                <ul>
+                  <li><strong>mimir-19 4-arm litmus on ESD unseen-speaker (n=160, 5-way, chance 20%):</strong> Arm D (<code>clean_text + midskip@16</code>) hits <strong>67.5% lm_head acc / 63.8 F1 @ step 300</strong> (63.7 / 62.7 @ 400) vs <strong>20.0% text-only</strong> and 19.4% frozen lm_head; frozen AUD probe reference on the same fold 63.13%.</li>
+                  <li><strong>Legacy Arm A</strong> finishes 61.3% but text-only leaks to 26.9–29.4% early; clean arms pin text-only at 18.1–21.2%.</li>
+                  <li><strong>BOT prosody retention:</strong> f0_median R² <strong>0.5111</strong> (v14) → <strong>0.6784</strong> (v14.5) after midskip@16 + clean text + K/V LoRA; rms_mean 0.4872 → 0.6164.</li>
+                  <li><strong>Why it works:</strong> skipping at layer 16 lets the final 16 LLM layers attend directly to the 13-layer audio skip wire; contiguous text removes dummy modality tokens between prompt and answer.</li>
+                </ul>
+              </div>
+            </details>
+          </article>
+
+          <article class="hypo-card" data-status="verified">
+            <div class="hypo-top"><span class="hypo-id">H3</span><span class="pill green">Green · proven</span><span class="tag">cross-modal binding</span></div>
+            <h3>Masked current state + tick InfoNCE + decoupled head + centered A→V breaks zero-shot Parallel Islands</h3>
+            <p>When one sense is cut off, do not predict a zero-mean delta. Reconstruct the <strong>masked current state</strong> of the missing sense, match ticks across modalities, isolate the V→A<sub>t</sub> head, and remove the static clip mean from A→V<sub>t</sub>. The result binds vision and audio zero-shot at both 135M and 360M.</p>
+            <details class="evidence">
+              <summary>Exact Evidence</summary>
+              <div class="evidence-body">
+                <ul>
+                  <li><strong>RTX 3060 v15-fixed (SmolLM2-135M, 1,500 real train clips, 96 held-out realtalk_val, 800 steps, pure text-masked protocol):</strong> V→A<sub>t</sub> sync <strong>62.5%</strong>, match/swap cosine <strong>63.5% / AUROC 64.9</strong>, within-clip tick R@1 <strong>14.95%</strong> (3.0× chance 5%); A→V<sub>t</sub> sync <strong>78.1% / AUROC 74.3</strong>, tick R@1 <strong>7.40%</strong>; Full a_recon <strong>0.660</strong> (shared-head Arm 2 was 0.842); Full PPL <strong>12.386</strong> &lt; Blind 13.070.</li>
+                  <li><strong>Live Mimir v15 360M at VAL step 500 (before LLM backbone unfreeze; n=64, zero labels, zero text input):</strong> V→A sync <strong>73.44%</strong>, swap AUROC <strong>72.12%</strong>, within-clip tick R@1 <strong>14.69%</strong> (~3.0× chance); A→V sync <strong>85.94%</strong>, tick R@1 <strong>8.75%</strong> (1.75× chance).</li>
+                  <li><strong>Language gains at the same step:</strong> Full PPL <strong>11.743</strong> &lt; Blind 13.295 (−1.552) &lt; Deaf 12.595 (−0.852) &lt; Text-Only 107.657; a_recon <strong>0.5193</strong>, v_skill +0.4144.</li>
+                  <li><strong>What changed vs the falsified attempts:</strong> current-state target (not Δ), decoupled V→A<sub>t</sub> head, clip-centered A→V<sub>t</sub>, within/cross-clip tick InfoNCE 0.25 at temp 0.07, drop_text_input 0.5.</li>
+                </ul>
+              </div>
+            </details>
+          </article>
+
+          <article class="hypo-card" data-status="verified">
+            <div class="hypo-top"><span class="hypo-id">H4</span><span class="pill green">Green · proven</span><span class="tag">data infrastructure</span></div>
+            <h3>Live on-the-fly SSL from the 71.2 GB standardized WDS eliminates multi-TB feature caches</h3>
+            <p>Instead of pre-extracting per-model feature caches, we stream raw 256×256 MP4 + 16 kHz FLAC + raw text from one tokenizer-agnostic WebDataset and run frozen DINOv2 + WavLM live. v14, v14.5 and v15 all trained this way.</p>
+            <details class="evidence">
+              <summary>Exact Evidence</summary>
+              <div class="evidence-body">
+                <ul>
+                  <li><strong>WDS size:</strong> 71,122,114,560 bytes = <strong>71.12 GB (66.24 GiB)</strong>, 8 datasets, 1,190 shards, <strong>733,993 clips</strong>, 570,312 QAs; private HF backup 1,200/1,200 files verified at 71.2 GB.</li>
+                  <li><strong>Compression vs old caches:</strong> prior full-res feature cache alone was <strong>378.11 GB</strong> (385 files, public backup) and earlier multi-layer pipelines accumulated multi-TB caches; WDS is ~5.3× smaller and encoder/tokenizer-agnostic.</li>
+                  <li><strong>Parity:</strong> live CUDA bf16 → fp16 feature parity fixed (live extractors now match cached path) so live WDS training is numerically consistent with cached runs.</li>
+                  <li><strong>Used by:</strong> v14 360M 5k pretrain, v14 Stage-1.5 SFT, v14.5, the 3060 v15 pilot subset (1.329 GB), and the live v15 360M pretrain (258,354 pretrain samples + 10% smol-smoltalk).</li>
+                </ul>
+              </div>
+            </details>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <!-- ================= SLIDE 6 ================= -->
+    <section class="slide hypo-slide" id="s6" data-title="06 · Falsified &amp; Traps (RED)" data-hypo-status="falsified">
+      <div class="slide-inner">
+        <span class="slide-kicker">Hypothesis Map · RED</span>
+        <h2 class="slide-title">Falsified hypotheses &amp; traps caught red-handed</h2>
+        <p class="slide-lede">Dead ends are data. These ideas failed cleanly — and four sneaky benchmark shortcuts were caught before they could fool us.</p>
+
+        <div class="filter-row" role="tablist" aria-label="Hypothesis filter">
+          <span class="filter-label">Hypothesis Map</span>
+          <button type="button" class="filter-tab" data-filter="all" role="tab">All</button>
+          <button type="button" class="filter-tab" data-filter="verified" role="tab">Verified</button>
+          <button type="button" class="filter-tab active" data-filter="falsified" role="tab">Falsified &amp; Traps</button>
+          <button type="button" class="filter-tab" data-filter="active" role="tab">Active Now</button>
+        </div>
+
+        <div class="hypo-grid">
+          <article class="hypo-card" data-status="falsified">
+            <div class="hypo-top"><span class="hypo-id">F1</span><span class="pill red">Red · falsified</span><span class="tag">unimodal losses</span></div>
+            <h3>Unimodal flow creates “Parallel Islands” — vision and audio never need each other</h3>
+            <p>If vision only predicts vision and audio only predicts audio, the model can get excellent loss while keeping two independent islands. It learns to ignore one sense whenever that is easier.</p>
+            <details class="evidence">
+              <summary>Exact Evidence</summary>
+              <div class="evidence-body">
+                <ul>
+                  <li><strong>v14 MUStARD (n=690):</strong> Full 64.31% vs <strong>Blind (audio-only) 65.82%</strong>; speaker-disjoint Full 66.73 vs Blind 68.10; show-disjoint Full 60.53 vs Deaf 70.47.</li>
+                  <li><strong>v14.5 MUStARD:</strong> primary Full 66.82 vs <strong>Blind 69.82</strong>; speaker-disjoint Full 66.53 vs Blind 67.59; show-disjoint Full 59.00 vs Blind 68.60.</li>
+                  <li><strong>v14.5 av_necessity:</strong> Blind 70.31% vs Full 72.66% overall, but on <code>av_match</code> Full only 54.17% — vision adds almost nothing beyond audio.</li>
+                </ul>
+              </div>
+            </details>
+          </article>
+
+          <article class="hypo-card" data-status="falsified">
+            <div class="hypo-top"><span class="hypo-id">F2</span><span class="pill red">Red · falsified</span><span class="tag">post-hoc SFT</span></div>
+            <h3>Post-hoc SFT alone cannot cure Parallel Islands</h3>
+            <p>v14.5 added 35% explicit V↔A match/sync SFT data, clean text, midskip@16 and per-modality K/V LoRA. It helped audio emotion, but the model still didn't need both senses together.</p>
+            <details class="evidence">
+              <summary>Exact Evidence</summary>
+              <div class="evidence-body">
+                <ul>
+                  <li><strong>AV-necessity (384 RealTalk val items, chance 50%):</strong> Full 72.66% overall; Blind 70.31%; Deaf <strong>50.00%</strong>; Text-only <strong>50.00%</strong>. <code>av_match</code> Full <strong>54.17%</strong> (yes recall 84.38% / no recall 23.96% — degenerate yes-prior); <code>av_sync</code> 91.15% vs Blind <strong>90.62%</strong> — an audio-only shortcut.</li>
+                  <li><strong>Daily-Omni (n=200, chance 25%):</strong> Full 32.5% &lt; <strong>Pair-Swapped 34.5%</strong>; Text-only 32.0%.</li>
+                  <li><strong>lm_head litmus MUStARD (n=94):</strong> Full 60.64% &lt; <strong>Pair-Swapped 63.83%</strong>; F1 60.27 vs 60.31.</li>
+                  <li><strong>Verdict:</strong> Full − Swapped gap narrowed (−6.5 → −2.0pp on Daily-Omni), but Swapped remained the strongest condition. SFT can tune readout; it cannot create a cross-modal binding objective.</li>
+                </ul>
+              </div>
+            </details>
+          </article>
+
+          <article class="hypo-card" data-status="falsified">
+            <div class="hypo-top"><span class="hypo-id">F3</span><span class="pill red">Red · falsified</span><span class="tag">masked delta flow</span></div>
+            <h3>Cross-modal delta V→ΔA has E[ΔA|V]≈0, so surprise stays at 50%</h3>
+            <p>mimir-21 tested cutting off audio and predicting its temporal change ΔA from vision (and ΔV from audio). It taught some useful auxiliary structure, but zero-shot surprise stayed glued to chance because the expected delta given the other modality is near zero.</p>
+            <details class="evidence">
+              <summary>Exact Evidence</summary>
+              <div class="evidence-body">
+                <ul>
+                  <li><strong>3060 A/B (SmolLM2-135M, 510 train clips, 96 val, 1,000 steps):</strong> Arm 1 vs Arm 0 — V→ΔA flow loss 1.3935 → 1.3286; A→ΔV 0.5963 → 0.5868; V→A surprise match/swap <strong>47.92% acc / AUROC 50.82</strong>; sync/shift <strong>51.04% / 50.11</strong>; A→V match/swap 53.12% / 50.34.</li>
+                  <li><strong>Real side effects (why we kept the idea, not the target):</strong> Deaf+NoTextIn pure Vision→Words PPL collapsed <strong>312.49 → 64.63 (−79%)</strong>; V→A clip retrieval R@1 33.33% → 42.71%; tick R@1 22.45% → 28.96%; Full PPL 63.50 → 62.10; a_recon +0.006.</li>
+                  <li><strong>Lesson:</strong> prediction loss can help representation while zero-shot surprise is null; switch target to the current masked state instead of Δ.</li>
+                </ul>
+              </div>
+            </details>
+          </article>
+
+          <article class="hypo-card" data-status="falsified">
+            <div class="hypo-top"><span class="hypo-id">F4</span><span class="pill red">Red · falsified</span><span class="tag">MSE state</span></div>
+            <h3>Pure MSE state prediction collapses to the static clip mean — tick R@1 ≈ chance</h3>
+            <p>Predicting the missing state with plain MSE (especially for audio→vision) lets the model output the clip-average background, which optimizes MSE but carries almost no per-tick identity.</p>
+            <details class="evidence">
+              <summary>Exact Evidence</summary>
+              <div class="evidence-body">
+                <ul>
+                  <li><strong>mimir-23 Arm 1 (state-MSE):</strong> A→V cosine with target <strong>0.7324</strong> but A→V match/swap <strong>43.75% acc / AUROC 48.69</strong> and sync/shift 50.35 — below chance; A→V tick R@1 <strong>5.31%</strong> (chance 5.0%). V→A tick R@1 <strong>5.47%</strong> vs 5.31% control.</li>
+                  <li><strong>mimir-24 clip-centered A→V fix:</strong> target <code>V_t − mean(V_clip)</code>, skipping frozen ticks; A→V sync <strong>50.0% → 78.1%</strong> and tick R@1 <strong>5.68% → 7.40%</strong>.</li>
+                  <li><strong>Tick InfoNCE addition:</strong> V→A cosine match/swap AUROC <strong>51.4 → 61.2</strong>, tick R@1 <strong>5.47% → 12.14%</strong>; then decoupled head in mimir-24 lifts tick R@1 to <strong>14.95%</strong>.</li>
+                </ul>
+              </div>
+            </details>
+          </article>
+
+          <article class="hypo-card" data-status="falsified">
+            <div class="hypo-top"><span class="hypo-id">F5</span><span class="pill red">Red · falsified</span><span class="tag">shared head</span></div>
+            <h3>Sharing the recon / InfoNCE head degrades Full a_recon from 0.64 to 0.84</h3>
+            <p>Reusing <code>audio_ml_recon_head</code> for masked V→A<sub>t</sub> state prediction made both jobs fight: Full-mode audio reconstruction got much worse even while cross-modal NCE improved.</p>
+            <details class="evidence">
+              <summary>Exact Evidence</summary>
+              <div class="evidence-body">
+                <ul>
+                  <li><strong>mimir-23:</strong> Arm 0 control a_recon <strong>0.6377</strong> → Arm 1 MSE 0.7363 → Arm 2 shared-head NCE <strong>0.8418</strong> (+0.2041).</li>
+                  <li><strong>mimir-24 fix:</strong> dedicated <code>xmodal_v2a_state_head</code> (LayerNorm → Linear → GELU → Linear, never touches <code>audio_ml_recon_head</code>) → Full a_recon <strong>0.6599</strong> (within +0.022 of control).</li>
+                  <li><strong>Guard test:</strong> unit test asserts zero gradient into <code>audio_ml_recon_head</code> from the decoupled V→A<sub>t</sub> loss and non-zero gradient into the new head.</li>
+                </ul>
+              </div>
+            </details>
+          </article>
+
+          <article class="hypo-card" data-status="falsified">
+            <div class="hypo-top"><span class="hypo-id">F6</span><span class="pill red">Red · 4 traps caught</span><span class="tag">benchmark integrity</span></div>
+            <h3>Four sneaky benchmark traps caught red-handed</h3>
+            <p>We audited our own numbers and found four ways a model — or a broken pipeline — could post a fake win. All four are now permanently blocked in evaluation.</p>
+            <details class="evidence">
+              <summary>Exact Evidence</summary>
+              <div class="evidence-body">
+                <ul>
+                  <li><strong>1 · Circular <code>torch.roll</code> → Blind 90.6% “AV-Sync” shortcut.</strong> v14.5 av_sync scored Full 91.15% while Blind (audio-only) scored <strong>90.62%</strong> and Deaf was exactly 50.00% — a circular time-shift pattern, not cross-modal binding.</li>
+                  <li><strong>2 · Raw SSB transcript TF-IDF cheat.</strong> Transcripts embedded in Social Signal Bench let text-only TF-IDF reach audio <strong>macro-F1 41.7 / micro-F1 54.6 / engagement acc 81.0</strong> and video <strong>21.9 / 37.6 / 59.1</strong>. Harness allowlists only media + labels; <code>transcript</code>, titles, channel metadata and URLs never reach the model.</li>
+                  <li><strong>3 · Post-L31 skip shortcut.</strong> Injecting the 13-layer audio skip after the final LLM layer meant answer tokens could never attend to it. Moving the skip to <strong>Layer 16</strong> (midskip@16) unlocked the ESD lm_head jump to 67.5% and BOT f0 R² up to 0.678.</li>
+                  <li><strong>4 · Dummy masks inside Q&amp;A text.</strong> Legacy legacy masks put <code>[M_V]</code>/<code>[M_A]</code> between prompt and answer, letting text-only leak to 26.9–29.4% early. Clean contiguous post-sensory text pins text-only at ~20.0% (clean arms 18.1–21.2%).</li>
+                </ul>
+              </div>
+            </details>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <!-- ================= SLIDE 7 ================= -->
+    <section class="slide hypo-slide" id="s7" data-title="07 · Active Hypotheses (AMBER)" data-hypo-status="active">
+      <div class="slide-inner">
+        <span class="slide-kicker">Hypothesis Map · AMBER</span>
+        <h2 class="slide-title">Active hypotheses under test right now</h2>
+        <p class="slide-lede">Live jobs and open questions as of 2 January 2027. The first live v15 signal is strong — but downstream gates are still ahead.</p>
+
+        <div class="filter-row" role="tablist" aria-label="Hypothesis filter">
+          <span class="filter-label">Hypothesis Map</span>
+          <button type="button" class="filter-tab" data-filter="all" role="tab">All</button>
+          <button type="button" class="filter-tab" data-filter="verified" role="tab">Verified</button>
+          <button type="button" class="filter-tab" data-filter="falsified" role="tab">Falsified &amp; Traps</button>
+          <button type="button" class="filter-tab active" data-filter="active" role="tab">Active Now</button>
+        </div>
+
+        <div class="hypo-grid">
+          <article class="hypo-card" data-status="active">
+            <div class="hypo-top"><span class="hypo-id">C1</span><span class="pill amber">Amber · live</span><span class="tag">Mimir v15 360M</span></div>
+            <h3>Live Mimir v15 360M, steps 500 → 5,000: does Full finally beat Blind and Pair-Swapped on real benchmarks?</h3>
+            <p>The v15 pretrain is live on 4× RTX 3090. At step 500 — <strong>before the LLM backbone even unfreezes</strong> — cross-modal zero-shot binding is already far above chance and Full PPL beats both Blind and Deaf. The open question is whether that survives unfreeze and reaches downstream benchmarks.</p>
+            <details class="evidence" open>
+              <summary>Exact Evidence</summary>
+              <div class="evidence-body">
+                <ul>
+                  <li><strong>W&amp;B:</strong> <code>https://forge.coreweave.com/wandb/yuuart/mimir/runs/agaimxtu</code> · service <code>mimir-v15-pretrain-trainer.service</code> + watcher · GPUs 0,1,2,4.</li>
+                  <li><strong>VAL step 500 (before unfreeze):</strong> Full PPL <strong>11.743</strong> &lt; Blind 13.295 (−1.552) &lt; Deaf 12.595 (−0.852) &lt; Text-Only 107.657; a_recon <strong>0.5193</strong>; v_skill +0.4144.</li>
+                  <li><strong>Zero-shot cross-modal (n=64, zero labels, zero text input):</strong> V→A sync <strong>73.44%</strong>, swap AUROC <strong>72.12%</strong>, within-clip tick R@1 <strong>14.69%</strong> (~3.0× chance); A→V sync <strong>85.94%</strong>, tick R@1 <strong>8.75%</strong> (1.75× chance).</li>
+                  <li><strong>Open gate:</strong> after unfreeze, do MUStARD, Daily-Omni and zero-transcript SSB show <code>Full &gt; Blind</code>, <code>Full &gt; Deaf</code>, <code>Full &gt; Text-Only</code>, <code>Full &gt; Pair-Swapped</code>? Only then does v15 count as unified understanding.</li>
+                </ul>
+              </div>
+            </details>
+          </article>
+
+          <article class="hypo-card" data-status="active">
+            <div class="hypo-top"><span class="hypo-id">C2</span><span class="pill amber">Amber · live</span><span class="tag">GPU 3 · A4000</span></div>
+            <h3>Zero-transcript Social Signal Bench baselines across Raw / v14 / v14-SFT / v14.5</h3>
+            <p>The full 6.14 GB Social Signal Bench is staged on aiv-dopik-lab and its eval pipeline runs on idle GPU 3 (RTX A4000) under systemd user units, never touching the 3090 training GPUs.</p>
+            <details class="evidence">
+              <summary>Exact Evidence</summary>
+              <div class="evidence-body">
+                <ul>
+                  <li><strong>Running:</strong> <code>mimir-ssb-baseline.service</code> → <code>logs/run_ssb_pipeline.sh</code> (v14 pretrain with raw baselines → v14 SFT → v14.5 best.pt); watcher <code>mimir-ssb-watcher.service</code>; outputs <code>docs/results/eval_social_signal_bench_v14_pretrain.json</code>, <code>..._v14_sft.json</code>, <code>..._v145_sft.json</code>.</li>
+                  <li><strong>Harness:</strong> <code>scripts/eval_social_signal_bench.py</code> (2,069 lines, 15 dedicated tests) — strict column allowlist, channel-disjoint human val, video Full/Blind/Deaf/Text-Only/Pair-Swapped + audio Full/Text-Only, probe + zero-shot lm_head readouts, official macro-F1/micro-F1/engagement/empty accuracy.</li>
+                  <li><strong>Status:</strong> smoke test passed with 0 skipped clips; full 7,264-clip video frozen-feature cache populated; full-split JSON metrics not complete yet at map time.</li>
+                  <li><strong>Why it matters:</strong> without transcripts, this is the cleanest native test of whether vision + audio + text together beat every single-modality shortcut.</li>
+                </ul>
+              </div>
+            </details>
+          </article>
+
+          <article class="hypo-card" data-status="active">
+            <div class="hypo-top"><span class="hypo-id">C3</span><span class="pill amber">Amber · next</span><span class="tag">Stage-2 SFT</span></div>
+            <h3>Next Stage-2 Zero-Text-Cheat SFT on fused v15</h3>
+            <p>Once v15 pretraining lands, the next step is a clean Stage-2 SFT that actually demands cross-modal binding — using <strong>non-circular</strong> crop-offset audio-video sync, real clip match, zero-transcript SSB train, MELD and Expresso.</p>
+            <details class="evidence">
+              <summary>Exact Evidence</summary>
+              <div class="evidence-body">
+                <ul>
+                  <li><strong>Planned data:</strong> clean non-circular crop-offset <code>av_sync</code> + <code>av_match</code> + zero-transcript SSB train split + MELD + Expresso.</li>
+                  <li><strong>What it replaces:</strong> the circular time-shift <code>av_sync</code> target that let audio-only score 90.62% in v14.5 (F6 trap 1).</li>
+                  <li><strong>Status:</strong> not launched; gated on v15 step 5,000 results and the zero-text-cheat ablations.</li>
+                </ul>
+              </div>
+            </details>
+          </article>
+
+          <article class="hypo-card" data-status="active">
+            <div class="hypo-top"><span class="hypo-id">C4</span><span class="pill amber">Amber · open problem</span><span class="tag">prosody minimal pairs</span></div>
+            <h3>Why is StressTest / StressPresso minimal-pair both-right still 0.0%?</h3>
+            <p>Free-form greedy SSD on entangled vocal-stress timing is still far below frontier models, and minimal-pair both-right stays at 0.0%. Full ≤ Deaf means audio is not yet adding real stress-timing value.</p>
+            <details class="evidence">
+              <summary>Exact Evidence</summary>
+              <div class="evidence-body">
+                <ul>
+                  <li><strong>Frontier baselines (owner research focus):</strong> Gemini 2.5 Pro 48.5% / 40.7% F1; GPT-4o-audio 56.6% / 54.5% F1 on StressTest / StressPresso.</li>
+                  <li><strong>Our best:</strong> StressTest Full F1 <strong>21.07</strong> (v14, Deaf 20.66, gain +0.41, pair 0.00%); v14.5 Full 16.94 / Deaf 18.60 (gain −1.66); StressPresso v14 Full 13.11 / Deaf 12.62; v14 SFT Full 17.48 / Deaf 15.05 (gain +2.43).</li>
+                  <li><strong>Minimal-pair both-right:</strong> <strong>0.0%</strong> on StressTest and StressPresso across all runs; v14 SFT StressPresso pair acc 1.04% but both-right remains 0.0%.</li>
+                  <li><strong>Open question:</strong> can temporal-order / vocal-stress timing be cracked with the v15 masked-state recipe, Stage-2 zero-text-cheat SFT, and prosody-preserving sweeps (midskip@16, audio token rate, skip wire)?</li>
+                </ul>
+              </div>
+            </details>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <!-- ================= SLIDE 8 ================= -->
+    <section class="slide" id="s8" data-title="08 · Complete Scoreboard">
+      <div class="slide-inner">
+        <span class="slide-kicker">Verified Scoreboard · exact numbers</span>
+        <h2 class="slide-title">Every verified number, side by side</h2>
+        <p class="slide-lede">v13 → v14 → v14 Stage-1.5 SFT → v14.5 → 3060 v15-fixed → live 360M v15 step 500. Different checkpoints evaluate different val mixes — footnotes keep the comparison honest.</p>
+
+        <div class="chart-tabs" role="tablist" aria-label="Scoreboard chart selector">
+          <button type="button" class="chart-tab active" data-chart="chartBinding" role="tab">Cross-modal binding</button>
+          <button type="button" class="chart-tab" data-chart="chartPPL" role="tab">v15 PPL breakdown</button>
+          <button type="button" class="chart-tab" data-chart="chartProbe" role="tab">ESD / IEMOCAP probes</button>
+          <button type="button" class="chart-tab" data-chart="chartMustard" role="tab">MUStARD Full vs Blind</button>
+        </div>
+
+        <!-- Chart 1: cross-modal binding -->
+        <div class="svg-wrap chart-panel active" id="chartBinding">
+          <svg viewBox="0 0 1120 370" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Bar chart of zero-shot cross-modal binding: V-to-A sync 62.5 percent on 3060 v15-fixed vs 73.44 percent on live 360M v15 step 500; A-to-V sync 78.1 vs 85.94; V-to-A tick R@1 14.95 vs 14.69; A-to-V tick R@1 7.40 vs 8.75.">
+            <title>Zero-shot cross-modal binding: 3060 v15-fixed vs Live 360M v15 step 500</title>
+            <text x="60" y="26" class="d-chart-title">Zero-shot cross-modal binding — 135M → 360M</text>
+            <rect x="740" y="15" width="12" height="12" rx="3" class="d-bar-secondary"/>
+            <text x="758" y="25" class="d-sub">3060 v15-fixed (135M)</text>
+            <rect x="930" y="15" width="12" height="12" rx="3" class="d-bar-primary"/>
+            <text x="948" y="25" class="d-sub">Live v15 360M step 500</text>
+
+            <!-- gridlines y=280 is 0, scale 230 for 100 -->
+            <line x1="70" y1="280" x2="1090" y2="280" class="d-axis"/>
+            <line x1="70" y1="222.5" x2="1090" y2="222.5" class="d-grid"/>
+            <line x1="70" y1="165" x2="1090" y2="165" class="d-grid"/>
+            <line x1="70" y1="107.5" x2="1090" y2="107.5" class="d-grid"/>
+            <line x1="70" y1="50" x2="1090" y2="50" class="d-grid"/>
+            <text x="62" y="283" text-anchor="end" class="d-tick">0</text>
+            <text x="62" y="225.5" text-anchor="end" class="d-tick">25</text>
+            <text x="62" y="168" text-anchor="end" class="d-tick">50</text>
+            <text x="62" y="110.5" text-anchor="end" class="d-tick">75</text>
+            <text x="62" y="53" text-anchor="end" class="d-tick">100</text>
+
+            <!-- chance lines -->
+            <line x1="70" y1="165" x2="1090" y2="165" stroke="var(--warning)" stroke-width="1.2" stroke-dasharray="5 4" opacity="0.8"/>
+            <text x="1088" y="158" text-anchor="end" class="d-tick" style="fill:var(--warning)">chance sync = 50%</text>
+            <line x1="70" y1="268.5" x2="1090" y2="268.5" stroke="var(--warning)" stroke-width="1.1" stroke-dasharray="4 4" opacity="0.65"/>
+            <text x="1088" y="263" text-anchor="end" class="d-tick" style="fill:var(--warning)">chance tick R@1 = 5%</text>
+
+            <!-- Group 1 V2A sync center 170 -->
+            <rect x="122" y="136.3" width="42" height="143.7" rx="4" class="d-bar-secondary"><title>3060 v15-fixed V2A sync: 62.5%</title></rect>
+            <rect x="176" y="111.1" width="42" height="168.9" rx="4" class="d-bar-primary"><title>Live 360M V2A sync: 73.44%</title></rect>
+            <text x="143" y="129" text-anchor="middle" class="d-value">62.5</text>
+            <text x="197" y="104" text-anchor="middle" class="d-value">73.44</text>
+            <text x="170" y="305" text-anchor="middle" class="d-sub">V→A sync</text>
+            <text x="170" y="322" text-anchor="middle" class="d-tick">Match vs ±2.5s shift</text>
+
+            <!-- Group 2 A2V sync center 400 -->
+            <rect x="352" y="100.4" width="42" height="179.6" rx="4" class="d-bar-secondary"><title>3060 v15-fixed A2V sync: 78.1%</title></rect>
+            <rect x="406" y="82.3" width="42" height="197.7" rx="4" class="d-bar-primary"><title>Live 360M A2V sync: 85.94%</title></rect>
+            <text x="373" y="93" text-anchor="middle" class="d-value">78.1</text>
+            <text x="427" y="75" text-anchor="middle" class="d-value">85.94</text>
+            <text x="400" y="305" text-anchor="middle" class="d-sub">A→V sync</text>
+            <text x="400" y="322" text-anchor="middle" class="d-tick">Match vs ±2.5s shift</text>
+
+            <!-- Group 3 V2A tick R@1 center 640 -->
+            <rect x="592" y="245.6" width="42" height="34.4" rx="4" class="d-bar-secondary"><title>3060 v15-fixed V2A tick R@1: 14.95%</title></rect>
+            <rect x="646" y="246.2" width="42" height="33.8" rx="4" class="d-bar-primary"><title>Live 360M V2A tick R@1: 14.69%</title></rect>
+            <text x="613" y="238" text-anchor="middle" class="d-value">14.95</text>
+            <text x="667" y="238" text-anchor="middle" class="d-value">14.69</text>
+            <text x="640" y="305" text-anchor="middle" class="d-sub">V→A tick R@1</text>
+            <text x="640" y="322" text-anchor="middle" class="d-tick">within-clip · ~3.0× chance</text>
+
+            <!-- Group 4 A2V tick R@1 center 890 -->
+            <rect x="842" y="263.0" width="42" height="17.0" rx="4" class="d-bar-secondary"><title>3060 v15-fixed A2V tick R@1: 7.40%</title></rect>
+            <rect x="896" y="259.9" width="42" height="20.1" rx="4" class="d-bar-primary"><title>Live 360M A2V tick R@1: 8.75%</title></rect>
+            <text x="863" y="255" text-anchor="middle" class="d-value">7.40</text>
+            <text x="917" y="252" text-anchor="middle" class="d-value">8.75</text>
+            <text x="890" y="305" text-anchor="middle" class="d-sub">A→V tick R@1</text>
+            <text x="890" y="322" text-anchor="middle" class="d-tick">within-clip · 1.75× chance</text>
+
+            <text x="60" y="350" class="d-note">3060: SmolLM2-135M · 1,500 train clips · 96 realtalk_val · 800 steps. Live: 360M · step 500 before LLM unfreeze · n=64 · zero labels, zero text input.</text>
+          </svg>
+          <span class="svg-caption">Chart 1 · Percentile bars with native hover tooltips. Sync chance is 50%, within-clip tick R@1 chance is 5%.</span>
+        </div>
+
+        <!-- Chart 2: PPL -->
+        <div class="svg-wrap chart-panel" id="chartPPL">
+          <svg viewBox="0 0 1120 380" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Bar chart of full, blind and deaf perplexity for 3060 v15-fixed and live 360M v15 step 500. 3060: Full 12.386, Blind 13.070, Deaf 13.354. Live: Full 11.743, Blind 13.295, Deaf 12.595. Text-only 107.657 is off chart.">
+            <title>v15 PPL breakdown: Full vs Blind vs Deaf</title>
+            <text x="60" y="26" class="d-chart-title">RealTalk held-out PPL — lower is better</text>
+            <rect x="610" y="15" width="12" height="12" rx="3" class="d-bar-primary"/>
+            <text x="628" y="25" class="d-sub">Full (V+A+T)</text>
+            <rect x="735" y="15" width="12" height="12" rx="3" class="d-bar-secondary"/>
+            <text x="753" y="25" class="d-sub">Blind (A+T)</text>
+            <rect x="850" y="15" width="12" height="12" rx="3" class="d-bar-accent"/>
+            <text x="868" y="25" class="d-sub">Deaf (V+T)</text>
+
+            <!-- y 300 = 0, 60 = 15 -->
+            <line x1="70" y1="300" x2="1090" y2="300" class="d-axis"/>
+            <line x1="70" y1="252" x2="1090" y2="252" class="d-grid"/>
+            <line x1="70" y1="204" x2="1090" y2="204" class="d-grid"/>
+            <line x1="70" y1="156" x2="1090" y2="156" class="d-grid"/>
+            <line x1="70" y1="108" x2="1090" y2="108" class="d-grid"/>
+            <line x1="70" y1="60" x2="1090" y2="60" class="d-grid"/>
+            <text x="62" y="303" text-anchor="end" class="d-tick">0</text>
+            <text x="62" y="255" text-anchor="end" class="d-tick">3</text>
+            <text x="62" y="207" text-anchor="end" class="d-tick">6</text>
+            <text x="62" y="159" text-anchor="end" class="d-tick">9</text>
+            <text x="62" y="111" text-anchor="end" class="d-tick">12</text>
+            <text x="62" y="63" text-anchor="end" class="d-tick">15</text>
+
+            <!-- Group 1 3060 center 320: bars x=197,285,373 width 70 -->
+            <rect x="197" y="101.8" width="70" height="198.2" rx="4" class="d-bar-primary"><title>3060 v15-fixed Full PPL: 12.386</title></rect>
+            <rect x="285" y="90.9" width="70" height="209.1" rx="4" class="d-bar-secondary"><title>3060 v15-fixed Blind PPL: 13.070</title></rect>
+            <rect x="373" y="86.3" width="70" height="213.7" rx="4" class="d-bar-accent"><title>3060 v15-fixed Deaf PPL: 13.354</title></rect>
+            <text x="232" y="94" text-anchor="middle" class="d-value">12.386</text>
+            <text x="320" y="83" text-anchor="middle" class="d-value">13.070</text>
+            <text x="408" y="78" text-anchor="middle" class="d-value">13.354</text>
+            <text x="320" y="325" text-anchor="middle" class="d-sub">3060 v15-fixed (135M · 96 clips)</text>
+            <text x="320" y="342" text-anchor="middle" class="d-tick">Full beats Blind by −0.684</text>
+
+            <!-- Group 2 Live center 800: bars x=677,765,853 -->
+            <rect x="677" y="112.1" width="70" height="187.9" rx="4" class="d-bar-primary"><title>Live 360M v15 step 500 Full PPL: 11.743</title></rect>
+            <rect x="765" y="87.3" width="70" height="212.7" rx="4" class="d-bar-secondary"><title>Live 360M v15 step 500 Blind PPL: 13.295</title></rect>
+            <rect x="853" y="98.5" width="70" height="201.5" rx="4" class="d-bar-accent"><title>Live 360M v15 step 500 Deaf PPL: 12.595</title></rect>
+            <text x="712" y="104" text-anchor="middle" class="d-value">11.743</text>
+            <text x="800" y="80" text-anchor="middle" class="d-value">13.295</text>
+            <text x="888" y="91" text-anchor="middle" class="d-value">12.595</text>
+            <text x="800" y="325" text-anchor="middle" class="d-sub">Live v15 360M · step 500 (n=64 · frozen LLM)</text>
+            <text x="800" y="342" text-anchor="middle" class="d-tick">Full beats Blind by −1.552 · Deaf by −0.852</text>
+
+            <rect x="947" y="54" width="150" height="58" rx="8" class="d-box-warning"/>
+            <text x="1022" y="74" text-anchor="middle" class="d-title-sm">Text-only PPL</text>
+            <text x="1022" y="93" text-anchor="middle" class="d-value" style="fill:var(--warning)">107.657</text>
+            <text x="1022" y="106" text-anchor="middle" class="d-tick">off-chart (live step 500)</text>
+
+            <text x="60" y="364" class="d-note">Note: v15 PPL is measured on held-out RealTalk val under zero-leakage protocols; live step 500 uses n=64 clips before backbone unfreeze. Text-only PPL 107.657 is clipped.</text>
+          </svg>
+          <span class="svg-caption">Chart 2 · Lower PPL is better. Full already beats both single-modality views at step 500.</span>
+        </div>
+
+        <!-- Chart 3: probes -->
+        <div class="svg-wrap chart-panel" id="chartProbe">
+          <svg viewBox="0 0 1120 402" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Bar chart of ESD unseen-speaker AUD and IEMOCAP LOSO AUD probe accuracy across v13, v14, v14 SFT and v14.5. ESD: 60.0, 75.38, 75.62, 73.87. IEMOCAP: 54.57, 63.43, 64.29, 66.57.">
+            <title>ESD and IEMOCAP audio probes across checkpoints</title>
+            <text x="60" y="26" class="d-chart-title">Audio probes — ESD &amp; IEMOCAP AUD</text>
+            <rect x="430" y="15" width="12" height="12" rx="3" class="d-bar-muted"/>
+            <text x="448" y="25" class="d-sub">v13</text>
+            <rect x="510" y="15" width="12" height="12" rx="3" class="d-bar-secondary"/>
+            <text x="528" y="25" class="d-sub">v14</text>
+            <rect x="590" y="15" width="12" height="12" rx="3" class="d-bar-accent"/>
+            <text x="608" y="25" class="d-sub">v14 SFT</text>
+            <rect x="685" y="15" width="12" height="12" rx="3" class="d-bar-primary"/>
+            <text x="703" y="25" class="d-sub">v14.5</text>
+
+            <!-- y axis 50..80 mapped y=330..70 -->
+            <line x1="70" y1="330" x2="1090" y2="330" class="d-axis"/>
+            <line x1="70" y1="286.7" x2="1090" y2="286.7" class="d-grid"/>
+            <line x1="70" y1="243.3" x2="1090" y2="243.3" class="d-grid"/>
+            <line x1="70" y1="200" x2="1090" y2="200" class="d-grid"/>
+            <line x1="70" y1="156.7" x2="1090" y2="156.7" class="d-grid"/>
+            <line x1="70" y1="113.3" x2="1090" y2="113.3" class="d-grid"/>
+            <line x1="70" y1="70" x2="1090" y2="70" class="d-grid"/>
+            <text x="62" y="333" text-anchor="end" class="d-tick">50</text>
+            <text x="62" y="290" text-anchor="end" class="d-tick">55</text>
+            <text x="62" y="246" text-anchor="end" class="d-tick">60</text>
+            <text x="62" y="203" text-anchor="end" class="d-tick">65</text>
+            <text x="62" y="160" text-anchor="end" class="d-tick">70</text>
+            <text x="62" y="116" text-anchor="end" class="d-tick">75</text>
+            <text x="62" y="73" text-anchor="end" class="d-tick">80</text>
+
+            <!-- ESD group center 320: x 207,267,327,387 w46 -->
+            <rect x="207" y="236.7" width="46" height="93.3" rx="4" class="d-bar-muted"><title>v13 ESD AUD: 60.00%</title></rect>
+            <rect x="267" y="108.5" width="46" height="221.5" rx="4" class="d-bar-secondary"><title>v14 ESD AUD: 75.38%</title></rect>
+            <rect x="327" y="106.5" width="46" height="223.5" rx="4" class="d-bar-accent"><title>v14 SFT ESD AUD: 75.62%</title></rect>
+            <rect x="387" y="120.8" width="46" height="209.2" rx="4" class="d-bar-primary"><title>v14.5 ESD AUD: 73.87%</title></rect>
+            <text x="230" y="229" text-anchor="middle" class="d-value">60.0</text>
+            <text x="290" y="101" text-anchor="middle" class="d-value">75.38</text>
+            <text x="350" y="99" text-anchor="middle" class="d-value">75.62</text>
+            <text x="410" y="113" text-anchor="middle" class="d-value">73.87</text>
+            <text x="320" y="356" text-anchor="middle" class="d-sub">ESD unseen-speaker AUD</text>
+            <text x="320" y="372" text-anchor="middle" class="d-tick">raw WavLM-L12 reference = 68.50%</text>
+
+            <!-- IEMOCAP group center 820: x 707,767,827,887 -->
+            <rect x="707" y="281.9" width="46" height="48.1" rx="4" class="d-bar-muted"><title>v13 IEMOCAP AUD: 54.57%</title></rect>
+            <rect x="767" y="208.1" width="46" height="121.9" rx="4" class="d-bar-secondary"><title>v14 IEMOCAP AUD: 63.43%</title></rect>
+            <rect x="827" y="200.9" width="46" height="129.1" rx="4" class="d-bar-accent"><title>v14 SFT IEMOCAP AUD: 64.29%</title></rect>
+            <rect x="887" y="181.9" width="46" height="148.1" rx="4" class="d-bar-primary"><title>v14.5 IEMOCAP AUD: 66.57%</title></rect>
+            <text x="730" y="274" text-anchor="middle" class="d-value">54.57</text>
+            <text x="790" y="200" text-anchor="middle" class="d-value">63.43</text>
+            <text x="850" y="193" text-anchor="middle" class="d-value">64.29</text>
+            <text x="910" y="174" text-anchor="middle" class="d-value">66.57</text>
+            <text x="820" y="356" text-anchor="middle" class="d-sub">IEMOCAP LOSO AUD</text>
+            <text x="820" y="372" text-anchor="middle" class="d-tick">speaker-disjoint · n=700</text>
+
+            <text x="60" y="394" class="d-note">ESD unseen-speaker n=800; IEMOCAP LOSO n=700. Audio probe accuracy is diagnostic; the four ablation rules still decide multimodal necessity.</text>
+          </svg>
+          <span class="svg-caption">Chart 3 · 13-layer WavLM lifts ESD AUD from 60.0% → ~75%; IEMOCAP keeps climbing to 66.57% with v14.5.</span>
+        </div>
+
+        <!-- Chart 4: MUStARD -->
+        <div class="svg-wrap chart-panel" id="chartMustard">
+          <svg viewBox="0 0 1120 370" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Bar chart of MUStARD accuracy Full vs Blind across v13, v14, v14 SFT and v14.5. v13 Full 67.38, Blind 66.22; v14 Full 64.31, Blind 65.82; v14 SFT Full 64.10, Blind 67.02; v14.5 Full 66.82, Blind 69.82.">
+            <title>MUStARD Full vs Blind — Parallel Islands exposed</title>
+            <text x="60" y="26" class="d-chart-title">MUStARD sarcasm — Full (A+V) vs Blind (audio-only)</text>
+            <rect x="760" y="15" width="12" height="12" rx="3" class="d-bar-primary"/>
+            <text x="778" y="25" class="d-sub">Full (A+V)</text>
+            <rect x="880" y="15" width="12" height="12" rx="3" class="d-bar-danger"/>
+            <text x="898" y="25" class="d-sub">Blind (audio-only)</text>
+
+            <!-- y 300 = 58, 70 = 58+12 -> height 230 for 14 range -->
+            <line x1="70" y1="300" x2="1090" y2="300" class="d-axis"/>
+            <line x1="70" y1="250.7" x2="1090" y2="250.7" class="d-grid"/>
+            <line x1="70" y1="201.4" x2="1090" y2="201.4" class="d-grid"/>
+            <line x1="70" y1="152.1" x2="1090" y2="152.1" class="d-grid"/>
+            <line x1="70" y1="102.9" x2="1090" y2="102.9" class="d-grid"/>
+            <line x1="70" y1="70" x2="1090" y2="70" class="d-grid"/>
+            <text x="62" y="303" text-anchor="end" class="d-tick">58</text>
+            <text x="62" y="254" text-anchor="end" class="d-tick">61</text>
+            <text x="62" y="205" text-anchor="end" class="d-tick">64</text>
+            <text x="62" y="156" text-anchor="end" class="d-tick">67</text>
+            <text x="62" y="107" text-anchor="end" class="d-tick">70</text>
+            <text x="62" y="74" text-anchor="end" class="d-tick">72</text>
+
+            <!-- Group v13 center 180: Full x112, Blind x184 -->
+            <rect x="112" y="145.9" width="64" height="154.1" rx="4" class="d-bar-primary"><title>v13 Full: 67.38%</title></rect>
+            <rect x="184" y="165.0" width="64" height="135.0" rx="4" class="d-bar-danger"><title>v13 Blind: 66.22%</title></rect>
+            <text x="144" y="138" text-anchor="middle" class="d-value">67.38</text>
+            <text x="216" y="158" text-anchor="middle" class="d-value">66.22</text>
+            <text x="180" y="322" text-anchor="middle" class="d-sub">v13</text>
+            <text x="180" y="338" text-anchor="middle" class="d-tick">Full &gt; Blind ✓</text>
+
+            <!-- Group v14 center 430 -->
+            <rect x="362" y="196.4" width="64" height="103.6" rx="4" class="d-bar-primary"><title>v14 Full: 64.31%</title></rect>
+            <rect x="434" y="171.6" width="64" height="128.4" rx="4" class="d-bar-danger"><title>v14 Blind: 65.82%</title></rect>
+            <text x="394" y="189" text-anchor="middle" class="d-value">64.31</text>
+            <text x="466" y="164" text-anchor="middle" class="d-value">65.82</text>
+            <text x="430" y="322" text-anchor="middle" class="d-sub">v14</text>
+            <text x="430" y="338" text-anchor="middle" class="d-tick" style="fill:var(--destructive)">Blind wins ✕</text>
+
+            <!-- Group v14 SFT center 680 -->
+            <rect x="612" y="199.8" width="64" height="100.2" rx="4" class="d-bar-primary"><title>v14 SFT Full: 64.10%</title></rect>
+            <rect x="684" y="151.8" width="64" height="148.2" rx="4" class="d-bar-danger"><title>v14 SFT Blind: 67.02%</title></rect>
+            <text x="644" y="193" text-anchor="middle" class="d-value">64.10</text>
+            <text x="716" y="144" text-anchor="middle" class="d-value">67.02</text>
+            <text x="680" y="322" text-anchor="middle" class="d-sub">v14 Stage-1.5 SFT</text>
+            <text x="680" y="338" text-anchor="middle" class="d-tick" style="fill:var(--destructive)">Blind wins ✕</text>
+
+            <!-- Group v14.5 center 930 -->
+            <rect x="862" y="155.1" width="64" height="144.9" rx="4" class="d-bar-primary"><title>v14.5 Full: 66.82%</title></rect>
+            <rect x="934" y="105.8" width="64" height="194.2" rx="4" class="d-bar-danger"><title>v14.5 Blind: 69.82%</title></rect>
+            <text x="894" y="148" text-anchor="middle" class="d-value">66.82</text>
+            <text x="966" y="98" text-anchor="middle" class="d-value">69.82</text>
+            <text x="930" y="322" text-anchor="middle" class="d-sub">v14.5</text>
+            <text x="930" y="338" text-anchor="middle" class="d-tick" style="fill:var(--destructive)">Blind wins ✕</text>
+
+            <text x="60" y="360" class="d-note">MUStARD n=690, 5-fold grouped. Majority “no” baseline is 63.83%. Primary metric shown; speaker-disjoint shows the same pattern.</text>
+          </svg>
+          <span class="svg-caption">Chart 4 · The Parallel Islands disease in one picture: once v14 adds 13L WavLM, audio-only beats Full until a binding objective is added.</span>
+        </div>
+
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Metric</th>
+                <th>v13 Base Clean Delta<br>360M · L12 · 5k</th>
+                <th>v14 Base ML13 WDS<br>360M · 13L · 5k</th>
+                <th>v14 Stage-1.5 SFT<br>360M · 3k</th>
+                <th>v14.5 AV-nec + KV16<br>360M · 3k</th>
+                <th>3060 v15-fixed<br>135M · 800 st</th>
+                <th>Live v15 360M step 500<br>frozen LLM · n=64</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><strong>Key recipe</strong></td>
+                <td>L12 WavLM · InfoNCE 0 · PairSwap 0 · decoupled norm</td>
+                <td>13L SALMONN-2 MLF · all-13 delta+recon+skip · live WDS</td>
+                <td>Live WDS SFT · OmniVideo + MELD + SSB + text</td>
+                <td>35% AV necessity · midskip@16 · K/V LoRA 16</td>
+                <td>13L · masked state · tick InfoNCE · decoupled head · centered A→V</td>
+                <td>Same v15 recipe at 360M on 4× RTX 3090</td>
+              </tr>
+              <tr>
+                <td><strong>Full / Blind / Deaf PPL</strong></td>
+                <td class="num">5.348 / 5.997 / 9.872</td>
+                <td class="num">4.146 / 4.286 / 9.515</td>
+                <td class="num">2.899* (SFT mix)</td>
+                <td class="num">4.684* (SFT mix)</td>
+                <td class="num">12.386 / 13.070 / 13.354</td>
+                <td class="num"><strong>11.743 / 13.295 / 12.595</strong></td>
+              </tr>
+              <tr>
+                <td><strong>Text-only PPL</strong></td>
+                <td class="num">11.281</td>
+                <td class="num">369.025†</td>
+                <td class="num">—</td>
+                <td class="num">—</td>
+                <td class="num">—</td>
+                <td class="num">107.657</td>
+              </tr>
+              <tr>
+                <td><strong>IEMOCAP LOSO BOT / AUD</strong></td>
+                <td class="num">49.57 / 54.57</td>
+                <td class="num">55.00 / 63.43</td>
+                <td class="num">56.14 / 64.29</td>
+                <td class="num"><strong>59.00 / 66.57</strong></td>
+                <td class="num">—</td>
+                <td class="num">—</td>
+              </tr>
+              <tr>
+                <td><strong>ESD unseen BOT / AUD</strong></td>
+                <td class="num">52.25 / 60.00</td>
+                <td class="num">57.38 / 75.38</td>
+                <td class="num"><strong>58.88 / 75.62</strong></td>
+                <td class="num">59.75 / 73.87</td>
+                <td class="num">—</td>
+                <td class="num">—</td>
+              </tr>
+              <tr>
+                <td><strong>MUStARD Full / Blind / Deaf</strong></td>
+                <td class="num">67.38 / 66.22 / 64.21</td>
+                <td class="num">64.31 / 65.82 / 59.92</td>
+                <td class="num">64.10 / 67.02 / 57.72</td>
+                <td class="num">66.82 / 69.82 / 59.36</td>
+                <td class="num">—</td>
+                <td class="num">—</td>
+              </tr>
+              <tr>
+                <td><strong>MUStARD speaker-disjoint Full / Blind</strong></td>
+                <td class="num">67.05 / 64.85</td>
+                <td class="num">66.73 / 68.10</td>
+                <td class="num">—</td>
+                <td class="num">66.53 / 67.59</td>
+                <td class="num">—</td>
+                <td class="num">—</td>
+              </tr>
+              <tr>
+                <td><strong>StressTest Full F1 / Deaf / pair</strong></td>
+                <td class="num">19.42 / 20.25 / 0.99</td>
+                <td class="num"><strong>21.07</strong> / 20.66 / 0.00</td>
+                <td class="num">14.88 / 17.36 / 0.00</td>
+                <td class="num">16.94 / 18.60 / 0.00</td>
+                <td class="num">—</td>
+                <td class="num">—</td>
+              </tr>
+              <tr>
+                <td><strong>StressPresso Full F1 / Deaf</strong></td>
+                <td class="num">14.08 / 14.56</td>
+                <td class="num">13.11 / 12.62</td>
+                <td class="num"><strong>17.48 / 15.05</strong></td>
+                <td class="num">13.59 / 15.05</td>
+                <td class="num">—</td>
+                <td class="num">—</td>
+              </tr>
+              <tr>
+                <td><strong>Daily-Omni Full / Blind / Text / Swapped</strong></td>
+                <td class="num">28.0 / 27.5 / 29.5 / 28.5</td>
+                <td class="num">31.5 / 31.0 / 27.5 / 31.0</td>
+                <td class="num">30.5 / 32.5 / 33.0 / 37.0</td>
+                <td class="num">32.5 / 32.0 / 32.0 / 34.5</td>
+                <td class="num">—</td>
+                <td class="num">—</td>
+              </tr>
+              <tr>
+                <td><strong>AV-necessity Full / Blind / av_match</strong></td>
+                <td class="num">—</td>
+                <td class="num">50.00 / 50.00 / 50.00</td>
+                <td class="num">—</td>
+                <td class="num"><strong>72.66 / 70.31 / 54.17</strong></td>
+                <td class="num">—</td>
+                <td class="num">—</td>
+              </tr>
+              <tr>
+                <td><strong>Zero-shot V→A sync / swap AUROC / tick R@1</strong></td>
+                <td class="num">—</td>
+                <td class="num">—</td>
+                <td class="num">—</td>
+                <td class="num">—</td>
+                <td class="num">62.5 / 64.9 / 14.95</td>
+                <td class="num"><strong>73.44 / 72.12 / 14.69</strong></td>
+              </tr>
+              <tr>
+                <td><strong>Zero-shot A→V sync / tick R@1</strong></td>
+                <td class="num">—</td>
+                <td class="num">—</td>
+                <td class="num">—</td>
+                <td class="num">—</td>
+                <td class="num">78.1 / 7.40</td>
+                <td class="num"><strong>85.94 / 8.75</strong></td>
+              </tr>
+              <tr>
+                <td><strong>Full a_recon</strong></td>
+                <td class="num">—</td>
+                <td class="num">0.1095</td>
+                <td class="num">—</td>
+                <td class="num">—</td>
+                <td class="num">0.660</td>
+                <td class="num"><strong>0.5193</strong></td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+        <p class="table-note">* Stage-1.5 SFT val PPL is measured on the meld + smol_smoltalk mix, not comparable to RealTalk pretrain VAL. † v14 Text-only PPL 369.025 was a VAL Text-only anomaly / dataset-mix bug flagged during training and later fixed; kept visible for honesty. § ESD/IEMOCAP are diagnostic probes; multimodal claims require the four ablations. Live v15 step 500 is before LLM unfreeze and uses n=64 cross-modal val clips.</p>
+      </div>
+    </section>
+
+    <!-- ================= SLIDE 9 ================= -->
+    <section class="slide" id="s9" data-title="09 · Zero-Text-Cheat Eval">
+      <div class="slide-inner">
+        <span class="slide-kicker">Evaluation Spine · non-negotiable</span>
+        <h2 class="slide-title">The zero-text-cheat evaluation spine</h2>
+        <p class="slide-lede">Four native benchmarks, four ironclad ablation rules, and zero tolerance for shortcuts. If the model can answer from the words alone, the result does not count.</p>
+
+        <div class="svg-wrap">
+          <svg viewBox="0 0 1160 580" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Zero-text-cheat evaluation spine: four benchmarks feed a leakage firewall, then an ablation harness with Full, Blind, Deaf, Text-Only, Pair-Swapped and Time-Shifted conditions, then four ironclad pass rules and four killed red herrings.">
+            <defs>
+              <marker id="evalArrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+                <path d="M0,0 L10,5 L0,10 z" fill="var(--muted-foreground)"/>
+              </marker>
+            </defs>
+
+            <!-- top benchmark boxes -->
+            <rect x="20" y="24" width="262" height="104" rx="10" class="d-box"/>
+            <text x="34" y="46" class="d-label" style="fill:var(--primary)">01 · Stress timing</text>
+            <text x="34" y="65" class="d-title-sm">StressTest 218 + StressPresso 202</text>
+            <text x="34" y="83" class="d-sub">Free-form greedy SSD · OVERLAP=0</text>
+            <text x="34" y="98" class="d-sub">Frontier: Gemini 48.5/40.7 · GPT-4o 56.6/54.5</text>
+            <text x="34" y="114" class="d-sub" style="fill:var(--destructive)">Deaf = 0% minimal pairs · both-right 0.0%</text>
+
+            <rect x="302" y="24" width="262" height="104" rx="10" class="d-box"/>
+            <text x="316" y="46" class="d-label" style="fill:var(--primary)">02 · Sarcasm conflict</text>
+            <text x="316" y="65" class="d-title-sm">MUStARD · n=690</text>
+            <text x="316" y="83" class="d-sub">Face + Voice + Text contradiction</text>
+            <text x="316" y="98" class="d-sub">speaker-disjoint / show-disjoint 5-fold</text>
+            <text x="316" y="114" class="d-sub">majority “no” baseline = 63.83%</text>
+
+            <rect x="584" y="24" width="262" height="104" rx="10" class="d-box"/>
+            <text x="598" y="46" class="d-label" style="fill:var(--primary)">03 · Native social signals</text>
+            <text x="598" y="65" class="d-title-sm">Zero-Transcript SSB · 6.14 GB</text>
+            <text x="598" y="83" class="d-sub">7,801 video / 7,298 audio clips</text>
+            <text x="598" y="98" class="d-sub">channel-disjoint expert val 614 / 632</text>
+            <text x="598" y="114" class="d-sub">Macro-F1 · Micro-F1 · engagement · empty acc</text>
+
+            <rect x="866" y="24" width="262" height="104" rx="10" class="d-box"/>
+            <text x="880" y="46" class="d-label" style="fill:var(--primary)">04 · Held-out probes &amp; MCQ</text>
+            <text x="880" y="65" class="d-title-sm">RealTalk 96 · IEMOCAP 700 · ESD 800</text>
+            <text x="880" y="83" class="d-sub">Daily-Omni 200 · 4 cyclic permutations</text>
+            <text x="880" y="98" class="d-sub">length-normalized option log-probs</text>
+            <text x="880" y="114" class="d-sub">Full / Blind / Deaf / Text / Swapped / Shifted</text>
+
+            <!-- arrows to firewall -->
+            <path d="M151,128 L151,158" class="d-edge" marker-end="url(#evalArrow)"/>
+            <path d="M433,128 L433,158" class="d-edge" marker-end="url(#evalArrow)"/>
+            <path d="M715,128 L715,158" class="d-edge" marker-end="url(#evalArrow)"/>
+            <path d="M997,128 L997,158" class="d-edge" marker-end="url(#evalArrow)"/>
+
+            <!-- firewall -->
+            <rect x="20" y="160" width="1108" height="64" rx="10" class="d-box-primary"/>
+            <text x="36" y="183" class="d-title-sm" style="fill:var(--primary)">LEAKAGE FIREWALL · loader allowlist only: clip_id, channel_id, label_source, signals, engagement_status, video/audio</text>
+            <text x="36" y="202" class="d-sub">Drop transcript, titles, channel metadata, URLs · speaker/channel-disjoint splits · raw embedded media only · assertions reject every forbidden field.</text>
+            <path d="M580,224 L580,248" class="d-edge" marker-end="url(#evalArrow)"/>
+
+            <!-- ablation harness -->
+            <rect x="20" y="250" width="1108" height="78" rx="10" class="d-box"/>
+            <text x="36" y="273" class="d-title-sm">ABLATION HARNESS — calibrated option log-probabilities + clean contiguous text</text>
+            <text x="36" y="293" class="d-sub">Full (V+A+T) · Blind (A+T) · Deaf (V+T) · Text-Only (T) · Pair-Swapped (wrong-clip audio) · Time-Shifted (±2.5 s)</text>
+            <text x="36" y="311" class="d-sub">Frozen-feature linear probes are reported as diagnostic reference only — never as the sole evidence.</text>
+            <path d="M580,328 L580,348" class="d-edge" marker-end="url(#evalArrow)"/>
+
+            <!-- gates -->
+            <rect x="20" y="350" width="540" height="158" rx="10" class="d-box-success"/>
+            <text x="36" y="376" class="d-title-sm" style="fill:var(--success)">IRONCLAD PASS GATE</text>
+            <text x="36" y="400" class="d-sub" style="fill:var(--foreground)">✓ Full &gt; Blind  — vision must help</text>
+            <text x="36" y="422" class="d-sub" style="fill:var(--foreground)">✓ Full &gt; Deaf  — audio must help</text>
+            <text x="36" y="444" class="d-sub" style="fill:var(--foreground)">✓ Full &gt; Text-Only  — senses must beat words</text>
+            <text x="36" y="466" class="d-sub" style="fill:var(--foreground)">✓ Full &gt; Pair-Swapped  — must bind the RIGHT audio</text>
+            <text x="36" y="488" class="d-sub">Also require Full &gt; Time-Shifted and report calibrated margins.</text>
+
+            <rect x="580" y="350" width="548" height="158" rx="10" class="d-box-danger"/>
+            <text x="596" y="376" class="d-title-sm" style="fill:var(--destructive)">RED HERRINGS WE KILLED</text>
+            <text x="596" y="400" class="d-sub" style="fill:var(--foreground)">✕ Circular torch.roll → Blind 90.6% “sync” shortcut</text>
+            <text x="596" y="422" class="d-sub" style="fill:var(--foreground)">✕ Raw SSB transcript TF-IDF → audio 54.6 micro / 41.7 macro F1</text>
+            <text x="596" y="444" class="d-sub" style="fill:var(--foreground)">✕ Post-L31 skip → answer tokens never attended to skip wire</text>
+            <text x="596" y="466" class="d-sub" style="fill:var(--foreground)">✕ Dummy [M_V]/[M_A] in Q&amp;A text → text-only leak 26.9–29.4%</text>
+            <text x="596" y="488" class="d-sub">Clean contiguous text pins text-only near chance (~20%).</text>
+
+            <text x="20" y="544" class="d-note">Only the four ironclad rules count as evidence. Zero-leakage splits and raw-media-only inputs are mandatory on every benchmark.</text>
+          </svg>
+          <span class="svg-caption">Figure 3 · The evaluation spine. Every benchmark passes through the same firewall and the same ablation rules.</span>
+        </div>
+
+        <div class="grid-2">
+          <div class="card">
+            <h3>Why this is hard for a 360M model</h3>
+            <p>Probe accuracy can look healthy while native MCQ sits near chance. A frozen linear probe reads information out of hidden states; it does not prove the model will <em>use</em> that information to answer. That gap is why every claim must also pass <span class="mono">lm_head</span> scoring and the four ablations.</p>
+          </div>
+          <div class="card">
+            <h3>Calibrated scoring, not raw generation</h3>
+            <p>At 360M, strict A/B/C/D generation flatlines near 25%. We score length-normalized conditional option log-probabilities across cyclic permutations, report margins, and compare against PMI-calibrated baselines. Greedy free-form SSD stays for StressTest / StressPresso because timing errors matter there.</p>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ================= SLIDE 10 ================= -->
+    <section class="slide" id="s10" data-title="10 · Decision Tree &amp; Next Moves">
+      <div class="slide-inner">
+        <span class="slide-kicker">Roadmap · milestone gates only</span>
+        <h2 class="slide-title">What happens after Mimir v15 step 5,000</h2>
+        <p class="slide-lede">No time estimates — only decision gates. Do not scale or publish until a gate passes all four ablations.</p>
+
+        <div class="svg-wrap">
+          <svg viewBox="0 0 1160 700" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Decision tree after Mimir v15 step 5,000: gate 1 checks Full beats Blind and Pair-Swapped; if no, diagnose readout and binding. Gate 2 checks both vision and audio necessary across all ablations; if no, run Stage-2 zero-text-cheat SFT. Gate 3 checks minimal-pair both-right above zero; if no, crack prosody timing. If all pass, freeze the recipe, scale data and steps, and publish.">
+            <defs>
+              <marker id="decArrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+                <path d="M0,0 L10,5 L0,10 z" fill="var(--muted-foreground)"/>
+              </marker>
+              <marker id="decArrowD" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+                <path d="M0,0 L10,5 L0,10 z" fill="var(--destructive)"/>
+              </marker>
+              <marker id="decArrowS" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+                <path d="M0,0 L10,5 L0,10 z" fill="var(--success)"/>
+              </marker>
+            </defs>
+
+            <!-- Root -->
+            <rect x="350" y="16" width="460" height="52" rx="26" class="d-box-primary"/>
+            <text x="580" y="38" text-anchor="middle" class="d-title-sm" style="fill:var(--primary)">Mimir v15 step 5,000 completes</text>
+            <text x="580" y="54" text-anchor="middle" class="d-sub">LLM unfrozen from step 500 · zero-text-cheat eval suite runs</text>
+            <path d="M580,68 L580,92" class="d-edge" marker-end="url(#decArrow)"/>
+
+            <!-- Gate 1 -->
+            <rect x="310" y="94" width="540" height="88" rx="12" class="d-box"/>
+            <text x="580" y="120" text-anchor="middle" class="d-title-sm">G1 · Does Full beat Blind and Pair-Swapped?</text>
+            <text x="580" y="140" text-anchor="middle" class="d-sub">On MUStARD · Daily-Omni · zero-transcript SSB</text>
+            <text x="580" y="158" text-anchor="middle" class="d-sub">with calibrated log-probs and clean contiguous text?</text>
+            <path d="M310,138 L270,138" class="d-edge-danger" marker-end="url(#decArrowD)"/>
+            <text x="285" y="130" class="d-arrow-label" style="fill:var(--destructive)">NO</text>
+            <rect x="20" y="100" width="250" height="152" rx="10" class="d-box-danger"/>
+            <text x="34" y="124" class="d-title-sm" style="fill:var(--destructive)">Diagnose readout &amp; binding</text>
+            <text x="34" y="145" class="d-sub">Run lm_head readout litmus</text>
+            <text x="34" y="161" class="d-sub">Inspect V→A_t / A→V_t tick R@1</text>
+            <text x="34" y="177" class="d-sub">Check tick InfoNCE &amp; data mix</text>
+            <text x="34" y="197" class="d-sub">Fix objective before scaling.</text>
+            <text x="34" y="219" class="d-sub">Re-run G1 on same checkpoint.</text>
+            <text x="34" y="241" class="d-sub">Log every change in W&amp;B.</text>
+
+            <path d="M580,182 L580,224" class="d-edge-success" marker-end="url(#decArrowS)"/>
+            <text x="592" y="207" class="d-arrow-label" style="fill:var(--success)">YES</text>
+
+            <!-- Gate 2 -->
+            <rect x="310" y="226" width="540" height="88" rx="12" class="d-box"/>
+            <text x="580" y="252" text-anchor="middle" class="d-title-sm">G2 · Are both Vision and Audio necessary?</text>
+            <text x="580" y="272" text-anchor="middle" class="d-sub">Full &gt; Blind · Full &gt; Deaf · Full &gt; Text-Only</text>
+            <text x="580" y="290" text-anchor="middle" class="d-sub">Full &gt; Pair-Swapped on RealTalk held-out + SSB</text>
+            <path d="M850,270 L880,270" class="d-edge-danger" marker-end="url(#decArrowD)"/>
+            <text x="858" y="262" class="d-arrow-label" style="fill:var(--destructive)">NO</text>
+            <rect x="880" y="226" width="260" height="152" rx="10" class="d-box-danger"/>
+            <text x="894" y="250" class="d-title-sm" style="fill:var(--destructive)">Stage-2 Zero-Text-Cheat SFT</text>
+            <text x="894" y="271" class="d-sub">On fused v15 checkpoint:</text>
+            <text x="894" y="287" class="d-sub">clean non-circular crop-offset</text>
+            <text x="894" y="303" class="d-sub">av_sync + av_match + SSB train</text>
+            <text x="894" y="319" class="d-sub">+ MELD + Expresso.</text>
+            <text x="894" y="341" class="d-sub">Re-run G2 after SFT.</text>
+            <text x="894" y="361" class="d-sub">No transcript ever enters model.</text>
+
+            <path d="M580,314 L580,356" class="d-edge-success" marker-end="url(#decArrowS)"/>
+            <text x="592" y="339" class="d-arrow-label" style="fill:var(--success)">YES</text>
+
+            <!-- Gate 3 -->
+            <rect x="310" y="358" width="540" height="88" rx="12" class="d-box"/>
+            <text x="580" y="384" text-anchor="middle" class="d-title-sm">G3 · Minimal-pair both-right &gt; 0?</text>
+            <text x="580" y="404" text-anchor="middle" class="d-sub">StressTest 218 · StressPresso 202</text>
+            <text x="580" y="422" text-anchor="middle" class="d-sub">Full vs Deaf on vocal-stress minimal pairs</text>
+            <path d="M310,402 L270,402" class="d-edge-danger" marker-end="url(#decArrowD)"/>
+            <text x="285" y="394" class="d-arrow-label" style="fill:var(--destructive)">NO</text>
+            <rect x="20" y="358" width="250" height="170" rx="10" class="d-box-warning"/>
+            <text x="34" y="382" class="d-title-sm" style="fill:var(--warning)">Crack prosody minimal pairs</text>
+            <text x="34" y="403" class="d-sub">Temporal vocal-stress timing</text>
+            <text x="34" y="419" class="d-sub">Stage-2 SFT + prosody-preserving sweep</text>
+            <text x="34" y="435" class="d-sub">Check midskip@16 and audio token rate</text>
+            <text x="34" y="451" class="d-sub">Compare Full vs Deaf on minimal pairs</text>
+            <text x="34" y="471" class="d-sub">Do not tune to transcript cues.</text>
+            <text x="34" y="493" class="d-sub">Re-run G3.</text>
+
+            <path d="M580,446 L580,490" class="d-edge-success" marker-end="url(#decArrowS)"/>
+            <text x="592" y="471" class="d-arrow-label" style="fill:var(--success)">YES</text>
+
+            <!-- PASS -->
+            <rect x="310" y="492" width="540" height="120" rx="12" class="d-box-success"/>
+            <text x="580" y="520" text-anchor="middle" class="d-title-sm" style="fill:var(--success)">PASS → Freeze recipe, scale &amp; publish</text>
+            <text x="580" y="542" text-anchor="middle" class="d-sub">Scale data/steps: DragAV-500K · MMH · LongVALE / EPIC-Kitchens</text>
+            <text x="580" y="560" text-anchor="middle" class="d-sub">Publish checkpoint, WDS manifest, eval JSONs, and exact reproduction commands</text>
+            <text x="580" y="578" text-anchor="middle" class="d-sub">Keep the four ironclad ablations on every future run</text>
+            <text x="580" y="598" text-anchor="middle" class="d-sub">Zero CLIP / SigLIP / Whisper · mandatory W&amp;B · never --compile</text>
+
+            <text x="20" y="656" class="d-note">Milestone gates only — no time estimates. If any gate fails, fix the objective/data and re-run that gate; never skip to scaling.</text>
+            <text x="20" y="676" class="d-note">All four ablations are required at every gate: Full &gt; Blind, Full &gt; Deaf, Full &gt; Text-Only, Full &gt; Pair-Swapped.</text>
+          </svg>
+          <span class="svg-caption">Figure 4 · Decision tree after Mimir v15 step 5,000.</span>
+        </div>
+
+        <div class="key-list">
+          <div class="key-item"><span class="k">G1</span><div class="t"><strong>Readout gate.</strong> Does the fused model actually use multimodal information in its text output? If not, fix readout / binding before spending more compute.</div></div>
+          <div class="key-item"><span class="k">G2</span><div class="t"><strong>Necessity gate.</strong> Both senses must be necessary across native benchmarks. If only one sense helps, run clean Stage-2 zero-text-cheat SFT and retest.</div></div>
+          <div class="key-item"><span class="k">G3</span><div class="t"><strong>Prosody gate.</strong> Minimal-pair both-right must move above 0.0% on StressTest / StressPresso before scaling or publishing.</div></div>
+          <div class="key-item"><span class="k">PASS</span><div class="t"><strong>Scale gate.</strong> Only after G1–G3 pass: freeze recipe, scale data and steps, publish checkpoint + eval suite.</div></div>
+        </div>
+      </div>
+    </section>
+
+  </main>
+
+  <div class="present-controls" id="presentControls" aria-label="Presentation navigation">
+    <button type="button" class="nav-btn" id="prevBtn" aria-label="Previous slide">←</button>
+    <div class="dots" id="dots" aria-label="Slide dots"></div>
+    <select id="slideJump" aria-label="Jump to slide"></select>
+    <span id="slideCounter" aria-live="polite">1 / 10</span>
+    <button type="button" class="nav-btn" id="nextBtn" aria-label="Next slide">→</button>
+  </div>
+</div>
+
+<script>
+(function () {
+  'use strict';
+
+  var app = document.getElementById('app');
+  var slides = Array.prototype.slice.call(document.querySelectorAll('.slide'));
+  var dotsEl = document.getElementById('dots');
+  var jumpEl = document.getElementById('slideJump');
+  var counterEl = document.getElementById('slideCounter');
+  var prevBtn = document.getElementById('prevBtn');
+  var nextBtn = document.getElementById('nextBtn');
+  var modePresent = document.getElementById('modePresent');
+  var modeMap = document.getElementById('modeMap');
+  var themeToggle = document.getElementById('themeToggle');
+  var themeLabel = document.getElementById('themeLabel');
+  var themeIcon = document.getElementById('themeIcon');
+  var mapNav = document.getElementById('mapNav');
+  var current = 0;
+  var hypoFilter = 'all';
+
+  /* ---------------- theme ---------------- */
+  function effectiveIsDark() {
+    var forced = document.documentElement.dataset.theme;
+    if (forced === 'dark') return true;
+    if (forced === 'light') return false;
+    try {
+      if (getComputedStyle(document.documentElement).colorScheme === 'dark') return true;
+      return window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches;
+    } catch (e) { return false; }
+  }
+  function syncThemeLabel() {
+    var isDark = effectiveIsDark();
+    if (themeLabel) themeLabel.textContent = isDark ? 'Light' : 'Dark';
+    if (themeIcon) themeIcon.textContent = isDark ? '☀' : '◐';
+    if (themeToggle) themeToggle.setAttribute('aria-pressed', isDark ? 'true' : 'false');
+    if (themeToggle) themeToggle.setAttribute('aria-label', isDark ? 'Switch to light theme' : 'Switch to dark theme');
+  }
+  function applyTheme(theme) {
+    document.documentElement.dataset.theme = theme;
+    syncThemeLabel();
+    try { localStorage.setItem('mimir-map-theme', theme); } catch (e) {}
+  }
+  syncThemeLabel();
+  if (themeToggle) {
+    themeToggle.addEventListener('click', function () {
+      applyTheme(effectiveIsDark() ? 'light' : 'dark');
+    });
+  }
+
+  /* ---------------- dots + jump ---------------- */
+  function buildNav() {
+    slides.forEach(function (slide, idx) {
+      var title = slide.dataset.title || ('Slide ' + (idx + 1));
+      var dot = document.createElement('button');
+      dot.type = 'button';
+      dot.className = 'dot';
+      dot.setAttribute('aria-label', 'Go to slide ' + (idx + 1) + ': ' + title);
+      dot.addEventListener('click', function () { goSlide(idx); });
+      dotsEl.appendChild(dot);
+
+      var opt = document.createElement('option');
+      opt.value = String(idx);
+      opt.textContent = title;
+      jumpEl.appendChild(opt);
+    });
+  }
+
+  function updatePresentationTabs() {
+    if (app.classList.contains('map')) return;
+    var activeId = slides[current] ? slides[current].id : '';
+    var map = { s5: 'verified', s6: 'falsified', s7: 'active' };
+    var f = map[activeId] || null;
+    document.querySelectorAll('.filter-tab').forEach(function (btn) {
+      var match = f ? btn.dataset.filter === f : btn.dataset.filter === 'all';
+      btn.classList.toggle('active', match);
+    });
+  }
+
+  function goSlide(idx) {
+    if (!slides.length) return;
+    current = Math.max(0, Math.min(slides.length - 1, idx));
+    slides.forEach(function (s, i) { s.classList.toggle('active', i === current); });
+    var dots = dotsEl.querySelectorAll('.dot');
+    dots.forEach(function (d, i) { d.classList.toggle('active', i === current); });
+    jumpEl.value = String(current);
+    counterEl.textContent = (current + 1) + ' / ' + slides.length;
+    prevBtn.disabled = current === 0;
+    nextBtn.disabled = current === slides.length - 1;
+    updatePresentationTabs();
+    if (app.classList.contains('presentation')) {
+      var activeSlide = slides[current];
+      if (activeSlide) activeSlide.scrollTop = 0;
+    }
+  }
+
+  function setMode(mode) {
+    var isMap = mode === 'map';
+    app.classList.toggle('map', isMap);
+    app.classList.toggle('presentation', !isMap);
+    modeMap.classList.toggle('active', isMap);
+    modePresent.classList.toggle('active', !isMap);
+    modeMap.setAttribute('aria-pressed', isMap ? 'true' : 'false');
+    modePresent.setAttribute('aria-pressed', isMap ? 'false' : 'true');
+    if (isMap) {
+      setHypoFilter('all');
+      document.querySelectorAll('.slide').forEach(function (s) { s.classList.remove('filtered-out'); });
+    } else {
+      setHypoFilter('all');
+      document.querySelectorAll('.filtered-out').forEach(function (el) { el.classList.remove('filtered-out'); });
+      goSlide(current);
+    }
+  }
+
+  /* ---------------- hypothesis filter ---------------- */
+  function setHypoFilter(filter) {
+    hypoFilter = filter;
+    var isMap = app.classList.contains('map');
+    document.querySelectorAll('.hypo-card').forEach(function (card) {
+      var show = (filter === 'all' || card.dataset.status === filter);
+      card.classList.toggle('filtered-out', isMap && !show);
+    });
+    document.querySelectorAll('.hypo-slide').forEach(function (slide) {
+      var show = (filter === 'all' || slide.dataset.hypoStatus === filter);
+      slide.classList.toggle('filtered-out', isMap && !show);
+    });
+    if (isMap) {
+      document.querySelectorAll('.filter-tab').forEach(function (btn) {
+        btn.classList.toggle('active', btn.dataset.filter === filter);
+      });
+    } else {
+      updatePresentationTabs();
+    }
+  }
+
+  document.querySelectorAll('.filter-tab').forEach(function (btn) {
+    btn.addEventListener('click', function () {
+      var f = btn.dataset.filter;
+      if (app.classList.contains('map')) {
+        setHypoFilter(f);
+      } else if (f === 'all') {
+        setMode('map');
+        setHypoFilter('all');
+        var target = document.getElementById('s5');
+        if (target && typeof target.scrollIntoView === 'function') target.scrollIntoView();
+      } else {
+        var mapIdx = { verified: 4, falsified: 5, active: 6 };
+        setMode('presentation');
+        setHypoFilter('all');
+        goSlide(mapIdx[f] !== undefined ? mapIdx[f] : 0);
+      }
+    });
+  });
+
+  /* ---------------- chart tabs ---------------- */
+  document.querySelectorAll('.chart-tab').forEach(function (tab) {
+    tab.addEventListener('click', function () {
+      var chartId = tab.dataset.chart;
+      document.querySelectorAll('.chart-tab').forEach(function (t) {
+        t.classList.toggle('active', t === tab);
+      });
+      document.querySelectorAll('.chart-panel').forEach(function (panel) {
+        panel.classList.toggle('active', panel.id === chartId);
+      });
+    });
+  });
+
+  /* ---------------- mode switches ---------------- */
+  modePresent.addEventListener('click', function () { setMode('presentation'); });
+  modeMap.addEventListener('click', function () { setMode('map'); });
+  prevBtn.addEventListener('click', function () { goSlide(current - 1); });
+  nextBtn.addEventListener('click', function () { goSlide(current + 1); });
+  jumpEl.addEventListener('change', function () { goSlide(parseInt(jumpEl.value, 10) || 0); });
+
+  document.addEventListener('keydown', function (e) {
+    if (app.classList.contains('map')) return;
+    if (e.altKey || e.ctrlKey || e.metaKey) return;
+    var t = e.target;
+    var tag = t && t.tagName ? t.tagName.toUpperCase() : '';
+    if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || (t && t.isContentEditable)) return;
+    if (e.key === 'ArrowRight' || e.key === 'PageDown' || (e.key === ' ' && tag !== 'BUTTON')) {
+      e.preventDefault();
+      goSlide(current + 1);
+    } else if (e.key === 'ArrowLeft' || e.key === 'PageUp') {
+      e.preventDefault();
+      goSlide(current - 1);
+    } else if (e.key === 'Home') {
+      e.preventDefault();
+      goSlide(0);
+    } else if (e.key === 'End') {
+      e.preventDefault();
+      goSlide(slides.length - 1);
+    }
+  });
+
+  /* ---------------- map nav active link ---------------- */
+  if ('IntersectionObserver' in window) {
+    var navLinks = Array.prototype.slice.call(mapNav.querySelectorAll('a'));
+    var observer = new IntersectionObserver(function (entries) {
+      if (!app.classList.contains('map')) return;
+      entries.forEach(function (entry) {
+        if (!entry.isIntersecting) return;
+        var id = entry.target.id;
+        navLinks.forEach(function (a) {
+          a.classList.toggle('active', a.getAttribute('href') === '#' + id);
+        });
+      });
+    }, { rootMargin: '-20% 0px -65% 0px', threshold: 0 });
+    slides.forEach(function (s) { observer.observe(s); });
+  }
+
+  buildNav();
+  goSlide(0);
+})();
+</script>
+</body>
+</html>
