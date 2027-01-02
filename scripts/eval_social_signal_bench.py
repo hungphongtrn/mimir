@@ -41,6 +41,7 @@ import re
 import sys
 import time
 from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
@@ -614,20 +615,25 @@ def decode_video_embedded_mp4(
     """Decode embedded MP4 bytes into (frames [S,3,size,size] in [0,1], wav [S*8000]).
 
     Uses PyAV for both H.264 video sampled at tick targets t/fps and AAC audio
-    resampled to 16 kHz mono.  No text/metadata is touched.
+    resampled to 16 kHz mono.  Audio and video each get an independent PyAV
+    container: decoding one stream exhausts the shared demuxer on real MP4s,
+    which previously yielded zero video frames.  No text/metadata is touched.
     """
     import av
 
-    buf = io.BytesIO(bytes(mp4_bytes))
-    with av.open(buf) as container:
-        audio_chunks: List[np.ndarray] = []
-        if container.streams.audio:
-            a_stream = container.streams.audio[0]
+    mp4_bytes = bytes(mp4_bytes)
+
+    # Pass 1: AAC audio stream from its own container.
+    audio_chunks: List[np.ndarray] = []
+    container_dur_s = 0.0
+    with av.open(io.BytesIO(mp4_bytes)) as a_container:
+        if a_container.streams.audio:
+            a_stream = a_container.streams.audio[0]
             try:
                 resampler = av.audio.resampler.AudioResampler(format="flt", layout="mono", rate=16000)
             except Exception:
                 resampler = av.AudioResampler(format="flt", layout="mono", rate=16000)
-            for frame in container.decode(a_stream):
+            for frame in a_container.decode(a_stream):
                 try:
                     outs = resampler.resample(frame)
                 except Exception:
@@ -643,17 +649,27 @@ def decode_video_embedded_mp4(
                         audio_chunks.append(arr)
             except Exception:
                 pass
-        wav = np.concatenate(audio_chunks) if audio_chunks else np.zeros(0, dtype=np.float32)
-        dur_s = len(wav) / 16000.0
         try:
-            if container.duration and container.duration > 0:
-                dur_s = max(dur_s, float(container.duration) / float(av.time_base))
+            if a_container.duration and a_container.duration > 0:
+                container_dur_s = float(a_container.duration) / float(av.time_base)
         except Exception:
             pass
+    wav = np.concatenate(audio_chunks) if audio_chunks else np.zeros(0, dtype=np.float32)
+
+    # Pass 2: H.264 video stream from a fresh, independent container.
+    with av.open(io.BytesIO(mp4_bytes)) as v_container:
+        if not v_container.streams.video:
+            raise ValueError("MP4 has no video stream")
+        v_stream = v_container.streams.video[0]
+        dur_s = len(wav) / 16000.0
+        try:
+            if v_container.duration and v_container.duration > 0:
+                dur_s = max(dur_s, float(v_container.duration) / float(av.time_base))
+        except Exception:
+            pass
+        dur_s = max(dur_s, container_dur_s)
         if dur_s <= 0:
-            # fall back to video stream estimated duration
-            v_stream = container.streams.video[0] if container.streams.video else None
-            if v_stream is not None and v_stream.duration and v_stream.time_base:
+            if v_stream.duration and v_stream.time_base:
                 dur_s = float(v_stream.duration * v_stream.time_base)
         if dur_s <= 0:
             raise ValueError("MP4 has zero duration (no audio/video length)")
@@ -661,13 +677,10 @@ def decode_video_embedded_mp4(
         S = min(S, max(1, int(math.ceil(max_seconds * fps))))
 
         frames_u8 = np.zeros((S, size, size, 3), dtype=np.uint8)
-        if not container.streams.video:
-            raise ValueError("MP4 has no video stream")
-        v_stream = container.streams.video[0]
         targets = [i / float(fps) for i in range(S)]
         ti = 0
         last_img = None
-        for frame in container.decode(v_stream):
+        for frame in v_container.decode(v_stream):
             if ti >= S:
                 break
             ft = frame.time
@@ -690,12 +703,12 @@ def decode_video_embedded_mp4(
                 last_img = np.zeros((size, size, 3), dtype=np.uint8)
             frames_u8[ti:] = last_img
         frames = torch.from_numpy(frames_u8).permute(0, 3, 1, 2).float() / 255.0
-        target_samples = S * 8000
-        wav_arr = np.zeros(target_samples, dtype=np.float32)
-        n = min(len(wav), target_samples)
-        if n > 0:
-            wav_arr[:n] = wav[:n]
-        return frames, wav_arr
+    target_samples = S * 8000
+    wav_arr = np.zeros(target_samples, dtype=np.float32)
+    n = min(len(wav), target_samples)
+    if n > 0:
+        wav_arr[:n] = wav[:n]
+    return frames, wav_arr
 
 
 def decode_audio_embedded_wav(
@@ -815,19 +828,26 @@ def _encode_uncached_batch(
     args,
 ) -> Dict[str, dict]:
     """Decode + encode a batch of clips with batched frozen DINOv2/WavLM calls."""
-    decoded: List[Tuple[str, Optional[torch.Tensor], Optional[np.ndarray]]] = []
-    for rec in batch_records:
+    def _decode_one(rec: dict) -> Tuple[str, Optional[torch.Tensor], Optional[np.ndarray]]:
         cid = rec["clip_id"]
         if config == "video":
             frames, wav = decode_video_embedded_mp4(
                 rec["media_bytes"], max_seconds=float(args.max_seconds), fps=2.0, size=224
             )
-            decoded.append((cid, frames, wav))
+            return (cid, frames, wav)
+        wav = decode_audio_embedded_wav(
+            rec["media_bytes"], max_seconds=float(args.max_seconds), fps=2.0
+        )
+        return (cid, None, wav)
+
+    decoded: List[Tuple[str, Optional[torch.Tensor], Optional[np.ndarray]]] = []
+    if batch_records:
+        n_workers = min(4, len(batch_records))
+        if n_workers <= 1:
+            decoded = [_decode_one(rec) for rec in batch_records]
         else:
-            wav = decode_audio_embedded_wav(
-                rec["media_bytes"], max_seconds=float(args.max_seconds), fps=2.0
-            )
-            decoded.append((cid, None, wav))
+            with ThreadPoolExecutor(max_workers=n_workers) as pool:
+                decoded = list(pool.map(_decode_one, batch_records))
     out: Dict[str, dict] = {}
     L = int(model.audio_num_layers)
 
@@ -1587,7 +1607,7 @@ def prepare_sequence_item(
     ticks_per_clip = int(S) + len(chunks)
     item.update({
         "tick_text_ids": tick_text_ids,
-        "tick_text_label_ids": [[] for _ in range(int(S))] + labels_chunks,
+        "tick_text_label_ids": [[-100] for _ in range(int(S))] + labels_chunks,
         "ticks_per_clip": ticks_per_clip,
         "contiguous_labels": None,
         "active_positions": active_positions,

@@ -2,7 +2,9 @@
 """Unit + synthetic smoke tests for scripts/eval_social_signal_bench.py (mimir-22)."""
 from __future__ import annotations
 
+import fractions
 import hashlib
+import io
 import json
 import os
 import subprocess
@@ -643,6 +645,88 @@ class TestEndToEndSmoke(unittest.TestCase):
                 self.assertIsNotNone(res["probe"]["primary"])
         finally:
             ssb.decode_audio_embedded_wav = orig_a
+
+
+# ---------------------------------------------------------------------------
+# 5) Real MP4 decode + non-contiguous sequence regression tests
+# ---------------------------------------------------------------------------
+def _make_synthetic_h264_aac_mp4(duration: float = 1.0, fps: int = 10, size: int = 64,
+                                 sample_rate: int = 16000) -> bytes:
+    """Mux a real H.264 video + AAC audio MP4 fully in memory via PyAV."""
+    import av
+
+    buf = io.BytesIO()
+    with av.open(buf, mode="w", format="mp4") as container:
+        vstream = container.add_stream("libx264", rate=fps)
+        vstream.width = size
+        vstream.height = size
+        vstream.pix_fmt = "yuv420p"
+        astream = container.add_stream("aac", rate=sample_rate)
+        astream.layout = "mono"
+        n_video = max(2, int(round(duration * fps)))
+        for i in range(n_video):
+            arr = np.zeros((size, size, 3), dtype=np.uint8)
+            arr[:, :, 0] = (40 + i * 17) % 256
+            arr[:, :, 1] = 128
+            arr[:, :, 2] = 200
+            vf = av.VideoFrame.from_ndarray(arr, format="rgb24").reformat(format="yuv420p")
+            vf.pts = i
+            vf.time_base = fractions.Fraction(1, fps)
+            for pkt in vstream.encode(vf):
+                container.mux(pkt)
+        n_audio_total = max(1024, int(round(duration * sample_rate)))
+        pos = 0
+        while pos < n_audio_total:
+            n = min(1024, n_audio_total - pos)
+            t = np.arange(pos, pos + n, dtype=np.float32) / float(sample_rate)
+            samples = (0.3 * np.sin(2.0 * np.pi * 440.0 * t)).astype(np.float32)
+            af = av.AudioFrame.from_ndarray(samples.reshape(1, -1), format="fltp", layout="mono")
+            af.sample_rate = sample_rate
+            af.pts = pos
+            af.time_base = fractions.Fraction(1, sample_rate)
+            for pkt in astream.encode(af):
+                container.mux(pkt)
+            pos += n
+        for pkt in vstream.encode():
+            container.mux(pkt)
+        for pkt in astream.encode():
+            container.mux(pkt)
+    return buf.getvalue()
+
+
+class TestRealMP4DecodeAndNonContiguousLabels(unittest.TestCase):
+    def test_synthetic_h264_aac_mp4_decodes_video_and_audio(self):
+        mp4 = _make_synthetic_h264_aac_mp4(duration=1.0, fps=10)
+        self.assertGreater(len(mp4), 0)
+        frames, wav = ssb.decode_video_embedded_mp4(mp4, max_seconds=30.0, fps=2.0, size=224)
+        # Both streams must survive: separate PyAV containers for audio and video.
+        self.assertEqual(frames.ndim, 4)
+        self.assertGreaterEqual(int(frames.shape[0]), 1)
+        self.assertEqual(tuple(frames.shape[1:]), (3, 224, 224))
+        self.assertTrue(torch.isfinite(frames).all())
+        self.assertGreater(float(frames.std()), 1e-4)
+        self.assertGreaterEqual(float(frames.min()), 0.0)
+        self.assertLessEqual(float(frames.max()), 1.0)
+        self.assertEqual(wav.ndim, 1)
+        self.assertEqual(int(wav.size), int(frames.shape[0]) * 8000)
+        self.assertTrue(np.isfinite(wav).all())
+        self.assertGreater(float(np.abs(wav).max()), 1e-3)
+
+    def test_non_contiguous_prepare_sequence_item_sensory_labels_length_one(self):
+        model = SimpleNamespace(N_SENSORY=5, max_w_per_tick=4)
+        S = 3
+        cond_input = {"S": S, "v_patches": None, "a_ml13": None, "a_feats": None}
+        for target in (None, [10, 11, 12]):
+            item = ssb.prepare_sequence_item(
+                model, False, S, cond_input, prompt_ids=[7, 8, 9], target_ids=target
+            )
+            tli = item["tick_text_label_ids"]
+            self.assertEqual(len(tli), item["ticks_per_clip"])
+            for t in range(S):
+                self.assertEqual(tli[t], [-100])
+                self.assertEqual(len(tli[t]), 1)
+            for chunk, labels in zip(item["tick_text_ids"][S:], tli[S:]):
+                self.assertEqual(len(labels), 1 + len(chunk))
 
 
 if __name__ == "__main__":
